@@ -56,6 +56,7 @@ mod menu_space {
     }
     pub static TRUSTED: Fixture<bool> = Fixture::new(true);
     pub static BAR_AVAILABLE: Fixture<bool> = Fixture::new(true);
+    pub static MENU_OWNER: Fixture<Option<i32>> = Fixture::new(Some(42));
     pub static MENU_END: Fixture<Option<MenuEnd>> = Fixture::new(None);
     pub static EXTRAS_START: Fixture<Option<f64>> = Fixture::new(None);
     pub fn trusted() -> bool {
@@ -63,6 +64,9 @@ mod menu_space {
     }
     pub fn bar_available(_: MainThreadMarker) -> bool {
         BAR_AVAILABLE.get()
+    }
+    pub fn menu_owner() -> Option<i32> {
+        MENU_OWNER.get()
     }
 
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -73,7 +77,7 @@ mod menu_space {
         *NEXT_READ.lock().unwrap() = Some((started, wait));
         (observed, release)
     }
-    pub fn app_menu_end(_bar_width: f64) -> Option<MenuEnd> {
+    pub fn app_menu_end(_owner: i32, _bar_width: f64) -> Option<MenuEnd> {
         let end = MENU_END.get().filter(|_| trusted());
         if let Some((started, wait)) = NEXT_READ.lock().unwrap().take() {
             started.send(()).unwrap();
@@ -733,6 +737,35 @@ fn main() {
     // laying out. Recovery must not require a click or a different menu end.
     let placed = panel.frame();
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
+    // Closing the popover can reactivate the same regular app that owned the
+    // menu bar throughout. That must not order the providers off and on again.
+    for activation_first in [true, false] {
+        items.highlight(Some(0));
+        if !activation_first {
+            items.highlight(None);
+        }
+        assert_eq!(menu_space::MENU_OWNER.get(), Some(42));
+        // SAFETY: this fixture posts the workspace notification on the main
+        // thread, with the same menu owner as before the popover opened.
+        unsafe {
+            workspace.postNotificationName_object(
+                objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
+                None,
+            );
+        }
+        assert!(
+            panel.isVisible(),
+            "closing over the same menu owner must not hide the strip"
+        );
+        if activation_first {
+            items.highlight(None);
+        }
+        assert!(
+            panel.isVisible(),
+            "clearing the highlight must keep the strip visible"
+        );
+        assert_eq!(panel.frame(), placed, "the visible strip must not jump");
+    }
     let notifications = unsafe {
         [
             (
@@ -893,6 +926,7 @@ fn main() {
     wait_for("changing status items recenters the strip", || {
         centered(shifted_left, right - 50.0)
     });
+    menu_space::MENU_OWNER.set(Some(43));
     for notification in unsafe {
         [
             objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
@@ -915,6 +949,27 @@ fn main() {
         });
         items.highlight(None);
     }
+    // The workspace can publish the new owner after the activation event.
+    unsafe {
+        workspace.postNotificationName_object(
+            objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
+            None,
+        );
+    }
+    assert!(
+        panel.isVisible(),
+        "activation alone must leave the strip visible"
+    );
+    menu_space::MENU_END.set(menu_end(None, false));
+    menu_space::MENU_OWNER.set(Some(44));
+    wait_for("late owner update hides the previous strip", || {
+        !panel.isVisible()
+    });
+    menu_space::MENU_END.set(menu_end(Some(shifted_left), true));
+    wait_for(
+        "late owner update restores the strip after measurement",
+        || centered(shifted_left, right - 50.0),
+    );
     // A scan of the old Space finishing after a switch must never restore its overlay.
     let (observed, release) = menu_space::delay_one_read();
     let mut captured = false;
@@ -960,6 +1015,7 @@ fn main() {
         centered(shifted_left, right - 50.0)
     });
     menu_space::MENU_END.set(menu_end(Some(left), false));
+    menu_space::MENU_OWNER.set(Some(45));
     unsafe {
         workspace.postNotificationName_object(
             objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,

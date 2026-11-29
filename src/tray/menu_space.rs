@@ -73,17 +73,18 @@ pub fn stable_menu_end(
         .and_then(|end| end.x)
 }
 
-/// Where the menus shown in the menu bar end, or `None` without the
-/// permission or when Accessibility cannot read them, as for a hung app.
-pub fn app_menu_end(primary_width: f64) -> Option<MenuEnd> {
+/// An accessory app can take focus without changing whose menus are on screen.
+pub fn menu_owner() -> Option<i32> {
+    NSWorkspace::sharedWorkspace()
+        .menuBarOwningApplication()
+        .map(|app| app.processIdentifier())
+        .filter(|&pid| pid != std::process::id() as i32)
+}
+
+/// Where the menu owner's menus end, or `None` without the permission or
+/// when Accessibility cannot read them, as for a hung app.
+pub fn app_menu_end(pid: i32, primary_width: f64) -> Option<MenuEnd> {
     if !trusted() {
-        return None;
-    }
-    // An accessory app in front, such as this one or a launcher, leaves the
-    // menu bar to the last regular app; its own menus are never on screen.
-    let app = NSWorkspace::sharedWorkspace().menuBarOwningApplication()?;
-    let pid = app.processIdentifier();
-    if pid == std::process::id() as i32 {
         return None;
     }
     // SAFETY: any pid is accepted; a gone process makes later calls fail.

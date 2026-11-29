@@ -46,6 +46,7 @@ struct Edges {
 struct Measurement {
     generation: u64,
     display_epoch: u64,
+    owner: i32,
     width: f64,
     height: f64,
 }
@@ -57,6 +58,7 @@ struct Placement {
     held: Cell<bool>,
     generation: Cell<u64>,
     display_epoch: Cell<u64>,
+    menu_owner: Cell<Option<i32>>,
     span: Cell<Option<(f64, f64)>>,
     edges: Cell<Option<(f64, Option<f64>)>>,
     requests: Sender<Measurement>,
@@ -122,7 +124,7 @@ impl CenterBar {
                     let right = menu_space::trusted()
                         .then(|| status_items.start(job.display_epoch, job.width, job.height))
                         .flatten();
-                    let end = menu_space::app_menu_end(job.width);
+                    let end = menu_space::app_menu_end(job.owner, job.width);
                     let left = menu_space::stable_menu_end(end, job.generation, &mut last_partial);
                     Edges {
                         generation: job.generation,
@@ -142,6 +144,7 @@ impl CenterBar {
             held: Cell::new(false),
             generation: Cell::new(0),
             display_epoch: Cell::new(0),
+            menu_owner: Cell::new(None),
             span: Cell::new(None),
             edges: Cell::new(None),
             requests,
@@ -156,29 +159,33 @@ impl CenterBar {
             RcBlock::new(move |notification: NonNull<NSNotification>| {
                 // SAFETY: AppKit passes a live notification on the main queue.
                 let notification = unsafe { notification.as_ref() };
-                if !activates_this_app(notification) && !quits_another_app(notification) {
-                    let name = notification.name();
-                    // SAFETY: these are immutable AppKit notification names.
-                    let (activation, termination, space) = unsafe {
-                        (
-                            NSWorkspaceDidActivateApplicationNotification,
-                            NSWorkspaceDidTerminateApplicationNotification,
-                            NSWorkspaceActiveSpaceDidChangeNotification,
-                        )
-                    };
-                    let app_changed =
-                        name.isEqualToString(activation) || name.isEqualToString(termination);
-                    if app_changed || name.isEqualToString(space) {
-                        placement.held.set(false);
-                    }
-                    if !app_changed {
-                        placement
-                            .display_epoch
-                            .set(placement.display_epoch.get().wrapping_add(1));
-                    }
-                    placement.invalidate();
-                    placement.tick(mtm, true);
+                let name = notification.name();
+                // SAFETY: these are immutable AppKit notification names.
+                let (activation, termination, space) = unsafe {
+                    (
+                        NSWorkspaceDidActivateApplicationNotification,
+                        NSWorkspaceDidTerminateApplicationNotification,
+                        NSWorkspaceActiveSpaceDidChangeNotification,
+                    )
+                };
+                if name.isEqualToString(activation) {
+                    placement.tick(mtm, false);
+                    return;
                 }
+                if quits_another_app(notification) {
+                    return;
+                }
+                let owner_quit = name.isEqualToString(termination);
+                if owner_quit || name.isEqualToString(space) {
+                    placement.held.set(false);
+                }
+                if !owner_quit {
+                    placement
+                        .display_epoch
+                        .set(placement.display_epoch.get().wrapping_add(1));
+                }
+                placement.invalidate();
+                placement.tick(mtm, true);
             })
         };
         let on_tick = {
@@ -298,8 +305,13 @@ impl Placement {
 
     fn tick(&self, mtm: MainThreadMarker, force_layout: bool) {
         let available = menu_space::bar_available(mtm);
+        // The workspace's activation event can precede its menu owner update.
+        // Check ownership on each tick before using a reply or cached edges.
+        let owner = menu_space::menu_owner();
+        let owner_changed = self.menu_owner.replace(owner) != owner;
         let presentation_changed = self.available.replace(available) != available;
-        if presentation_changed {
+        let layout_changed = presentation_changed || owner_changed;
+        if layout_changed {
             self.held.set(false);
             self.invalidate();
         }
@@ -325,10 +337,14 @@ impl Placement {
                 .last_request
                 .get()
                 .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL);
-        if !force_layout && !presentation_changed && !received && (!available || !due) {
+        if !force_layout && !layout_changed && !received && (!available || !due) {
             return;
         }
-        let Some(screen) = NSScreen::screens(mtm).firstObject().filter(|_| available) else {
+        let Some(owner) = owner.filter(|_| available) else {
+            self.hide();
+            return;
+        };
+        let Some(screen) = NSScreen::screens(mtm).firstObject() else {
             self.hide();
             return;
         };
@@ -342,6 +358,7 @@ impl Placement {
                     .send(Measurement {
                         generation: self.generation.get(),
                         display_epoch: self.display_epoch.get(),
+                        owner,
                         width: frame.size.width,
                         height: bar,
                     })
@@ -414,12 +431,6 @@ fn app_of(notification: &NSNotification) -> Option<Retained<NSRunningApplication
         .and_then(|app| app.downcast::<NSRunningApplication>().ok())
 }
 
-/// Whether `notification` reports this app coming to the front. It shows no
-/// menus, so the providers stay where they are while its popover opens.
-fn activates_this_app(notification: &NSNotification) -> bool {
-    app_of(notification).is_some_and(|app| app.processIdentifier() == std::process::id() as i32)
-}
-
 /// Whether `notification` reports an app quitting that does not own the menu
 /// bar: its menus were not the ones shown. The one that does is still named
 /// its owner when it quits, until another app comes to the front.
@@ -429,11 +440,8 @@ fn quits_another_app(notification: &NSNotification) -> bool {
     if !notification.name().isEqualToString(quit) {
         return false;
     }
-    match (
-        app_of(notification),
-        NSWorkspace::sharedWorkspace().menuBarOwningApplication(),
-    ) {
-        (Some(app), Some(owner)) => app.processIdentifier() != owner.processIdentifier(),
+    match (app_of(notification), menu_space::menu_owner()) {
+        (Some(app), Some(owner)) => app.processIdentifier() != owner,
         _ => false,
     }
 }

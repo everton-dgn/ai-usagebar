@@ -23,6 +23,8 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- Fechar o painel ao voltar para o mesmo aplicativo mantém visível a faixa
+  central dos provedores na barra de menus.
 - A faixa central dos provedores se oculta em tela cheia e quando os menus
   do aplicativo deixam pouco espaço. Ela volta ao centro do espaço livre
   quando os indicadores cabem novamente.

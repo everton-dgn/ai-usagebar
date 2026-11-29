@@ -37,7 +37,8 @@ mod native_menu_space;
 #[cfg(target_os = "macos")]
 mod menu_space {
     pub(crate) use super::native_menu_space::{
-        MenuEnd, accessibility_prompt, camera_housing, centered_x, free_span, stable_menu_end,
+        MenuEnd, UnreadStatusItems, accessibility_prompt, camera_housing, centered_x, free_span,
+        stable_menu_end,
     };
     use objc2_foundation::MainThreadMarker;
     use std::sync::Mutex;
@@ -59,6 +60,7 @@ mod menu_space {
     pub static MENU_OWNER: Fixture<Option<i32>> = Fixture::new(Some(42));
     pub static MENU_END: Fixture<Option<MenuEnd>> = Fixture::new(None);
     pub static EXTRAS_START: Fixture<Option<f64>> = Fixture::new(None);
+    pub static EXTRAS_READABLE: Fixture<bool> = Fixture::new(true);
     pub fn trusted() -> bool {
         TRUSTED.get()
     }
@@ -95,8 +97,11 @@ mod menu_space {
             _display_epoch: u64,
             _bar_width: f64,
             _bar_height: f64,
-        ) -> Option<f64> {
-            EXTRAS_START.get()
+        ) -> Result<Option<f64>, UnreadStatusItems> {
+            EXTRAS_READABLE
+                .get()
+                .then(|| EXTRAS_START.get())
+                .ok_or(UnreadStatusItems)
         }
     }
 }
@@ -922,7 +927,17 @@ fn main() {
         "menus changed within the same app recenter the strip",
         || centered(shifted_left, right),
     );
+    items.highlight(Some(0));
+    let anchored = panel.frame();
     menu_space::EXTRAS_START.set(Some(right - 50.0));
+    NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(1.2));
+    assert!(panel.isVisible(), "the open provider's strip still fits");
+    assert_eq!(
+        panel.frame(),
+        anchored,
+        "the open provider keeps its anchor"
+    );
+    items.highlight(None);
     wait_for("changing status items recenters the strip", || {
         centered(shifted_left, right - 50.0)
     });
@@ -1070,6 +1085,17 @@ fn main() {
         .expect("native chart window");
     let original_chart = chart_window.frame();
     items.sync(&more, &more_tips, true, Some(chart_item));
+    menu_space::EXTRAS_READABLE.set(false);
+    wait_for(
+        "an unread extra hides the strip even with a chart anchor",
+        || !panel.isVisible(),
+    );
+    menu_space::EXTRAS_START.set(None);
+    menu_space::EXTRAS_READABLE.set(true);
+    wait_for("a complete empty scan allows the chart anchor", || {
+        panel.isVisible()
+    });
+    menu_space::EXTRAS_START.set(Some(right - 50.0));
     let shifted_chart = objc2_foundation::NSRect::new(
         NSPoint::new(
             left + panel.frame().size.width + 40.0,

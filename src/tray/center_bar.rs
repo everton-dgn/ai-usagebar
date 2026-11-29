@@ -39,8 +39,7 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(750);
 
 struct Edges {
     generation: u64,
-    left: Option<f64>,
-    right: Option<f64>,
+    bounds: Option<(f64, Option<f64>)>,
 }
 
 struct Measurement {
@@ -59,7 +58,6 @@ struct Placement {
     generation: Cell<u64>,
     display_epoch: Cell<u64>,
     menu_owner: Cell<Option<i32>>,
-    span: Cell<Option<(f64, f64)>>,
     edges: Cell<Option<(f64, Option<f64>)>>,
     requests: Sender<Measurement>,
     replies: Receiver<Edges>,
@@ -123,13 +121,12 @@ impl CenterBar {
                     // many processes can take longer than reading this single app.
                     let right = menu_space::trusted()
                         .then(|| status_items.start(job.display_epoch, job.width, job.height))
-                        .flatten();
+                        .and_then(Result::ok);
                     let end = menu_space::app_menu_end(job.owner, job.width);
                     let left = menu_space::stable_menu_end(end, job.generation, &mut last_partial);
                     Edges {
                         generation: job.generation,
-                        left,
-                        right,
+                        bounds: left.zip(right),
                     }
                 });
                 if results.send(edges).is_err() {
@@ -145,7 +142,6 @@ impl CenterBar {
             generation: Cell::new(0),
             display_epoch: Cell::new(0),
             menu_owner: Cell::new(None),
-            span: Cell::new(None),
             edges: Cell::new(None),
             requests,
             replies,
@@ -320,7 +316,7 @@ impl Placement {
         if let Some(sample) = sample {
             self.pending.set(false);
             if sample.generation == self.generation.get() {
-                if sample.left.is_none() {
+                if sample.bounds.is_none() {
                     self.held.set(false);
                     if self.quick_retries.get() > 0 {
                         self.quick_retries.set(self.quick_retries.get() - 1);
@@ -329,7 +325,7 @@ impl Placement {
                 } else {
                     self.quick_retries.set(0);
                 }
-                self.edges.set(sample.left.map(|left| (left, sample.right)));
+                self.edges.set(sample.bounds);
             }
         }
         let due = !self.pending.get()
@@ -394,12 +390,10 @@ impl Placement {
             return;
         }
         let right = right.min(frame.max().x);
-        let (left, right) = menu_space::free_span(left, right, menu_space::camera_housing(&screen));
-        if self.span.replace(Some((left, right))) != Some((left, right)) {
-            self.held.set(false);
-        }
+        let housing = menu_space::camera_housing(&screen);
+        let (span_left, span_right) = menu_space::free_span(left, right, housing);
         let width = self.stack.fittingSize().width.ceil();
-        let Some(x) = menu_space::centered_x(width, left, right) else {
+        let Some(x) = menu_space::centered_x(width, span_left, span_right) else {
             self.held.set(false);
             self.hide();
             return;
@@ -409,11 +403,15 @@ impl Placement {
             && old.size.width > 0.0
             && old.origin.x >= left
             && old.max().x <= right
+            && housing.is_none_or(|(start, end)| old.max().x <= start || old.origin.x >= end)
             && (old.max().y - top).abs() <= 1.0
             && old.size.height == bar;
         let target = NSRect::new(NSPoint::new(x, top - bar), NSSize::new(width, bar));
-        if !anchored && old != target {
-            self.panel.setFrame_display(target, true);
+        if !anchored {
+            self.held.set(false);
+            if old != target {
+                self.panel.setFrame_display(target, true);
+            }
         }
         if !self.panel.isVisible() {
             self.panel.orderFrontRegardless();

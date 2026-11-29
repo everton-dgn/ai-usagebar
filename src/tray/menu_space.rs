@@ -214,15 +214,39 @@ fn on_screen(rect: &CGRect) -> bool {
 /// observed further left into free space. Confirm its removal on a second scan.
 #[derive(Clone, Copy, Default)]
 struct AppExtras {
-    left: Option<f64>,
+    boundary: StatusBoundary,
     retry_after: Option<Instant>,
     confirming_removal: bool,
     failures: u8,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum StatusBoundary {
+    #[default]
+    Unread,
+    Empty,
+    Located(f64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnreadStatusItems;
+
+fn status_boundary(
+    boundaries: impl IntoIterator<Item = StatusBoundary>,
+) -> Result<Option<f64>, UnreadStatusItems> {
+    boundaries
+        .into_iter()
+        .try_fold(None, |left, boundary| match boundary {
+            StatusBoundary::Unread => Err(UnreadStatusItems),
+            StatusBoundary::Empty => Ok(left),
+            StatusBoundary::Located(x) => Ok(Some(left.map_or(x, |left: f64| left.min(x)))),
+        })
+}
+
 impl AppExtras {
     fn update(&mut self, observed: Option<f64>, complete: bool, now: Instant) {
-        if complete && self.left.is_some() && observed.is_none() && !self.confirming_removal {
+        let located = matches!(self.boundary, StatusBoundary::Located(_));
+        if complete && located && observed.is_none() && !self.confirming_removal {
             self.confirming_removal = true;
             self.retry_after = None;
             return;
@@ -230,15 +254,19 @@ impl AppExtras {
         self.confirming_removal = false;
         if complete {
             self.failures = 0;
-            self.left = observed;
-            // Most GUI apps have no status items. Rediscover those less
-            // frequently without delaying measurements of the active menus.
-            self.retry_after = observed.is_none().then(|| now + Duration::from_secs(4));
+            self.boundary = observed.map_or(StatusBoundary::Empty, StatusBoundary::Located);
+            // An app can publish a status item at any time. Recheck empty
+            // scans before using them to place another strip.
+            self.retry_after = None;
         } else {
-            self.left = self.left.into_iter().chain(observed).reduce(f64::min);
+            self.boundary = match self.boundary {
+                StatusBoundary::Located(left) => {
+                    StatusBoundary::Located(observed.map_or(left, |x| left.min(x)))
+                }
+                _ => StatusBoundary::Unread,
+            };
             self.failures = self.failures.saturating_add(1);
-            self.retry_after =
-                (self.left.is_some() || self.failures > 2).then(|| now + Duration::from_secs(5));
+            self.retry_after = (located || self.failures > 2).then(|| now + Duration::from_secs(5));
         }
     }
 }
@@ -257,13 +285,24 @@ impl StatusItems {
         }
     }
 
-    pub fn start(&mut self, display_epoch: u64, bar_width: f64, bar_height: f64) -> Option<f64> {
+    pub fn start(
+        &mut self,
+        display_epoch: u64,
+        bar_width: f64,
+        bar_height: f64,
+    ) -> Result<Option<f64>, UnreadStatusItems> {
         self.select_display(display_epoch);
         let me = std::process::id() as i32;
         let previous = std::mem::take(&mut self.apps);
         for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
             let pid = app.processIdentifier();
-            if pid == me || app.activationPolicy() == NSApplicationActivationPolicy::Prohibited {
+            // NSWorkspace also lists XPC services and system helpers that
+            // never launch an NSApplication. Wait for AppKit's launch
+            // notification before treating a process as a status-item host.
+            if pid == me
+                || app.activationPolicy() == NSApplicationActivationPolicy::Prohibited
+                || !app.isFinishedLaunching()
+            {
                 continue;
             }
             // NSRunningApplication equality distinguishes a reused PID.
@@ -272,12 +311,11 @@ impl StatusItems {
                 let (observed, complete) = app_extras(pid, bar_width, bar_height);
                 extras.update(observed, complete, Instant::now());
             }
-            self.apps.insert(app, extras);
+            if !app.isTerminated() {
+                self.apps.insert(app, extras);
+            }
         }
-        self.apps
-            .values()
-            .filter_map(|app| app.left)
-            .reduce(f64::min)
+        status_boundary(self.apps.values().map(|app| app.boundary))
     }
 }
 
@@ -468,16 +506,50 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_scan_remains_due_on_the_next_measurement() {
+        let mut app = AppExtras::default();
+        let now = Instant::now();
+        app.update(None, true, now);
+        assert!(
+            app.retry_after.is_none(),
+            "a cached empty scan cannot establish free space"
+        );
+        app.update(Some(820.0), true, now + Duration::from_millis(750));
+        assert_eq!(status_boundary([app.boundary]), Ok(Some(820.0)));
+    }
+
+    #[test]
+    fn a_first_timeout_cannot_establish_free_space() {
+        let now = Instant::now();
+        let mut app = AppExtras::default();
+        let neighbor = StatusBoundary::Located(1250.0);
+        for observed in [None, Some(1100.0)] {
+            app.update(observed, false, now);
+            assert_eq!(
+                status_boundary([neighbor, app.boundary]),
+                Err(UnreadStatusItems)
+            );
+        }
+        app.update(None, true, now);
+        assert_eq!(status_boundary([app.boundary]), Ok(None));
+        assert_eq!(status_boundary([neighbor, app.boundary]), Ok(Some(1250.0)));
+        app.update(None, false, now);
+        assert_eq!(status_boundary([app.boundary]), Err(UnreadStatusItems));
+        app.update(Some(820.0), true, now);
+        assert_eq!(status_boundary([neighbor, app.boundary]), Ok(Some(820.0)));
+    }
+
+    #[test]
     fn incomplete_status_read_cannot_expand_available_space() {
         let now = Instant::now();
         let mut app = AppExtras::default();
         app.update(Some(750.0), true, now);
         for observed in [None, Some(1250.0)] {
             app.update(observed, false, now);
-            assert_eq!(app.left, Some(750.0));
+            assert_eq!(app.boundary, StatusBoundary::Located(750.0));
         }
         app.update(Some(730.0), false, now);
-        assert_eq!(app.left, Some(730.0));
+        assert_eq!(app.boundary, StatusBoundary::Located(730.0));
         let (left, complete) = leftmost(
             [read_frame(Err(AXError::InvalidUIElement))].into_iter(),
             2000.0,
@@ -485,11 +557,11 @@ mod tests {
         );
         assert!(!complete);
         app.update(left, complete, now);
-        assert_eq!(app.left, Some(730.0));
+        assert_eq!(app.boundary, StatusBoundary::Located(730.0));
         app.update(None, true, now);
-        assert_eq!(app.left, Some(730.0));
+        assert_eq!(app.boundary, StatusBoundary::Located(730.0));
         app.update(None, true, now);
-        assert_eq!(app.left, None);
+        assert_eq!(app.boundary, StatusBoundary::Empty);
     }
 
     #[test]
@@ -499,12 +571,15 @@ mod tests {
         cache.apps.insert(
             app.clone(),
             AppExtras {
-                left: Some(750.0),
+                boundary: StatusBoundary::Located(750.0),
                 ..Default::default()
             },
         );
         cache.select_display(0);
-        assert_eq!(cache.apps.get(&app).unwrap().left, Some(750.0));
+        assert_eq!(
+            cache.apps.get(&app).unwrap().boundary,
+            StatusBoundary::Located(750.0)
+        );
         cache.select_display(1);
         assert!(cache.apps.is_empty());
     }

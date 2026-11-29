@@ -23,6 +23,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- O painel aberto fica alinhado ao provedor enquanto a faixa couber na posição
+  atual. A faixa aguarda uma leitura dos ícones da barra quando falta uma
+  medida confiável.
 - Fechar o painel ao voltar para o mesmo aplicativo mantém visível a faixa
   central dos provedores na barra de menus.
 - A faixa central dos provedores se oculta em tela cheia e quando os menus

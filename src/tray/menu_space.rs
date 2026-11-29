@@ -3,7 +3,7 @@
 //!
 //! Both edges come from the Accessibility API: macOS 26 draws every app's
 //! status items in one system window, so the window list cannot find them.
-//! The overlay stays hidden while its available space is unknown.
+//! An unreadable edge cannot establish new space for the overlay.
 
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -126,6 +126,8 @@ pub fn app_menu_end(pid: i32, primary_width: f64) -> Option<MenuEnd> {
 const MENUS_TIMEOUT: f32 = 0.25;
 /// The same for asking every running app whether it has status items.
 const EXTRAS_TIMEOUT: f32 = 0.1;
+/// Recheck apps that exposed no extras at all without querying them every tick.
+const ABSENT_EXTRAS_RECHECK: Duration = Duration::from_secs(5);
 
 /// Where menus with these frames, left to right, end, or `None` once the app
 /// stops answering. `Ok(None)` stands for a menu without a size. Only the
@@ -220,33 +222,66 @@ struct AppExtras {
     failures: u8,
 }
 
+enum ExtrasRead {
+    Absent,
+    Complete(Option<f64>),
+    Incomplete(Option<f64>),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum StatusBoundary {
     #[default]
     Unread,
+    Partial(f64),
     Empty,
     Located(f64),
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct UnreadStatusItems;
+#[derive(Debug, PartialEq)]
+pub struct UnreadStatusItems {
+    pub known_start: Option<f64>,
+}
 
 fn status_boundary(
     boundaries: impl IntoIterator<Item = StatusBoundary>,
 ) -> Result<Option<f64>, UnreadStatusItems> {
-    boundaries
-        .into_iter()
-        .try_fold(None, |left, boundary| match boundary {
-            StatusBoundary::Unread => Err(UnreadStatusItems),
-            StatusBoundary::Empty => Ok(left),
-            StatusBoundary::Located(x) => Ok(Some(left.map_or(x, |left: f64| left.min(x)))),
-        })
+    let mut unread = false;
+    let mut known_start: Option<f64> = None;
+    for boundary in boundaries {
+        let start = match boundary {
+            StatusBoundary::Unread => {
+                unread = true;
+                None
+            }
+            StatusBoundary::Partial(x) => {
+                unread = true;
+                Some(x)
+            }
+            StatusBoundary::Empty => None,
+            StatusBoundary::Located(x) => Some(x),
+        };
+        if let Some(x) = start {
+            known_start = Some(known_start.map_or(x, |left| left.min(x)));
+        }
+    }
+    if unread {
+        Err(UnreadStatusItems { known_start })
+    } else {
+        Ok(known_start)
+    }
 }
 
 impl AppExtras {
-    fn update(&mut self, observed: Option<f64>, complete: bool, now: Instant) {
+    fn update(&mut self, read: ExtrasRead, now: Instant) {
+        let absent = matches!(read, ExtrasRead::Absent);
+        let (observed, complete) = match read {
+            ExtrasRead::Absent => (None, true),
+            ExtrasRead::Complete(left) => (left, true),
+            ExtrasRead::Incomplete(left) => (left, false),
+        };
         let located = matches!(self.boundary, StatusBoundary::Located(_));
-        if complete && located && observed.is_none() && !self.confirming_removal {
+        let saw_item = located || matches!(self.boundary, StatusBoundary::Partial(_));
+        if complete && saw_item && observed.is_none() && !self.confirming_removal {
             self.confirming_removal = true;
             self.retry_after = None;
             return;
@@ -255,15 +290,18 @@ impl AppExtras {
         if complete {
             self.failures = 0;
             self.boundary = observed.map_or(StatusBoundary::Empty, StatusBoundary::Located);
-            // An app can publish a status item at any time. Recheck empty
-            // scans before using them to place another strip.
-            self.retry_after = None;
+            // An existing but offscreen item can reappear as soon as the menus
+            // change. Only a host without extras uses the slower discovery cadence.
+            self.retry_after = absent.then(|| now + ABSENT_EXTRAS_RECHECK);
         } else {
             self.boundary = match self.boundary {
                 StatusBoundary::Located(left) => {
                     StatusBoundary::Located(observed.map_or(left, |x| left.min(x)))
                 }
-                _ => StatusBoundary::Unread,
+                StatusBoundary::Partial(left) => {
+                    StatusBoundary::Partial(observed.map_or(left, |x| left.min(x)))
+                }
+                _ => observed.map_or(StatusBoundary::Unread, StatusBoundary::Partial),
             };
             self.failures = self.failures.saturating_add(1);
             self.retry_after = (located || self.failures > 2).then(|| now + Duration::from_secs(5));
@@ -275,6 +313,7 @@ impl AppExtras {
 pub struct StatusItems {
     apps: HashMap<Retained<NSRunningApplication>, AppExtras>,
     display_epoch: u64,
+    menu_owner: Option<i32>,
 }
 
 impl StatusItems {
@@ -288,10 +327,12 @@ impl StatusItems {
     pub fn start(
         &mut self,
         display_epoch: u64,
+        owner: i32,
         bar_width: f64,
         bar_height: f64,
     ) -> Result<Option<f64>, UnreadStatusItems> {
         self.select_display(display_epoch);
+        let owner_changed = self.menu_owner.replace(owner) != Some(owner);
         let me = std::process::id() as i32;
         let previous = std::mem::take(&mut self.apps);
         for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
@@ -307,9 +348,11 @@ impl StatusItems {
             }
             // NSRunningApplication equality distinguishes a reused PID.
             let mut extras = previous.get(&app).copied().unwrap_or_default();
-            if extras.retry_after.is_none_or(|time| Instant::now() >= time) {
-                let (observed, complete) = app_extras(pid, bar_width, bar_height);
-                extras.update(observed, complete, Instant::now());
+            if (owner_changed && pid == owner)
+                || extras.retry_after.is_none_or(|time| Instant::now() >= time)
+            {
+                let read = app_extras(pid, bar_width, bar_height);
+                extras.update(read, Instant::now());
             }
             if !app.isTerminated() {
                 self.apps.insert(app, extras);
@@ -319,24 +362,32 @@ impl StatusItems {
     }
 }
 
-fn app_extras(pid: i32, bar_width: f64, bar_height: f64) -> (Option<f64>, bool) {
+fn app_extras(pid: i32, bar_width: f64, bar_height: f64) -> ExtrasRead {
     // SAFETY: any pid is accepted; a gone process makes later calls fail.
     let element = unsafe { AXUIElement::new_application(pid) };
     // SAFETY: a plain setter on a live element.
     unsafe { element.set_messaging_timeout(EXTRAS_TIMEOUT) };
     let extras = match attribute(&element, "AXExtrasMenuBar") {
         Ok(value) => value.downcast::<AXUIElement>().ok(),
-        Err(AXError::NoValue | AXError::AttributeUnsupported) => return (None, true),
-        Err(_) => return (None, false),
+        Err(AXError::NoValue | AXError::AttributeUnsupported) => return ExtrasRead::Absent,
+        Err(_) => return ExtrasRead::Incomplete(None),
     };
     let Some(children) = extras.and_then(|bar| children(&bar, EXTRAS_TIMEOUT)) else {
-        return (None, false);
+        return ExtrasRead::Incomplete(None);
     };
-    leftmost(
+    if children.is_empty() {
+        return ExtrasRead::Absent;
+    }
+    let (left, complete) = leftmost(
         children.iter().map(|item| frame(item)),
         bar_width,
         bar_height,
-    )
+    );
+    if complete {
+        ExtrasRead::Complete(left)
+    } else {
+        ExtrasRead::Incomplete(left)
+    }
 }
 
 /// A partial scan still supplies a tighter boundary when an earlier item was
@@ -506,16 +557,36 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_scan_remains_due_on_the_next_measurement() {
+    fn existing_offscreen_extras_remain_due_on_the_next_measurement() {
         let mut app = AppExtras::default();
         let now = Instant::now();
-        app.update(None, true, now);
+        app.update(ExtrasRead::Complete(None), now);
         assert!(
             app.retry_after.is_none(),
-            "a cached empty scan cannot establish free space"
+            "offscreen extras can reappear without an app relaunch"
         );
-        app.update(Some(820.0), true, now + Duration::from_millis(750));
+        app.update(
+            ExtrasRead::Complete(Some(820.0)),
+            now + Duration::from_millis(750),
+        );
         assert_eq!(status_boundary([app.boundary]), Ok(Some(820.0)));
+    }
+
+    #[test]
+    fn structural_absence_is_rechecked_on_the_slower_discovery_cadence() {
+        let now = Instant::now();
+        let mut app = AppExtras::default();
+        app.update(ExtrasRead::Absent, now);
+        assert_eq!(app.boundary, StatusBoundary::Empty);
+        assert_eq!(app.retry_after, Some(now + ABSENT_EXTRAS_RECHECK));
+        assert!(app.retry_after.unwrap() > now + Duration::from_millis(750));
+
+        app.update(
+            ExtrasRead::Complete(Some(820.0)),
+            now + ABSENT_EXTRAS_RECHECK,
+        );
+        assert_eq!(app.boundary, StatusBoundary::Located(820.0));
+        assert_eq!(app.retry_after, None);
     }
 
     #[test]
@@ -524,18 +595,31 @@ mod tests {
         let mut app = AppExtras::default();
         let neighbor = StatusBoundary::Located(1250.0);
         for observed in [None, Some(1100.0)] {
-            app.update(observed, false, now);
+            app.update(ExtrasRead::Incomplete(observed), now);
             assert_eq!(
                 status_boundary([neighbor, app.boundary]),
-                Err(UnreadStatusItems)
+                Err(UnreadStatusItems {
+                    known_start: Some(observed.unwrap_or(1250.0))
+                })
             );
         }
-        app.update(None, true, now);
+        app.update(ExtrasRead::Complete(None), now);
+        assert_eq!(
+            status_boundary([neighbor, app.boundary]),
+            Err(UnreadStatusItems {
+                known_start: Some(1100.0)
+            })
+        );
+        assert_eq!(app.retry_after, None);
+        app.update(ExtrasRead::Complete(None), now);
         assert_eq!(status_boundary([app.boundary]), Ok(None));
         assert_eq!(status_boundary([neighbor, app.boundary]), Ok(Some(1250.0)));
-        app.update(None, false, now);
-        assert_eq!(status_boundary([app.boundary]), Err(UnreadStatusItems));
-        app.update(Some(820.0), true, now);
+        app.update(ExtrasRead::Incomplete(None), now);
+        assert_eq!(
+            status_boundary([app.boundary]),
+            Err(UnreadStatusItems { known_start: None })
+        );
+        app.update(ExtrasRead::Complete(Some(820.0)), now);
         assert_eq!(status_boundary([neighbor, app.boundary]), Ok(Some(820.0)));
     }
 
@@ -543,12 +627,12 @@ mod tests {
     fn incomplete_status_read_cannot_expand_available_space() {
         let now = Instant::now();
         let mut app = AppExtras::default();
-        app.update(Some(750.0), true, now);
+        app.update(ExtrasRead::Complete(Some(750.0)), now);
         for observed in [None, Some(1250.0)] {
-            app.update(observed, false, now);
+            app.update(ExtrasRead::Incomplete(observed), now);
             assert_eq!(app.boundary, StatusBoundary::Located(750.0));
         }
-        app.update(Some(730.0), false, now);
+        app.update(ExtrasRead::Incomplete(Some(730.0)), now);
         assert_eq!(app.boundary, StatusBoundary::Located(730.0));
         let (left, complete) = leftmost(
             [read_frame(Err(AXError::InvalidUIElement))].into_iter(),
@@ -556,11 +640,12 @@ mod tests {
             30.0,
         );
         assert!(!complete);
-        app.update(left, complete, now);
+        app.update(ExtrasRead::Incomplete(left), now);
         assert_eq!(app.boundary, StatusBoundary::Located(730.0));
-        app.update(None, true, now);
+        app.update(ExtrasRead::Absent, now);
         assert_eq!(app.boundary, StatusBoundary::Located(730.0));
-        app.update(None, true, now);
+        assert_eq!(app.retry_after, None);
+        app.update(ExtrasRead::Absent, now);
         assert_eq!(app.boundary, StatusBoundary::Empty);
     }
 

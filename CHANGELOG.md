@@ -23,6 +23,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- A faixa central preserva a posição durante uma falha passageira na leitura
+  dos ícones da barra. Aplicativos sem ícones são consultados com menos
+  frequência para reduzir o uso de CPU.
 - O painel aberto fica alinhado ao provedor enquanto a faixa couber na posição
   atual. A faixa aguarda uma leitura dos ícones da barra quando falta uma
   medida confiável.

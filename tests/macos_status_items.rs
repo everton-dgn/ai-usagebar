@@ -13,6 +13,7 @@ mod menu_bar {
         Red,
     }
 
+    #[derive(Clone)]
     pub struct Chip {
         pub id: String,
         pub stale: bool,
@@ -81,7 +82,8 @@ mod menu_space {
     }
     pub fn app_menu_end(_owner: i32, _bar_width: f64) -> Option<MenuEnd> {
         let end = MENU_END.get().filter(|_| trusted());
-        if let Some((started, wait)) = NEXT_READ.lock().unwrap().take() {
+        let next_read = NEXT_READ.lock().unwrap().take();
+        if let Some((started, wait)) = next_read {
             started.send(()).unwrap();
             wait.recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap();
@@ -95,13 +97,16 @@ mod menu_space {
         pub fn start(
             &mut self,
             _display_epoch: u64,
+            _owner: i32,
             _bar_width: f64,
             _bar_height: f64,
         ) -> Result<Option<f64>, UnreadStatusItems> {
             EXTRAS_READABLE
                 .get()
                 .then(|| EXTRAS_START.get())
-                .ok_or(UnreadStatusItems)
+                .ok_or(UnreadStatusItems {
+                    known_start: EXTRAS_START.get(),
+                })
         }
     }
 }
@@ -920,7 +925,52 @@ fn main() {
         "shorter menus restore the strip without another activation",
         || centered(left, right),
     );
+    // One slow status-item host must not flash the strip out and back in.
+    items.highlight(Some(0));
+    let anchored = panel.frame();
+    let mut wide = more.clone();
+    wide[0].value = Some("12345%".into());
+    items.sync(&wide, &more_tips, true, None);
+    assert_eq!(panel.frame(), anchored, "refresh keeps the active anchor");
+
+    menu_space::EXTRAS_READABLE.set(false);
+    let wait_for_read = |label, observed: std::sync::mpsc::Receiver<()>| {
+        let mut captured = false;
+        wait_for(label, || {
+            captured |= observed.try_recv().is_ok();
+            captured
+        });
+    };
+    let (unread, release_unread) = menu_space::delay_one_read();
+    wait_for_read("worker captured the unread status items", unread);
+    menu_space::EXTRAS_READABLE.set(true);
+    let (retry, release_retry) = menu_space::delay_one_read();
+    release_unread.send(()).unwrap();
+    wait_for_read("the unread result triggered a retry", retry);
+    assert!(
+        panel.isVisible(),
+        "one unread status sample flashed the strip"
+    );
+    assert_eq!(
+        panel.frame().origin,
+        anchored.origin,
+        "one unread sample moved the active anchor"
+    );
+    assert!(
+        panel.frame().max().x <= right,
+        "the active anchor still fits"
+    );
+    wait_for(
+        "a stalled retry expires without keeping stale bounds",
+        || !panel.isVisible(),
+    );
+    release_retry.send(()).unwrap();
+    wait_for("a complete retry restores placement", || {
+        centered(left, right)
+    });
+
     items.highlight(None);
+    items.sync(&more, &more_tips, true, None);
     let shifted_left = left + 100.0;
     menu_space::MENU_END.set(menu_end(Some(shifted_left), true));
     wait_for(

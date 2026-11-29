@@ -39,7 +39,13 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(750);
 
 struct Edges {
     generation: u64,
-    bounds: Option<(f64, Option<f64>)>,
+    reading: EdgeReading,
+}
+
+enum EdgeReading {
+    Measured(f64, Option<f64>),
+    ExtrasUnread(f64, Option<f64>),
+    Unavailable,
 }
 
 struct Measurement {
@@ -59,6 +65,7 @@ struct Placement {
     display_epoch: Cell<u64>,
     menu_owner: Cell<Option<i32>>,
     edges: Cell<Option<(f64, Option<f64>)>>,
+    extras_retry_until: Cell<Option<Instant>>,
     requests: Sender<Measurement>,
     replies: Receiver<Edges>,
     pending: Cell<bool>,
@@ -119,14 +126,21 @@ impl CenterBar {
                 let edges = objc2::rc::autoreleasepool(|_| {
                     // Sample the foreground menus last: scanning status items from
                     // many processes can take longer than reading this single app.
-                    let right = menu_space::trusted()
-                        .then(|| status_items.start(job.display_epoch, job.width, job.height))
-                        .and_then(Result::ok);
+                    let right = menu_space::trusted().then(|| {
+                        status_items.start(job.display_epoch, job.owner, job.width, job.height)
+                    });
                     let end = menu_space::app_menu_end(job.owner, job.width);
                     let left = menu_space::stable_menu_end(end, job.generation, &mut last_partial);
+                    let reading = match (left, right) {
+                        (Some(left), Some(Ok(right))) => EdgeReading::Measured(left, right),
+                        (Some(left), Some(Err(unread))) => {
+                            EdgeReading::ExtrasUnread(left, unread.known_start)
+                        }
+                        _ => EdgeReading::Unavailable,
+                    };
                     Edges {
                         generation: job.generation,
-                        bounds: left.zip(right),
+                        reading,
                     }
                 });
                 if results.send(edges).is_err() {
@@ -143,6 +157,7 @@ impl CenterBar {
             display_epoch: Cell::new(0),
             menu_owner: Cell::new(None),
             edges: Cell::new(None),
+            extras_retry_until: Cell::new(None),
             requests,
             replies,
             pending: Cell::new(false),
@@ -289,6 +304,7 @@ impl Placement {
     fn invalidate(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.edges.set(None);
+        self.extras_retry_until.set(None);
         self.last_request.set(None);
         self.quick_retries.set(2);
     }
@@ -296,6 +312,42 @@ impl Placement {
     fn hide(&self) {
         if self.panel.isVisible() {
             self.panel.orderOut(None);
+        }
+    }
+
+    fn accept_sample(&self, sample: Edges, now: Instant) {
+        self.pending.set(false);
+        if sample.generation != self.generation.get() {
+            return;
+        }
+        match sample.reading {
+            EdgeReading::Measured(left, right) => {
+                self.edges.set(Some((left, right)));
+                self.extras_retry_until.set(None);
+                self.quick_retries.set(0);
+                return;
+            }
+            EdgeReading::ExtrasUnread(left, known_start)
+                if self.extras_retry_until.get().is_none() && self.panel.isVisible() =>
+            {
+                if let Some((previous_left, right)) = self.edges.get() {
+                    // Keep only the visible, still-fitting frame during one prompt retry.
+                    // A slow host cannot move the strip into unmeasured space.
+                    let right = right.into_iter().chain(known_start).reduce(f64::min);
+                    self.edges.set(Some((left.max(previous_left), right)));
+                    self.extras_retry_until.set(Some(now + SAMPLE_INTERVAL));
+                    self.last_request.set(None);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.edges.set(None);
+        self.extras_retry_until.set(None);
+        self.held.set(false);
+        if self.quick_retries.get() > 0 {
+            self.quick_retries.set(self.quick_retries.get() - 1);
+            self.last_request.set(None);
         }
     }
 
@@ -311,29 +363,27 @@ impl Placement {
             self.held.set(false);
             self.invalidate();
         }
+        let now = Instant::now();
         let sample = self.replies.try_recv().ok();
         let received = sample.is_some();
         if let Some(sample) = sample {
-            self.pending.set(false);
-            if sample.generation == self.generation.get() {
-                if sample.bounds.is_none() {
-                    self.held.set(false);
-                    if self.quick_retries.get() > 0 {
-                        self.quick_retries.set(self.quick_retries.get() - 1);
-                        self.last_request.set(None);
-                    }
-                } else {
-                    self.quick_retries.set(0);
-                }
-                self.edges.set(sample.bounds);
-            }
+            self.accept_sample(sample, now);
+        }
+        let retry_expired = self
+            .extras_retry_until
+            .get()
+            .is_some_and(|until| now >= until);
+        if retry_expired {
+            self.edges.set(None);
+            self.extras_retry_until.set(None);
+            self.held.set(false);
         }
         let due = !self.pending.get()
             && self
                 .last_request
                 .get()
                 .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL);
-        if !force_layout && !layout_changed && !received && (!available || !due) {
+        if !force_layout && !layout_changed && !received && !retry_expired && (!available || !due) {
             return;
         }
         let Some(owner) = owner.filter(|_| available) else {
@@ -391,6 +441,21 @@ impl Placement {
         }
         let right = right.min(frame.max().x);
         let housing = menu_space::camera_housing(&screen);
+        let old = self.panel.frame();
+        let waiting_for_extras = self.extras_retry_until.get().is_some();
+        let anchored = (self.held.get() || waiting_for_extras)
+            && old.size.width > 0.0
+            && old.origin.x >= left
+            && old.max().x <= right
+            && housing.is_none_or(|(start, end)| old.max().x <= start || old.origin.x >= end)
+            && (old.max().y - top).abs() <= 1.0
+            && old.size.height == bar;
+        if waiting_for_extras {
+            if !anchored {
+                self.hide();
+            }
+            return;
+        }
         let (span_left, span_right) = menu_space::free_span(left, right, housing);
         let width = self.stack.fittingSize().width.ceil();
         let Some(x) = menu_space::centered_x(width, span_left, span_right) else {
@@ -398,14 +463,6 @@ impl Placement {
             self.hide();
             return;
         };
-        let old = self.panel.frame();
-        let anchored = self.held.get()
-            && old.size.width > 0.0
-            && old.origin.x >= left
-            && old.max().x <= right
-            && housing.is_none_or(|(start, end)| old.max().x <= start || old.origin.x >= end)
-            && (old.max().y - top).abs() <= 1.0
-            && old.size.height == bar;
         let target = NSRect::new(NSPoint::new(x, top - bar), NSSize::new(width, bar));
         if !anchored {
             self.held.set(false);

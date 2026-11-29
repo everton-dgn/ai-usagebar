@@ -56,6 +56,8 @@ pub(crate) struct SectionProjection {
     /// it, and that declaration is what the frontend reads instead of guessing
     /// from the label.
     pub headline: MetricHeadline,
+    /// This quota applies to one model rather than the whole account.
+    pub model_scoped: bool,
 }
 
 struct SectionBuilder(Vec<SectionProjection>);
@@ -76,6 +78,7 @@ impl SectionBuilder {
                         window: None,
                         group: None,
                         headline: MetricHeadline::Percent,
+                        model_scoped: false,
                     }
                 })
                 .collect(),
@@ -93,6 +96,7 @@ impl SectionBuilder {
             window: None,
             group: None,
             headline: MetricHeadline::Percent,
+            model_scoped: false,
         });
     }
 
@@ -106,6 +110,7 @@ impl SectionBuilder {
             window: None,
             group: None,
             headline: MetricHeadline::Percent,
+            model_scoped: false,
         });
     }
 
@@ -120,6 +125,7 @@ impl SectionBuilder {
             window: None,
             group: None,
             headline,
+            model_scoped: false,
         });
     }
 
@@ -138,6 +144,7 @@ impl SectionBuilder {
             window: Some(window),
             group: None,
             headline: MetricHeadline::Percent,
+            model_scoped: false,
         });
     }
 
@@ -153,6 +160,7 @@ impl SectionBuilder {
             window: None,
             group: Some(group),
             headline: MetricHeadline::Percent,
+            model_scoped: false,
         });
     }
 }
@@ -431,7 +439,7 @@ fn anthropic_sections(
     push_window(&mut v, "Session (5h)", &s.session, now, tol, true);
     push_window(&mut v, "Weekly (7d)", &s.weekly, now, tol, true);
     if let Some(w) = &s.sonnet {
-        push_window(&mut v, "Sonnet only", w, now, tol, false);
+        push_window(&mut v, "Sonnet only", w, now, tol, false).model_scoped = true;
     }
     for sw in &s.scoped {
         push_window(
@@ -441,7 +449,8 @@ fn anthropic_sections(
             now,
             tol,
             false,
-        );
+        )
+        .model_scoped = true;
     }
     if let Some(e) = &s.extra {
         v.push(Section::Spacer);
@@ -1504,14 +1513,14 @@ fn modelstudio_sections(
     v
 }
 
-fn push_window(
-    sections: &mut SectionBuilder,
+fn push_window<'a>(
+    sections: &'a mut SectionBuilder,
     label: &str,
     w: &crate::usage::UsageWindow,
     now: DateTime<Utc>,
     tol: u32,
     show_pacing: bool,
-) {
+) -> &'a mut SectionProjection {
     let pct = w.utilization_pct.clamp(0, 100) as u16;
     let reset_text = countdown::format(w.resets_at, now);
     let footnote = if show_pacing {
@@ -1535,6 +1544,7 @@ fn push_window(
         w.resets_at,
         w.window_duration,
     );
+    sections.0.last_mut().expect("just pushed a window metric")
 }
 
 #[cfg(test)]

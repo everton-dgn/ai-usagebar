@@ -23,6 +23,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- Na opção **Semanal**, a barra de menus mostra o consumo semanal geral do
+  Claude. Em **Maior uso**, compara as cotas da conta. Limites por modelo,
+  como Fable e Sonnet, continuam visíveis no painel.
 - A conta Claude em uso passa a ser a dona da sessão guardada no Chaves, lida
   do identificador de conta gravado no próprio token. Antes valia o arquivo
   `~/.claude.json`, que as sessões abertas do Claude Code regravam: a estrela

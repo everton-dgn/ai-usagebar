@@ -447,6 +447,7 @@ fn best_metric(entry: &Value, window: UsageWindow, fallback: bool) -> Option<&Va
         .as_array()?
         .iter()
         .filter(|section| section.get("type").and_then(Value::as_str) == Some("metric"))
+        .filter(|section| section.get("model_scoped").and_then(Value::as_bool) != Some(true))
         .collect();
     let candidates: Vec<&Value> = metrics
         .iter()
@@ -1003,6 +1004,40 @@ mod tests {
             selected_id(&report, "missing", UsageWindow::Auto, None),
             Some("claude")
         );
+    }
+
+    #[test]
+    fn claude_model_limits_do_not_drive_account_usage_in_the_menu_bar() {
+        let mut report = json!({"entries":[
+            {"id":"anthropic@conta3", "display_name":"Claude · conta3", "sections":[
+                {"type":"metric", "label":"Session (5h)", "percent":0, "window_secs":18000},
+                {"type":"metric", "label":"Weekly (7d)", "percent":76, "window_secs":604800},
+                {"type":"metric", "label":"Fable (7d)", "percent":99, "window_secs":604800, "model_scoped":true}
+            ]},
+            {"id":"anthropic@work", "display_name":"Claude · work", "sections":[
+                {"type":"metric", "label":"Weekly (7d)", "percent":80, "window_secs":604800}
+            ]}
+        ]});
+        for window in [UsageWindow::Weekly, UsageWindow::Auto] {
+            let view = View {
+                color_value: true,
+                ..view("anthropic@conta3", false, true, window, None)
+            };
+            let chip = &chips(&report, &view)[0];
+            assert_eq!(chip.value.as_deref(), Some("76%"));
+            assert_eq!(chip.level, Some(Level::Yellow));
+            assert_eq!(tooltip(&report, &view), "Claude · conta3 · 76%");
+            assert_eq!(
+                selected_id(&report, HIGHEST_PROVIDER, window, None),
+                Some("anthropic@work")
+            );
+        }
+        report["entries"][0]["sections"][0]["percent"] = json!(91);
+        let entry = &report["entries"][0];
+        assert_eq!(headline(entry, UsageWindow::Weekly), "76%");
+        assert_eq!(headline(entry, UsageWindow::Session), "91%");
+        assert_eq!(headline(entry, UsageWindow::Auto), "91%");
+        assert_eq!(headline(entry, UsageWindow::Monthly), "91%");
     }
 
     #[test]

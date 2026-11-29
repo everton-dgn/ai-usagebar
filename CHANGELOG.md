@@ -23,6 +23,17 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- O painel aberto fica alinhado ao provedor enquanto a faixa couber na posição
+  atual. A faixa aguarda uma leitura dos ícones da barra quando falta uma
+  medida confiável.
+- Fechar o painel ao voltar para o mesmo aplicativo mantém visível a faixa
+  central dos provedores na barra de menus.
+- A faixa central dos provedores se oculta em tela cheia e quando os menus
+  do aplicativo deixam pouco espaço. Ela volta ao centro do espaço livre
+  quando os indicadores cabem novamente.
+- Na opção **Semanal**, a barra de menus mostra o consumo semanal geral do
+  Claude. Em **Maior uso**, compara as cotas da conta. Limites por modelo,
+  como Fable e Sonnet, continuam visíveis no painel.
 - A conta Claude em uso passa a ser a dona da sessão guardada no Chaves, lida
   do identificador de conta gravado no próprio token. Antes valia o arquivo
   `~/.claude.json`, que as sessões abertas do Claude Code regravam: a estrela

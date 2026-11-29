@@ -3,12 +3,19 @@
 //!
 //! Both edges come from the Accessibility API: macOS 26 draws every app's
 //! status items in one system window, so the window list cannot find them.
-//! Without the permission only this app's own chart item is known.
+//! The overlay stays hidden while its available space is unknown.
 
-use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions,
+    NSRunningApplication, NSWorkspace,
+};
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFArray, CFRetained, CFString, CFType, CGRect};
+use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGRect};
+use objc2_foundation::MainThreadMarker;
+use std::collections::HashMap;
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 
 #[path = "accessibility_prompt.rs"]
 pub(crate) mod accessibility_prompt;
@@ -28,6 +35,16 @@ pub fn request_access(changed: impl Fn() + 'static) {
     accessibility_prompt::show(Box::new(changed));
 }
 
+/// The centered overlay follows the system presentation of the foreground app.
+pub fn bar_available(mtm: MainThreadMarker) -> bool {
+    let options = NSApplication::sharedApplication(mtm).currentSystemPresentationOptions();
+    !options.intersects(
+        NSApplicationPresentationOptions::FullScreen
+            | NSApplicationPresentationOptions::HideMenuBar
+            | NSApplicationPresentationOptions::AutoHideMenuBar,
+    )
+}
+
 /// Where the menus shown in the menu bar end, as Accessibility reports them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuEnd {
@@ -39,23 +56,60 @@ pub struct MenuEnd {
     pub laid_out: bool,
 }
 
-/// Where the menus shown in the menu bar end, or `None` without the
-/// permission or when Accessibility cannot read them, as for a hung app.
-pub fn app_menu_end() -> Option<MenuEnd> {
+/// Some apps always leave the last menu undrawn. Trust its visible neighbor
+/// after two matching readings of the same foreground layout.
+pub fn stable_menu_end(
+    menu: Option<MenuEnd>,
+    generation: u64,
+    previous: &mut Option<(u64, f64)>,
+) -> Option<f64> {
+    let partial = menu
+        .filter(|end| !end.laid_out)
+        .and_then(|end| end.x)
+        .map(|x| (generation, x));
+    let repeated = partial.is_some() && partial == *previous;
+    *previous = partial;
+    menu.filter(|end| end.laid_out || repeated)
+        .and_then(|end| end.x)
+}
+
+/// An accessory app can take focus without changing whose menus are on screen.
+pub fn menu_owner() -> Option<i32> {
+    NSWorkspace::sharedWorkspace()
+        .menuBarOwningApplication()
+        .map(|app| app.processIdentifier())
+        .filter(|&pid| pid != std::process::id() as i32)
+}
+
+/// Where the menu owner's menus end, or `None` without the permission or
+/// when Accessibility cannot read them, as for a hung app.
+pub fn app_menu_end(pid: i32, primary_width: f64) -> Option<MenuEnd> {
     if !trusted() {
-        return None;
-    }
-    // An accessory app in front, such as this one or a launcher, leaves the
-    // menu bar to the last regular app; its own menus are never on screen.
-    let app = NSWorkspace::sharedWorkspace().menuBarOwningApplication()?;
-    let pid = app.processIdentifier();
-    if pid == std::process::id() as i32 {
         return None;
     }
     // SAFETY: any pid is accepted; a gone process makes later calls fail.
     let element = unsafe { AXUIElement::new_application(pid) };
     // SAFETY: a plain setter on a live element.
     unsafe { element.set_messaging_timeout(MENUS_TIMEOUT) };
+    // A native fullscreen Space can keep the menu bar visible. AX identifies
+    // the focused fullscreen window even during presentation-option changes.
+    if let Some(window) = attribute(&element, "AXFocusedWindow")
+        .ok()
+        .and_then(|value| value.downcast::<AXUIElement>().ok())
+    {
+        // SAFETY: the retained AX window is live for the call.
+        unsafe { window.set_messaging_timeout(MENUS_TIMEOUT) };
+        if attribute(&window, "AXFullScreen")
+            .ok()
+            .and_then(|value| value.downcast::<CFBoolean>().ok())
+            .is_some_and(|flag| flag.value())
+            && frame(&window).ok().flatten().is_some_and(|rect| {
+                rect.origin.x >= -1.0 && rect.origin.x < primary_width && rect.origin.y.abs() <= 1.0
+            })
+        {
+            return None;
+        }
+    }
     let bar = attribute(&element, "AXMenuBar")
         .ok()?
         .downcast::<AXUIElement>()
@@ -129,19 +183,24 @@ fn attribute(element: &AXUIElement, name: &'static str) -> Result<CFRetained<CFT
 }
 
 /// `element`'s frame when Accessibility reports it drawn, or the error when
-/// the app did not answer in time.
+/// the frame could not be read reliably.
 fn frame(element: &AXUIElement) -> Result<Option<CGRect>, AXError> {
-    let value = match attribute(element, "AXFrame") {
-        Ok(value) => value.downcast::<AXValue>().ok(),
-        Err(AXError::CannotComplete) => return Err(AXError::CannotComplete),
-        Err(_) => None,
+    read_frame(attribute(element, "AXFrame"))
+}
+
+fn read_frame(attribute: Result<CFRetained<CFType>, AXError>) -> Result<Option<CGRect>, AXError> {
+    let value = match attribute {
+        Err(AXError::NoValue | AXError::AttributeUnsupported) => return Ok(None),
+        result => result?
+            .downcast::<AXValue>()
+            .map_err(|_| AXError::Failure)?,
     };
-    Ok(value.and_then(|value| {
-        let mut rect = CGRect::default();
-        // SAFETY: an AXFrame value holds a CGRect, written into `rect`.
-        let ok = unsafe { value.value(AXValueType::CGRect, NonNull::from(&mut rect).cast()) };
-        ok.then_some(rect).filter(on_screen)
-    }))
+    let mut rect = CGRect::default();
+    // SAFETY: AXValue checks the requested type before writing into `rect`.
+    let ok = unsafe { value.value(AXValueType::CGRect, NonNull::from(&mut rect).cast()) };
+    ok.then_some(rect)
+        .ok_or(AXError::Failure)
+        .map(|rect| Some(rect).filter(on_screen))
 }
 
 /// Whether Accessibility reports `rect` as drawn. A menu that is not, such as
@@ -151,66 +210,188 @@ fn on_screen(rect: &CGRect) -> bool {
     rect.size.width >= 1.0 && rect.size.height >= 1.0
 }
 
-/// The left edge of the leftmost status item, from every other app's menu
-/// extras and `own` (this app's chart item, which Accessibility cannot ask
-/// this process about without blocking it).
-pub fn status_items_start(own: Option<f64>, bar_height: f64) -> Option<f64> {
-    if !trusted() {
-        return own;
-    }
-    let me = std::process::id() as i32;
-    NSWorkspace::sharedWorkspace()
-        .runningApplications()
-        .iter()
-        .filter(|app| app.activationPolicy() != NSApplicationActivationPolicy::Prohibited)
-        .map(|app| app.processIdentifier())
-        .filter(|pid| *pid != me)
-        .filter_map(|pid| {
-            // SAFETY: any pid is accepted; a gone process makes later calls fail.
-            let element = unsafe { AXUIElement::new_application(pid) };
-            // SAFETY: a plain setter on a live element.
-            unsafe { element.set_messaging_timeout(EXTRAS_TIMEOUT) };
-            let extras = attribute(&element, "AXExtrasMenuBar")
-                .ok()?
-                .downcast::<AXUIElement>()
-                .ok()?;
-            leftmost(
-                children(&extras, MENUS_TIMEOUT)?
-                    .iter()
-                    .map(|item| frame(item)),
-                bar_height,
-            )
-        })
-        .chain(own)
-        .reduce(f64::min)
+/// Last evidence for one running process. A timeout cannot turn an item
+/// observed further left into free space. Confirm its removal on a second scan.
+#[derive(Clone, Copy, Default)]
+struct AppExtras {
+    boundary: StatusBoundary,
+    retry_after: Option<Instant>,
+    confirming_removal: bool,
+    failures: u8,
 }
 
-/// The left edge of the leftmost status item with these frames that sits in
-/// the menu bar. Items not drawn are skipped; once the app stops answering,
-/// the items read so far count.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum StatusBoundary {
+    #[default]
+    Unread,
+    Empty,
+    Located(f64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnreadStatusItems;
+
+fn status_boundary(
+    boundaries: impl IntoIterator<Item = StatusBoundary>,
+) -> Result<Option<f64>, UnreadStatusItems> {
+    boundaries
+        .into_iter()
+        .try_fold(None, |left, boundary| match boundary {
+            StatusBoundary::Unread => Err(UnreadStatusItems),
+            StatusBoundary::Empty => Ok(left),
+            StatusBoundary::Located(x) => Ok(Some(left.map_or(x, |left: f64| left.min(x)))),
+        })
+}
+
+impl AppExtras {
+    fn update(&mut self, observed: Option<f64>, complete: bool, now: Instant) {
+        let located = matches!(self.boundary, StatusBoundary::Located(_));
+        if complete && located && observed.is_none() && !self.confirming_removal {
+            self.confirming_removal = true;
+            self.retry_after = None;
+            return;
+        }
+        self.confirming_removal = false;
+        if complete {
+            self.failures = 0;
+            self.boundary = observed.map_or(StatusBoundary::Empty, StatusBoundary::Located);
+            // An app can publish a status item at any time. Recheck empty
+            // scans before using them to place another strip.
+            self.retry_after = None;
+        } else {
+            self.boundary = match self.boundary {
+                StatusBoundary::Located(left) => {
+                    StatusBoundary::Located(observed.map_or(left, |x| left.min(x)))
+                }
+                _ => StatusBoundary::Unread,
+            };
+            self.failures = self.failures.saturating_add(1);
+            self.retry_after = (located || self.failures > 2).then(|| now + Duration::from_secs(5));
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct StatusItems {
+    apps: HashMap<Retained<NSRunningApplication>, AppExtras>,
+    display_epoch: u64,
+}
+
+impl StatusItems {
+    fn select_display(&mut self, display_epoch: u64) {
+        if self.display_epoch != display_epoch {
+            self.apps.clear();
+            self.display_epoch = display_epoch;
+        }
+    }
+
+    pub fn start(
+        &mut self,
+        display_epoch: u64,
+        bar_width: f64,
+        bar_height: f64,
+    ) -> Result<Option<f64>, UnreadStatusItems> {
+        self.select_display(display_epoch);
+        let me = std::process::id() as i32;
+        let previous = std::mem::take(&mut self.apps);
+        for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+            let pid = app.processIdentifier();
+            // NSWorkspace also lists XPC services and system helpers that
+            // never launch an NSApplication. Wait for AppKit's launch
+            // notification before treating a process as a status-item host.
+            if pid == me
+                || app.activationPolicy() == NSApplicationActivationPolicy::Prohibited
+                || !app.isFinishedLaunching()
+            {
+                continue;
+            }
+            // NSRunningApplication equality distinguishes a reused PID.
+            let mut extras = previous.get(&app).copied().unwrap_or_default();
+            if extras.retry_after.is_none_or(|time| Instant::now() >= time) {
+                let (observed, complete) = app_extras(pid, bar_width, bar_height);
+                extras.update(observed, complete, Instant::now());
+            }
+            if !app.isTerminated() {
+                self.apps.insert(app, extras);
+            }
+        }
+        status_boundary(self.apps.values().map(|app| app.boundary))
+    }
+}
+
+fn app_extras(pid: i32, bar_width: f64, bar_height: f64) -> (Option<f64>, bool) {
+    // SAFETY: any pid is accepted; a gone process makes later calls fail.
+    let element = unsafe { AXUIElement::new_application(pid) };
+    // SAFETY: a plain setter on a live element.
+    unsafe { element.set_messaging_timeout(EXTRAS_TIMEOUT) };
+    let extras = match attribute(&element, "AXExtrasMenuBar") {
+        Ok(value) => value.downcast::<AXUIElement>().ok(),
+        Err(AXError::NoValue | AXError::AttributeUnsupported) => return (None, true),
+        Err(_) => return (None, false),
+    };
+    let Some(children) = extras.and_then(|bar| children(&bar, EXTRAS_TIMEOUT)) else {
+        return (None, false);
+    };
+    leftmost(
+        children.iter().map(|item| frame(item)),
+        bar_width,
+        bar_height,
+    )
+}
+
+/// A partial scan still supplies a tighter boundary when an earlier item was
+/// observed before the timeout.
 fn leftmost(
     frames: impl Iterator<Item = Result<Option<CGRect>, AXError>>,
+    bar_width: f64,
     bar_height: f64,
-) -> Option<f64> {
-    frames
-        .map_while(Result::ok)
-        .flatten()
-        .filter(|rect| rect.origin.y < bar_height)
-        .map(|rect| rect.origin.x)
-        .reduce(f64::min)
+) -> (Option<f64>, bool) {
+    let mut left: Option<f64> = None;
+    for rect in frames {
+        match rect {
+            Err(_) => return (left, false),
+            Ok(Some(rect))
+                if (0.0..bar_width).contains(&rect.origin.x)
+                    && (0.0..bar_height).contains(&rect.origin.y) =>
+            {
+                left = Some(left.map_or(rect.origin.x, |x| x.min(rect.origin.x)));
+            }
+            _ => {}
+        }
+    }
+    (left, true)
 }
 
-/// Where a `width`-wide strip starts so it sits in the middle of the free
-/// stretch `left..right`. With the left edge unknown or no room, it takes the
-/// middle of the screen `(x, width)`, pulled left of `right` when that would
-/// cover the status items.
-pub fn centered_x(width: f64, screen: (f64, f64), left: Option<f64>, right: Option<f64>) -> f64 {
-    let middle = screen.0 + (screen.1 - width) / 2.0;
-    match (left, right) {
-        (Some(left), Some(right)) if right - left >= width => left + (right - left - width) / 2.0,
-        (_, Some(right)) => middle.min(right - width).max(screen.0),
-        _ => middle,
+/// The camera housing divides a notched display's menu bar in two.
+pub fn free_span(left: f64, right: f64, housing: Option<(f64, f64)>) -> (f64, f64) {
+    if let Some((start, end)) = housing {
+        let before = right.min(start);
+        let after = left.max(end);
+        if before.floor() - left.ceil() >= right.floor() - after.ceil() {
+            (left, before)
+        } else {
+            (after, right)
+        }
+    } else {
+        (left, right)
     }
+}
+
+pub fn camera_housing(screen: &objc2_app_kit::NSScreen) -> Option<(f64, f64)> {
+    if !objc2::available!(macos = 12.0) {
+        return None;
+    }
+    let before = screen.auxiliaryTopLeftArea();
+    let after = screen.auxiliaryTopRightArea();
+    (before.size.width > 0.0 && after.size.width > 0.0).then(|| (before.max().x, after.origin.x))
+}
+
+/// Return the centered origin only if the whole strip fits on this display.
+pub fn centered_x(width: f64, left: f64, right: f64) -> Option<f64> {
+    // NSPanel aligns the origin to whole screen points, including on Retina.
+    let left = left.ceil();
+    let right = right.floor();
+    (width > 0.0 && right - left >= width).then(|| (left + (right - left - width) / 2.0).floor())
 }
 
 #[cfg(test)]
@@ -269,48 +450,165 @@ mod tests {
     }
 
     #[test]
+    fn partial_menu_end_must_repeat_in_the_same_generation() {
+        let mut previous = None;
+        let partial = |x| {
+            Some(MenuEnd {
+                x: Some(x),
+                laid_out: false,
+            })
+        };
+        assert_eq!(stable_menu_end(partial(42.0), 0, &mut previous), None);
+        assert_eq!(stable_menu_end(partial(80.0), 0, &mut previous), None);
+        assert_eq!(stable_menu_end(partial(80.0), 1, &mut previous), None);
+        assert_eq!(stable_menu_end(partial(80.0), 1, &mut previous), Some(80.0));
+        assert_eq!(stable_menu_end(None, 1, &mut previous), None);
+        assert_eq!(stable_menu_end(partial(80.0), 1, &mut previous), None);
+    }
+
+    #[test]
     fn status_items_not_drawn_do_not_hide_the_next_ones() {
         let item = |x| Ok(Some(rect(x, 0.0, 24.0, 30.0)));
         let hidden = Ok(None);
         assert_eq!(
-            leftmost([item(1200.0), hidden, item(1100.0)].into_iter(), 30.0),
-            Some(1100.0)
+            leftmost(
+                [item(1200.0), hidden, item(1100.0)].into_iter(),
+                2000.0,
+                30.0
+            ),
+            (Some(1100.0), true)
         );
         // Items outside the menu bar do not count.
         let below = Ok(Some(rect(900.0, 40.0, 24.0, 30.0)));
         assert_eq!(
-            leftmost([item(1200.0), below].into_iter(), 30.0),
-            Some(1200.0)
+            leftmost([item(1200.0), below].into_iter(), 2000.0, 30.0),
+            (Some(1200.0), true)
         );
         // Once the app stops answering, the items read so far count.
         let timeout = Err(AXError::CannotComplete);
         assert_eq!(
-            leftmost([item(1200.0), timeout, item(1100.0)].into_iter(), 30.0),
-            Some(1200.0)
+            leftmost(
+                [item(1200.0), timeout, item(1100.0)].into_iter(),
+                2000.0,
+                30.0
+            ),
+            (Some(1200.0), false)
         );
-        assert_eq!(leftmost([hidden].into_iter(), 30.0), None);
-    }
-
-    #[test]
-    fn the_strip_centers_in_the_free_stretch() {
         assert_eq!(
-            centered_x(100.0, (0.0, 2000.0), Some(200.0), Some(1600.0)),
-            850.0
+            leftmost(
+                [item(-80.0), item(2200.0), item(1200.0)].into_iter(),
+                2000.0,
+                30.0
+            ),
+            (Some(1200.0), true)
         );
+        assert_eq!(leftmost([hidden].into_iter(), 2000.0, 30.0), (None, true));
     }
 
     #[test]
-    fn an_unknown_edge_centers_on_the_screen() {
-        assert_eq!(centered_x(100.0, (0.0, 2000.0), None, Some(1600.0)), 950.0);
-        assert_eq!(centered_x(200.0, (0.0, 2000.0), Some(400.0), None), 900.0);
+    fn an_empty_scan_remains_due_on_the_next_measurement() {
+        let mut app = AppExtras::default();
+        let now = Instant::now();
+        app.update(None, true, now);
+        assert!(
+            app.retry_after.is_none(),
+            "a cached empty scan cannot establish free space"
+        );
+        app.update(Some(820.0), true, now + Duration::from_millis(750));
+        assert_eq!(status_boundary([app.boundary]), Ok(Some(820.0)));
     }
 
     #[test]
-    fn the_strip_stays_left_of_the_status_items() {
-        assert_eq!(centered_x(100.0, (0.0, 2000.0), None, Some(1000.0)), 900.0);
+    fn a_first_timeout_cannot_establish_free_space() {
+        let now = Instant::now();
+        let mut app = AppExtras::default();
+        let neighbor = StatusBoundary::Located(1250.0);
+        for observed in [None, Some(1100.0)] {
+            app.update(observed, false, now);
+            assert_eq!(
+                status_boundary([neighbor, app.boundary]),
+                Err(UnreadStatusItems)
+            );
+        }
+        app.update(None, true, now);
+        assert_eq!(status_boundary([app.boundary]), Ok(None));
+        assert_eq!(status_boundary([neighbor, app.boundary]), Ok(Some(1250.0)));
+        app.update(None, false, now);
+        assert_eq!(status_boundary([app.boundary]), Err(UnreadStatusItems));
+        app.update(Some(820.0), true, now);
+        assert_eq!(status_boundary([neighbor, app.boundary]), Ok(Some(820.0)));
+    }
+
+    #[test]
+    fn incomplete_status_read_cannot_expand_available_space() {
+        let now = Instant::now();
+        let mut app = AppExtras::default();
+        app.update(Some(750.0), true, now);
+        for observed in [None, Some(1250.0)] {
+            app.update(observed, false, now);
+            assert_eq!(app.boundary, StatusBoundary::Located(750.0));
+        }
+        app.update(Some(730.0), false, now);
+        assert_eq!(app.boundary, StatusBoundary::Located(730.0));
+        let (left, complete) = leftmost(
+            [read_frame(Err(AXError::InvalidUIElement))].into_iter(),
+            2000.0,
+            30.0,
+        );
+        assert!(!complete);
+        app.update(left, complete, now);
+        assert_eq!(app.boundary, StatusBoundary::Located(730.0));
+        app.update(None, true, now);
+        assert_eq!(app.boundary, StatusBoundary::Located(730.0));
+        app.update(None, true, now);
+        assert_eq!(app.boundary, StatusBoundary::Empty);
+    }
+
+    #[test]
+    fn a_new_display_discards_the_previous_status_positions() {
+        let mut cache = StatusItems::default();
+        let app = NSRunningApplication::currentApplication();
+        cache.apps.insert(
+            app.clone(),
+            AppExtras {
+                boundary: StatusBoundary::Located(750.0),
+                ..Default::default()
+            },
+        );
+        cache.select_display(0);
         assert_eq!(
-            centered_x(500.0, (0.0, 2000.0), Some(900.0), Some(1200.0)),
-            700.0
+            cache.apps.get(&app).unwrap().boundary,
+            StatusBoundary::Located(750.0)
         );
+        cache.select_display(1);
+        assert!(cache.apps.is_empty());
+    }
+
+    #[test]
+    fn the_camera_housing_splits_only_the_usable_interval() {
+        assert_eq!(
+            free_span(100.0, 1000.0, Some((450.0, 520.0))),
+            (520.0, 1000.0)
+        );
+        assert_eq!(
+            free_span(100.0, 700.0, Some((450.0, 520.0))),
+            (100.0, 450.0)
+        );
+        assert_eq!(
+            free_span(550.0, 700.0, Some((450.0, 520.0))),
+            (550.0, 700.0)
+        );
+        let (left, right) = free_span(0.1, 300.0, Some((100.9, 200.0)));
+        assert_eq!(centered_x(100.0, left, right), Some(200.0));
+    }
+
+    #[test]
+    fn the_strip_centers_only_when_it_fits() {
+        assert_eq!(centered_x(100.0, 200.0, 1600.0), Some(850.0));
+        assert_eq!(centered_x(100.0, 200.0, 300.0), Some(200.0));
+        assert_eq!(centered_x(330.0, 150.0, 2435.0), Some(1127.0));
+        assert_eq!(centered_x(100.0, 200.0, 299.0), None);
+        assert_eq!(centered_x(100.0, 500.0, 300.0), None);
+        assert_eq!(centered_x(0.0, 200.0, 300.0), None);
     }
 }

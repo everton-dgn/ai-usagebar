@@ -69,6 +69,8 @@ enum ReportSection {
         /// guess; not every consumer reads it — Waybar and GNOME take their bar
         /// text from per-vendor formats instead.
         headline: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        model_scoped: bool,
         severity: String,
         reset_at: Option<DateTime<Utc>>,
         /// Full length of the reset window in seconds, present only when the
@@ -235,6 +237,7 @@ fn entry_from_state(tab: &TabId, state: &TabState, now: chrono::DateTime<Utc>) -
                     value: value_label,
                     detail: footnote,
                     headline: projected.headline.as_str().into(),
+                    model_scoped: projected.model_scoped,
                     severity: severity.as_str().into(),
                     reset_at: projected.reset_at,
                     window_secs: projected
@@ -394,6 +397,7 @@ fn json_rows(entries: &[Entry]) -> Vec<serde_json::Value> {
                         value,
                         detail,
                         headline,
+                        model_scoped,
                         severity,
                         reset_at,
                         window_secs,
@@ -409,6 +413,9 @@ fn json_rows(entries: &[Entry]) -> Vec<serde_json::Value> {
                             "reset_at": reset_at,
                         });
                         // Same rule as the `sections` serializer: absent, not null.
+                        if *model_scoped {
+                            metric["model_scoped"] = json!(true);
+                        }
                         if let Some(secs) = window_secs {
                             metric["window_secs"] = json!(secs);
                         }
@@ -488,10 +495,59 @@ mod tests {
             value: value.into(),
             detail: detail.into(),
             headline: "percent".into(),
+            model_scoped: false,
             severity: "mid".into(),
             reset_at: None,
             window_secs: None,
             group: None,
+        }
+    }
+
+    #[test]
+    fn claude_model_limits_stay_in_the_report_with_their_scope() {
+        use crate::anthropic::types::UsageResponse;
+
+        let usage: UsageResponse = serde_json::from_value(json!({
+            "five_hour": {"utilization": 0},
+            "seven_day": {"utilization": 76},
+            "seven_day_sonnet": {"utilization": 88},
+            "limits": [{"kind": "weekly_scoped", "percent": 99,
+                        "scope": {"model": {"display_name": "Fable"}}}]
+        }))
+        .unwrap();
+        let state = TabState::Ready(Box::new(ReadyTab {
+            email: None,
+            snapshot: VendorSnapshot::Anthropic(usage.into_snapshot("Claude".into())),
+            stale: false,
+            last_error: None,
+            fetched_at: None,
+            display: Default::default(),
+        }));
+        let entry = entry_from_state(&TabId::account("conta3"), &state, Utc::now());
+        let row = &json_rows(&[entry])[0];
+        for key in ["sections", "metrics"] {
+            let metrics: Vec<_> = row[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|section| section.get("percent").is_some())
+                .map(|metric| {
+                    (
+                        metric["label"].as_str().unwrap(),
+                        metric["percent"].as_u64().unwrap(),
+                        metric.get("model_scoped"),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                metrics,
+                [
+                    ("Session (5h)", 0, None),
+                    ("Weekly (7d)", 76, None),
+                    ("Sonnet only", 88, Some(&json!(true))),
+                    ("Fable (7d)", 99, Some(&json!(true))),
+                ]
+            );
         }
     }
 

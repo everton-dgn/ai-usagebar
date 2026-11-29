@@ -227,16 +227,16 @@ impl ProviderItems {
                     button.setTarget(Some(&self.target));
                     button.setAction(Some(sel!(itemClicked:)));
                 }
-                center.stack.addArrangedSubview(&button);
+                center.stack().addArrangedSubview(&button);
                 // Keep the content centered but make the button's hit region
                 // cover the full menu bar, including above and below its title.
                 button
                     .topAnchor()
-                    .constraintEqualToAnchor(&center.stack.topAnchor())
+                    .constraintEqualToAnchor(&center.stack().topAnchor())
                     .setActive(true);
                 button
                     .bottomAnchor()
-                    .constraintEqualToAnchor(&center.stack.bottomAnchor())
+                    .constraintEqualToAnchor(&center.stack().bottomAnchor())
                     .setActive(true);
                 self.items.push((chip.id.clone(), Slot::Center(button)));
                 if rule_after(chips, index, centered) {
@@ -245,7 +245,7 @@ impl ProviderItems {
                         mtm,
                     );
                     rule.setAccessibilityElement(false);
-                    center.stack.addArrangedSubview(&rule);
+                    center.stack().addArrangedSubview(&rule);
                     self.rules
                         .push(Rule::Center(Retained::into_super(Retained::into_super(
                             rule,
@@ -312,7 +312,7 @@ impl ProviderItems {
                 button.setToolTip(Some(&tip));
                 button.setAccessibilityLabel(Some(&tip));
                 if let (Some(center), true) = (&self.center, before_account) {
-                    center.stack.setCustomSpacing_afterView(
+                    center.stack().setCustomSpacing_afterView(
                         CENTER_ACCOUNT_GAP - 2.0 * CENTER_ROOM,
                         &button,
                     );
@@ -320,17 +320,14 @@ impl ProviderItems {
             }
         }
         if let Some(center) = &self.center {
-            *center.chart_item.borrow_mut() = chart_item;
-            center.place();
+            center.sync(chart_item, mtm);
         }
     }
 
     /// Remove every provider item from the menu bar.
     pub fn clear(&mut self) {
         self.remove_items();
-        if let Some(center) = &self.center {
-            center.panel.orderOut(None);
-        }
+        self.center = None;
     }
 
     /// Remove the provider items and the rules between them.
@@ -412,6 +409,9 @@ impl ProviderItems {
             .filter_map(|(id, slot)| {
                 let button = slot.button(mtm)?;
                 let window = button.window()?;
+                if matches!(slot, Slot::Center(_)) && !window.isVisible() {
+                    return None;
+                }
                 let rect = button.convertRect_toView(button.bounds(), None);
                 Some((id.clone(), window.convertRectToScreen(rect)))
             })

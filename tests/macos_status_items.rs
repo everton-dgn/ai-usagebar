@@ -36,31 +36,80 @@ mod native_menu_space;
 // measurements are injected and never inspect another process's menu bar.
 #[cfg(target_os = "macos")]
 mod menu_space {
-    pub(crate) use super::native_menu_space::{MenuEnd, accessibility_prompt, centered_x};
-    use std::cell::Cell;
+    pub(crate) use super::native_menu_space::{
+        MenuEnd, accessibility_prompt, camera_housing, centered_x, free_span, stable_menu_end,
+    };
+    use objc2_foundation::MainThreadMarker;
+    use std::sync::Mutex;
 
-    thread_local! {
-        pub static TRUSTED: Cell<bool> = const { Cell::new(false) };
-        pub static MENU_END: Cell<Option<MenuEnd>> = const { Cell::new(None) };
-        pub static EXTRAS_START: Cell<Option<f64>> = const { Cell::new(None) };
+    pub struct Fixture<T>(Mutex<T>);
+    impl<T: Copy> Fixture<T> {
+        const fn new(value: T) -> Self {
+            Self(Mutex::new(value))
+        }
+        pub fn get(&self) -> T {
+            *self.0.lock().unwrap()
+        }
+        pub fn set(&self, value: T) {
+            *self.0.lock().unwrap() = value;
+        }
     }
-
+    pub static TRUSTED: Fixture<bool> = Fixture::new(true);
+    pub static BAR_AVAILABLE: Fixture<bool> = Fixture::new(true);
+    pub static MENU_END: Fixture<Option<MenuEnd>> = Fixture::new(None);
+    pub static EXTRAS_START: Fixture<Option<f64>> = Fixture::new(None);
     pub fn trusted() -> bool {
         TRUSTED.get()
     }
-
-    pub fn app_menu_end() -> Option<MenuEnd> {
-        MENU_END.get()
+    pub fn bar_available(_: MainThreadMarker) -> bool {
+        BAR_AVAILABLE.get()
     }
 
-    pub fn status_items_start(own: Option<f64>, _bar_height: f64) -> Option<f64> {
-        own.into_iter().chain(EXTRAS_START.get()).reduce(f64::min)
+    use std::sync::mpsc::{self, Receiver, Sender};
+    static NEXT_READ: Mutex<Option<(Sender<()>, Receiver<()>)>> = Mutex::new(None);
+    pub fn delay_one_read() -> (Receiver<()>, Sender<()>) {
+        let (started, observed) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        *NEXT_READ.lock().unwrap() = Some((started, wait));
+        (observed, release)
+    }
+    pub fn app_menu_end(_bar_width: f64) -> Option<MenuEnd> {
+        let end = MENU_END.get().filter(|_| trusted());
+        if let Some((started, wait)) = NEXT_READ.lock().unwrap().take() {
+            started.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+        }
+        end
+    }
+
+    #[derive(Default)]
+    pub struct StatusItems {}
+    impl StatusItems {
+        pub fn start(
+            &mut self,
+            _display_epoch: u64,
+            _bar_width: f64,
+            _bar_height: f64,
+        ) -> Option<f64> {
+            EXTRAS_START.get()
+        }
     }
 }
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 #[path = "../src/tray/status_items.rs"]
 mod status_items;
+
+#[cfg(target_os = "macos")]
+fn wait_for(label: &str, mut condition: impl FnMut() -> bool) {
+    use objc2_foundation::{NSDate, NSRunLoop};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !condition() && std::time::Instant::now() < deadline {
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+    }
+    assert!(condition(), "{label}");
+}
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -500,7 +549,21 @@ fn main() {
         .iter()
         .map(status_items::tooltip_line)
         .collect::<Vec<_>>();
+    let primary = objc2_app_kit::NSScreen::screens(mtm)
+        .firstObject()
+        .unwrap()
+        .frame();
+    menu_space::MENU_END.set(Some(menu_space::MenuEnd {
+        x: Some(primary.origin.x + 100.0),
+        laid_out: true,
+    }));
+    menu_space::EXTRAS_START.set(Some(primary.max().x - 100.0));
     items.sync(&chips, &tips, true, None);
+    wait_for(
+        "centered items become visible after the first measurement",
+        || items.frames().len() == chips.len(),
+    );
+
     items.highlight(None);
     for window in app.windows() {
         if let Some(content) = window.contentView() {
@@ -778,77 +841,159 @@ fn main() {
             None,
         );
     }
-    assert_eq!(
-        panel.frame(),
-        placed,
-        "wake recovers an off-bar open provider"
-    );
+    wait_for("wake recovers an off-bar open provider", || {
+        panel.isVisible() && panel.frame() == placed
+    });
     items.highlight(None);
-    // A late app activation still gets its own menu retries after the display
-    // settling deadline expires. All AX readings here are fictitious.
-    let primary = objc2_app_kit::NSScreen::screens(mtm)
-        .firstObject()
-        .expect("primary display")
-        .frame();
-    // A complete wake-time reading can still move as the display settles.
-    // Change only the injected boundary, without another notification or sync.
+    // A foreground app may grow its menus without activating again.
+    let edge = placed.max().x + 60.0;
     menu_space::TRUSTED.set(true);
-    let right = primary.max().x - 600.0;
-    let initial_left = primary.origin.x + 100.0;
-    menu_space::EXTRAS_START.set(Some(right));
+    menu_space::EXTRAS_START.set(Some(edge));
     menu_space::MENU_END.set(Some(menu_space::MenuEnd {
-        x: Some(initial_left),
+        x: Some(edge - 1.0),
         laid_out: true,
     }));
-    unsafe {
-        workspace.postNotificationName_object(
-            objc2_app_kit::NSWorkspaceScreensDidWakeNotification,
-            None,
-        );
-    }
-    let initial_x = initial_left + (right - initial_left - panel.frame().size.width) / 2.0;
-    assert_eq!(
-        panel.frame().origin.x,
-        initial_x,
-        "wake reads the complete boundary"
-    );
-    let settled_left = initial_left + 100.0;
-    menu_space::MENU_END.set(Some(menu_space::MenuEnd {
-        x: Some(settled_left),
-        laid_out: true,
-    }));
-    let settled_x = settled_left + (right - settled_left - panel.frame().size.width) / 2.0;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while panel.frame().origin.x != settled_x && std::time::Instant::now() < deadline {
+    items.highlight(Some(0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while panel.isVisible() && std::time::Instant::now() < deadline {
         NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
     }
-    assert_eq!(
-        panel.frame().origin.x,
-        settled_x,
-        "later display ticks must read a changed complete menu boundary"
+    assert!(
+        !panel.isVisible(),
+        "a held strip must hide when menus leave only one point"
+    );
+    assert!(
+        items.frames().is_empty(),
+        "hidden providers have no click targets"
+    );
+    let right = primary.max().x - 125.0;
+    let left = primary.origin.x + 150.0;
+    let menu_end = |x, laid_out| Some(menu_space::MenuEnd { x, laid_out });
+    menu_space::EXTRAS_START.set(Some(right));
+    menu_space::MENU_END.set(menu_end(Some(left), true));
+    let screen = objc2_app_kit::NSScreen::screens(mtm).firstObject().unwrap();
+    let housing = menu_space::camera_housing(&screen);
+    let centered = |left, right| {
+        let (left, right) = menu_space::free_span(left, right, housing);
+        let expected = menu_space::centered_x(panel.frame().size.width, left, right);
+        panel.isVisible() && Some(panel.frame().origin.x) == expected
+    };
+    wait_for(
+        "shorter menus restore the strip without another activation",
+        || centered(left, right),
+    );
+    items.highlight(None);
+    let shifted_left = left + 100.0;
+    menu_space::MENU_END.set(menu_end(Some(shifted_left), true));
+    wait_for(
+        "menus changed within the same app recenter the strip",
+        || centered(shifted_left, right),
+    );
+    menu_space::EXTRAS_START.set(Some(right - 50.0));
+    wait_for("changing status items recenters the strip", || {
+        centered(shifted_left, right - 50.0)
+    });
+    for notification in unsafe {
+        [
+            objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
+            objc2_app_kit::NSWorkspaceActiveSpaceDidChangeNotification,
+        ]
+    } {
+        items.highlight(Some(0));
+        let prior = panel.frame();
+        panel.setFrame_display(
+            objc2_foundation::NSRect::new(
+                NSPoint::new(prior.origin.x + 8.0, prior.origin.y),
+                prior.size,
+            ),
+            true,
+        );
+        // SAFETY: these are workspace notifications delivered on the main thread.
+        unsafe { workspace.postNotificationName_object(notification, None) };
+        wait_for("a new app or Space recenters an open provider", || {
+            centered(shifted_left, right - 50.0)
+        });
+        items.highlight(None);
+    }
+    // A scan of the old Space finishing after a switch must never restore its overlay.
+    let (observed, release) = menu_space::delay_one_read();
+    let mut captured = false;
+    wait_for("worker captured the old menu boundary", || {
+        captured |= observed.try_recv().is_ok();
+        captured
+    });
+    menu_space::MENU_END.set(menu_end(Some(right - 1.0), true));
+    unsafe {
+        workspace.postNotificationName_object(
+            objc2_app_kit::NSWorkspaceActiveSpaceDidChangeNotification,
+            None,
+        );
+    }
+    release.send(()).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    while std::time::Instant::now() < until {
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+        assert!(
+            !panel.isVisible(),
+            "a stale reply reopened the strip over crowded menus"
+        );
+    }
+    menu_space::MENU_END.set(menu_end(Some(shifted_left), true));
+    wait_for("room returns before fullscreen", || {
+        centered(shifted_left, right - 50.0)
+    });
+    menu_space::BAR_AVAILABLE.set(false);
+    unsafe {
+        workspace.postNotificationName_object(
+            objc2_app_kit::NSWorkspaceActiveSpaceDidChangeNotification,
+            None,
+        );
+    }
+    wait_for("fullscreen hides the panel", || !panel.isVisible());
+    items.sync(&more, &more_tips, true, None);
+    assert!(
+        !panel.isVisible(),
+        "refresh in fullscreen must not order the overlay front"
+    );
+    menu_space::BAR_AVAILABLE.set(true);
+    wait_for("leaving fullscreen restores the current placement", || {
+        centered(shifted_left, right - 50.0)
+    });
+    menu_space::MENU_END.set(menu_end(Some(left), false));
+    unsafe {
+        workspace.postNotificationName_object(
+            objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
+            None,
+        );
+    }
+    assert!(
+        !panel.isVisible(),
+        "unsettled menus must not use the previous app's layout"
+    );
+    wait_for(
+        "a permanently undrawn last menu still permits a stable visible boundary",
+        || centered(left, right - 50.0),
     );
     menu_space::TRUSTED.set(false);
-    menu_space::MENU_END.set(None);
-    menu_space::EXTRAS_START.set(None);
-    let wake_at = std::time::Instant::now();
+    menu_space::MENU_END.set(menu_end(Some(left), true));
+    NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(1.3));
+    assert!(
+        !panel.isVisible(),
+        "unreadable menu boundaries keep the overlay hidden"
+    );
+    menu_space::TRUSTED.set(true);
+    wait_for("regaining permission restores placement", || {
+        centered(left, right - 50.0)
+    });
+    // Even after a wake round, later application activation must recover from
+    // incomplete menus without another activation.
     unsafe {
         workspace.postNotificationName_object(
             objc2_app_kit::NSWorkspaceScreensDidWakeNotification,
             None,
         );
     }
-    NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(2.7));
-    assert!(
-        wake_at.elapsed() < std::time::Duration::from_secs(3),
-        "the late-activation fixture must still be inside display settling"
-    );
-    menu_space::TRUSTED.set(true);
-    menu_space::MENU_END.set(Some(menu_space::MenuEnd {
-        x: None,
-        laid_out: false,
-    }));
-    let right = primary.max().x - 600.0;
-    menu_space::EXTRAS_START.set(Some(right));
+    menu_space::MENU_END.set(menu_end(None, false));
     unsafe {
         workspace.postNotificationName_object(
             objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
@@ -856,24 +1001,10 @@ fn main() {
         );
     }
     NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.65));
-    let left = primary.origin.x + 200.0;
-    menu_space::MENU_END.set(Some(menu_space::MenuEnd {
-        x: Some(left),
-        laid_out: true,
-    }));
-    let expected_x = left + (right - left - panel.frame().size.width) / 2.0;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while panel.frame().origin.x != expected_x && std::time::Instant::now() < deadline {
-        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
-    }
-    assert_eq!(
-        panel.frame().origin.x,
-        expected_x,
-        "display settling must not shorten a late application's menu retries"
-    );
-    menu_space::TRUSTED.set(false);
-    menu_space::MENU_END.set(None);
-    menu_space::EXTRAS_START.set(None);
+    menu_space::MENU_END.set(menu_end(Some(left), true));
+    wait_for("late menu measurement after wake", || {
+        centered(left, right - 50.0)
+    });
     // Move only this harness's chart window. The host does not sync again:
     // wake must resolve the item's live frame instead of its old coordinate.
     let chart_item = chart.ns_status_item().expect("native chart item");
@@ -885,7 +1016,7 @@ fn main() {
     items.sync(&more, &more_tips, true, Some(chart_item));
     let shifted_chart = objc2_foundation::NSRect::new(
         NSPoint::new(
-            primary.origin.x + panel.frame().size.width + 40.0,
+            left + panel.frame().size.width + 40.0,
             original_chart.origin.y,
         ),
         original_chart.size,
@@ -902,9 +1033,9 @@ fn main() {
             None,
         );
     }
-    assert!(
-        panel.frame().max().x <= shifted_chart.origin.x,
-        "wake must clear the chart's live position without another host sync"
+    wait_for(
+        "wake must clear the chart's live position without another host sync",
+        || panel.isVisible() && panel.frame().max().x <= shifted_chart.origin.x,
     );
     chart_window.setFrame_display(original_chart, true);
     items.clear();

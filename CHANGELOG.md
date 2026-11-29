@@ -23,6 +23,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- A faixa central dos provedores se oculta em tela cheia e quando os menus
+  do aplicativo deixam pouco espaço. Ela volta ao centro do espaço livre
+  quando os indicadores cabem novamente.
 - Na opção **Semanal**, a barra de menus mostra o consumo semanal geral do
   Claude. Em **Maior uso**, compara as cotas da conta. Limites por modelo,
   como Fable e Sonnet, continuam visíveis no painel.

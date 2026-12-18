@@ -23,6 +23,8 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- A faixa central volta a exibir os provedores quando um aplicativo trava
+  ao iniciar e o macOS confirma espaço livre antes dos ícones da barra.
 - A faixa central preserva a posição durante uma falha passageira na leitura
   dos ícones da barra. Aplicativos sem ícones são consultados com menos
   frequência para reduzir o uso de CPU.

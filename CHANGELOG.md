@@ -23,6 +23,12 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- A faixa central volta a aparecer quando o ícone do AI Usage é o primeiro da
+  barra e outro aplicativo não responde, ou quando um processo recusa a leitura
+  de Acessibilidade, como o Chrome sem janela usado em automações. Nos dois
+  casos o macOS precisa confirmar espaço livre antes dos ícones.
+- A faixa central volta a exibir os provedores quando um aplicativo trava
+  ao iniciar e o macOS confirma espaço livre antes dos ícones da barra.
 - A faixa central preserva a posição durante uma falha passageira na leitura
   dos ícones da barra. Aplicativos sem ícones são consultados com menos
   frequência para reduzir o uso de CPU.

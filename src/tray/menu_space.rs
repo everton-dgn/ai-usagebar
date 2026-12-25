@@ -220,12 +220,15 @@ struct AppExtras {
     retry_after: Option<Instant>,
     confirming_removal: bool,
     failures: u8,
+    unanswered: u8,
 }
 
 enum ExtrasRead {
     Absent,
     Complete(Option<f64>),
     Incomplete(Option<f64>),
+    BarTimeout,
+    BarRefused,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -271,13 +274,92 @@ fn status_boundary(
     }
 }
 
+// Keep the probes outside the panel even on the next scan. Start beyond
+// the hit target padding of the first known item.
+const PROBE_STEP: f64 = 12.0;
+const PROBE_COUNT: u8 = 5;
+/// Timeouts in a row before a host counts as stalled.
+const STALLED_AFTER: u8 = 3;
+
+/// A process can finish launching yet never answer AXExtrasMenuBar, or refuse
+/// it, as a headless Chrome does. Only bypass those failures when the system
+/// independently confirms a gap before a known item. `own_start` is this app's
+/// own icon, which the scan skips but the hit test sees. Never cache that
+/// confirmation across scans.
+fn checked_status_boundary<'a>(
+    apps: impl IntoIterator<Item = &'a AppExtras>,
+    own_start: Option<f64>,
+    clear_gap: impl FnOnce(f64) -> bool,
+) -> Result<Option<f64>, UnreadStatusItems> {
+    let mut stalled = false;
+    let known_start = status_boundary(apps.into_iter().filter_map(|app| {
+        if app.boundary == StatusBoundary::Unread && app.unanswered >= STALLED_AFTER {
+            stalled = true;
+            None
+        } else {
+            Some(app.boundary)
+        }
+    }))?;
+    if !stalled {
+        return Ok(known_start);
+    }
+    let margin = PROBE_STEP * f64::from(PROBE_COUNT);
+    match known_start.map(|x| own_start.map_or(x, |own| own.min(x))) {
+        Some(x) if x > margin && clear_gap(x) => Ok(Some(x - margin)),
+        _ => Err(UnreadStatusItems { known_start }),
+    }
+}
+
+/// The system-wide hit test sees status items in front of the owner's
+/// menu bar. Only the menu bar itself counts as unused background.
+fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
+    // SAFETY: any pid is accepted; a gone process fails the attribute read.
+    let app = unsafe { AXUIElement::new_application(owner) };
+    // SAFETY: a plain setter on a live element.
+    unsafe { app.set_messaging_timeout(MENUS_TIMEOUT) };
+    let Some(bar) = attribute(&app, "AXMenuBar")
+        .ok()
+        .and_then(|value| value.downcast::<AXUIElement>().ok())
+    else {
+        return false;
+    };
+    // SAFETY: the system-wide element takes no arguments.
+    let system = unsafe { AXUIElement::new_system_wide() };
+    (1..=PROBE_COUNT).all(|i| {
+        let x = right - PROBE_STEP * f64::from(i);
+        let mut hit: *const AXUIElement = std::ptr::null();
+        // SAFETY: hit is a valid out-pointer for a +1 reference.
+        let error = unsafe {
+            system.copy_element_at_position(
+                x as f32,
+                (height / 2.0) as f32,
+                NonNull::from(&mut hit),
+            )
+        };
+        if error != AXError::Success {
+            return false;
+        }
+        NonNull::new(hit.cast_mut()).is_some_and(|ptr| {
+            // SAFETY: on success we own the returned reference.
+            let hit = unsafe { CFRetained::from_raw(ptr) };
+            hit == bar
+        })
+    })
+}
+
 impl AppExtras {
     fn update(&mut self, read: ExtrasRead, now: Instant) {
         let absent = matches!(read, ExtrasRead::Absent);
+        self.unanswered = match read {
+            ExtrasRead::BarTimeout => self.unanswered.saturating_add(1),
+            ExtrasRead::BarRefused => STALLED_AFTER,
+            _ => 0,
+        };
         let (observed, complete) = match read {
             ExtrasRead::Absent => (None, true),
             ExtrasRead::Complete(left) => (left, true),
             ExtrasRead::Incomplete(left) => (left, false),
+            ExtrasRead::BarTimeout | ExtrasRead::BarRefused => (None, false),
         };
         let located = matches!(self.boundary, StatusBoundary::Located(_));
         let saw_item = located || matches!(self.boundary, StatusBoundary::Partial(_));
@@ -330,6 +412,7 @@ impl StatusItems {
         owner: i32,
         bar_width: f64,
         bar_height: f64,
+        own_start: Option<f64>,
     ) -> Result<Option<f64>, UnreadStatusItems> {
         self.select_display(display_epoch);
         let owner_changed = self.menu_owner.replace(owner) != Some(owner);
@@ -358,7 +441,9 @@ impl StatusItems {
                 self.apps.insert(app, extras);
             }
         }
-        status_boundary(self.apps.values().map(|app| app.boundary))
+        checked_status_boundary(self.apps.values(), own_start, |right| {
+            clear_menu_gap(owner, right, bar_height)
+        })
     }
 }
 
@@ -369,8 +454,7 @@ fn app_extras(pid: i32, bar_width: f64, bar_height: f64) -> ExtrasRead {
     unsafe { element.set_messaging_timeout(EXTRAS_TIMEOUT) };
     let extras = match attribute(&element, "AXExtrasMenuBar") {
         Ok(value) => value.downcast::<AXUIElement>().ok(),
-        Err(AXError::NoValue | AXError::AttributeUnsupported) => return ExtrasRead::Absent,
-        Err(_) => return ExtrasRead::Incomplete(None),
+        Err(error) => return unread_bar(error),
     };
     let Some(children) = extras.and_then(|bar| children(&bar, EXTRAS_TIMEOUT)) else {
         return ExtrasRead::Incomplete(None);
@@ -387,6 +471,15 @@ fn app_extras(pid: i32, bar_width: f64, bar_height: f64) -> ExtrasRead {
         ExtrasRead::Complete(left)
     } else {
         ExtrasRead::Incomplete(left)
+    }
+}
+
+fn unread_bar(error: AXError) -> ExtrasRead {
+    match error {
+        AXError::NoValue | AXError::AttributeUnsupported => ExtrasRead::Absent,
+        AXError::CannotComplete => ExtrasRead::BarTimeout,
+        AXError::APIDisabled => ExtrasRead::BarRefused,
+        _ => ExtrasRead::Incomplete(None),
     }
 }
 
@@ -587,6 +680,140 @@ mod tests {
         );
         assert_eq!(app.boundary, StatusBoundary::Located(820.0));
         assert_eq!(app.retry_after, None);
+    }
+
+    #[test]
+    fn stalled_host_needs_a_measured_neighbor_and_a_live_clear_gap() {
+        let now = Instant::now();
+        let mut host = AppExtras::default();
+        let mut neighbor = AppExtras::default();
+        neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
+        let unread = Err(UnreadStatusItems {
+            known_start: Some(1250.0),
+        });
+        for _ in 0..2 {
+            host.update(ExtrasRead::BarTimeout, now);
+            assert_eq!(
+                checked_status_boundary([&neighbor, &host], None, |_| panic!()),
+                unread
+            );
+        }
+        host.update(ExtrasRead::BarTimeout, now);
+        assert_eq!(
+            checked_status_boundary([&host], None, |_| panic!()),
+            Err(UnreadStatusItems { known_start: None })
+        );
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |x| x == 1250.0),
+            Ok(Some(1190.0))
+        );
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |_| false),
+            unread
+        );
+        let other = AppExtras::default();
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host, &other], None, |_| panic!()),
+            unread
+        );
+        host.update(ExtrasRead::Complete(Some(900.0)), now);
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
+            Ok(Some(900.0))
+        );
+    }
+
+    #[test]
+    fn the_gap_is_probed_before_this_apps_own_icon() {
+        let now = Instant::now();
+        let mut host = AppExtras::default();
+        let mut neighbor = AppExtras::default();
+        neighbor.update(ExtrasRead::Complete(Some(1690.0)), now);
+        for _ in 0..3 {
+            host.update(ExtrasRead::BarTimeout, now);
+        }
+        // The icon sits next to the leftmost item of another app.
+        let own_icon = 1656.0..1692.0;
+        let clear = |right: f64| {
+            (1..=PROBE_COUNT).all(|i| !own_icon.contains(&(right - PROBE_STEP * f64::from(i))))
+        };
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], Some(1656.0), clear),
+            Ok(Some(1596.0))
+        );
+        // An icon further right leaves the other app's item as the edge.
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], Some(1800.0), |x| x == 1690.0),
+            Ok(Some(1630.0))
+        );
+        // Blocked space or no measured neighbor still hides the strip.
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], Some(1656.0), |_| false),
+            Err(UnreadStatusItems {
+                known_start: Some(1690.0)
+            })
+        );
+        assert_eq!(
+            checked_status_boundary([&host], Some(1656.0), |_| panic!()),
+            Err(UnreadStatusItems { known_start: None })
+        );
+    }
+
+    #[test]
+    fn a_host_that_refuses_accessibility_needs_the_same_clear_gap() {
+        let now = Instant::now();
+        let mut host = AppExtras::default();
+        let mut neighbor = AppExtras::default();
+        neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
+        host.update(unread_bar(AXError::APIDisabled), now);
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |x| x == 1250.0),
+            Ok(Some(1190.0))
+        );
+        assert!(checked_status_boundary([&neighbor, &host], None, |_| false).is_err());
+        // An item seen before the refusal still limits the strip.
+        host.update(ExtrasRead::Complete(Some(900.0)), now);
+        host.update(unread_bar(AXError::APIDisabled), now);
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
+            Ok(Some(900.0))
+        );
+        // Any other error says nothing about the host.
+        let mut other = AppExtras::default();
+        other.update(unread_bar(AXError::Failure), now);
+        assert!(checked_status_boundary([&neighbor, &other], None, |_| panic!()).is_err());
+    }
+
+    #[test]
+    fn stalled_host_never_releases_partial_or_previously_located_items() {
+        let now = Instant::now();
+        let mut host = AppExtras::default();
+        let mut neighbor = AppExtras::default();
+        neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
+        for _ in 0..2 {
+            host.update(ExtrasRead::BarTimeout, now);
+        }
+        host.update(ExtrasRead::Incomplete(None), now);
+        host.update(ExtrasRead::BarTimeout, now);
+        assert!(checked_status_boundary([&neighbor, &host], None, |_| panic!()).is_err());
+        host.update(ExtrasRead::Incomplete(Some(910.0)), now);
+        for _ in 0..3 {
+            host.update(ExtrasRead::BarTimeout, now);
+        }
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
+            Err(UnreadStatusItems {
+                known_start: Some(910.0)
+            })
+        );
+        host.update(ExtrasRead::Complete(Some(900.0)), now);
+        for _ in 0..3 {
+            host.update(ExtrasRead::BarTimeout, now);
+        }
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
+            Ok(Some(900.0))
+        );
     }
 
     #[test]

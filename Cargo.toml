@@ -57,6 +57,8 @@ unicode-width = "0.2"
 rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Process start times, which tell a reused pid from the app that had it.
+libc = "0.2"
 # Menu bar app host: NSStatusItem + WKWebView.
 tao = "0.37"
 wry = "0.57"

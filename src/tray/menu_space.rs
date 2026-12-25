@@ -219,13 +219,15 @@ fn on_screen(rect: &CGRect) -> bool {
 /// observed further left into free space. Confirm its removal on a second scan.
 #[derive(Clone, Copy, Default)]
 struct AppExtras {
+    /// When the process started, as a later one can be given the same pid.
+    born: u64,
     boundary: StatusBoundary,
     retry_after: Option<Instant>,
     confirming_removal: bool,
+    /// Answers in a row, other than refusals, that left items out.
     failures: u8,
-    timeouts: u8,
     refused: bool,
-    first_seen: Option<Instant>,
+    unlaunched_since: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -234,8 +236,7 @@ enum ExtrasRead {
     Absent,
     Complete(Option<f64>),
     Incomplete(Option<f64>),
-    BarTimeout,
-    BarRefused,
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -247,9 +248,14 @@ enum StatusBoundary {
     Located(f64),
 }
 
+/// Why a scan cannot tell where the status items start.
 #[derive(Debug, PartialEq)]
-pub struct UnreadStatusItems {
-    pub known_start: Option<f64>,
+pub enum UnreadStatusItems {
+    /// Some app did not say where its items are. The others start here.
+    Partial(Option<f64>),
+    /// The bar does not look free right before the first known item, where the
+    /// items of an app that went silent can be.
+    Taken,
 }
 
 fn status_boundary(
@@ -275,7 +281,7 @@ fn status_boundary(
         }
     }
     if unread {
-        Err(UnreadStatusItems { known_start })
+        Err(UnreadStatusItems::Partial(known_start))
     } else {
         Ok(known_start)
     }
@@ -285,11 +291,11 @@ fn status_boundary(
 // the hit target padding of the first known item.
 const PROBE_STEP: f64 = 12.0;
 const PROBE_COUNT: u8 = 5;
-/// Timeouts in a row before a host counts as stalled.
+/// Answers in a row without all the items before a host counts as stalled.
 const STALLED_AFTER: u8 = 3;
 
-/// A process can finish launching yet never answer AXExtrasMenuBar, or refuse
-/// it, as a headless Chrome does. Only bypass those failures when the system
+/// A process can finish launching yet never say where its items are, or refuse
+/// to, as a headless Chrome does. Only bypass those failures when the system
 /// independently confirms a gap before a known item. An item located before
 /// its host went silent still counts, but can have moved: it needs the same
 /// gap. `own_start` is this app's own icon, which the scan skips but the hit
@@ -312,7 +318,8 @@ fn checked_status_boundary<'a>(
     let margin = PROBE_STEP * f64::from(PROBE_COUNT);
     match known_start.map(|x| own_start.map_or(x, |own| own.min(x))) {
         Some(x) if x > margin && clear_gap(x) => Ok(Some(x - margin)),
-        _ => Err(UnreadStatusItems { known_start }),
+        Some(_) => Err(UnreadStatusItems::Taken),
+        None => Err(UnreadStatusItems::Partial(None)),
     }
 }
 
@@ -361,28 +368,30 @@ fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
 impl AppExtras {
     /// Whether the host no longer says where its items are.
     fn silent(&self) -> bool {
-        self.refused || self.timeouts >= STALLED_AFTER
+        self.refused || self.failures >= STALLED_AFTER
     }
 
     fn update(&mut self, read: ExtrasRead, now: Instant) {
-        let first_seen = *self.first_seen.get_or_insert(now);
-        let hosts_nothing = match read {
-            ExtrasRead::Unlaunched => now >= first_seen + LAUNCH_WINDOW,
-            _ => matches!(read, ExtrasRead::Absent),
+        self.unlaunched_since = match read {
+            ExtrasRead::Unlaunched => self.unlaunched_since.or(Some(now)),
+            _ => None,
         };
-        match read {
-            // A timeout is not an answer: the host that refused still does.
-            ExtrasRead::BarTimeout => self.timeouts = self.timeouts.saturating_add(1),
-            _ => {
-                self.timeouts = 0;
-                self.refused = matches!(read, ExtrasRead::BarRefused);
-            }
-        }
+        let hosts_nothing = matches!(read, ExtrasRead::Absent)
+            || self
+                .unlaunched_since
+                .is_some_and(|since| now >= since + LAUNCH_WINDOW);
         let (observed, complete) = match read {
             ExtrasRead::Unlaunched | ExtrasRead::Absent => (None, true),
             ExtrasRead::Complete(left) => (left, true),
             ExtrasRead::Incomplete(left) => (left, false),
-            ExtrasRead::BarTimeout | ExtrasRead::BarRefused => (None, false),
+            ExtrasRead::Refused => (None, false),
+        };
+        // Only a whole answer ends a silence. A refusal comes back at once: just
+        // the hosts that keep the scan waiting, or answer in part, slow down.
+        (self.refused, self.failures) = match read {
+            _ if complete => (false, 0),
+            ExtrasRead::Refused => (true, 0),
+            _ => (self.refused, self.failures.saturating_add(1)),
         };
         let located = matches!(self.boundary, StatusBoundary::Located(_));
         let saw_item = located || matches!(self.boundary, StatusBoundary::Partial(_));
@@ -393,7 +402,6 @@ impl AppExtras {
         }
         self.confirming_removal = false;
         if complete {
-            self.failures = 0;
             self.boundary = observed.map_or(StatusBoundary::Empty, StatusBoundary::Located);
             // An existing but offscreen item can reappear as soon as the menus
             // change. Only a host without extras uses the slower discovery cadence.
@@ -408,13 +416,8 @@ impl AppExtras {
                 }
                 _ => observed.map_or(StatusBoundary::Unread, StatusBoundary::Partial),
             };
-            // A refusal comes back at once: only hosts that keep the scan
-            // waiting, or answer in part, end up on the slower pace.
-            self.failures = match read {
-                ExtrasRead::BarRefused => 0,
-                _ => self.failures.saturating_add(1),
-            };
-            self.retry_after = (self.failures > 2).then(|| now + Duration::from_secs(5));
+            self.retry_after =
+                (self.failures >= STALLED_AFTER).then(|| now + Duration::from_secs(5));
         }
     }
 }
@@ -426,7 +429,8 @@ trait Bar {
     /// The pid of each one. AppKit builds the list anew on every call and then
     /// looks each app up again, which costs more than reading the bar.
     fn pids(&self) -> Vec<i32>;
-    fn runs(&self, pid: i32) -> bool;
+    /// When the app started, or `None` once it quit.
+    fn born(&self, pid: i32) -> Option<u64>;
     /// Whether it is an app that finished launching.
     fn launched(&self, pid: i32) -> bool;
     fn extras(&self, pid: i32) -> ExtrasRead;
@@ -457,8 +461,21 @@ impl Bar for MenuBar {
             .collect()
     }
 
-    fn runs(&self, pid: i32) -> bool {
-        running_app(pid).is_some()
+    fn born(&self, pid: i32) -> Option<u64> {
+        running_app(pid)?;
+        // SAFETY: all of its fields are integers, for which zeros are valid.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as i32;
+        // SAFETY: the call writes no more than `size` bytes into `info`.
+        let read = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+        };
+        // macOS says nothing about the few that run as another user.
+        Some(if read == size {
+            info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+        } else {
+            0
+        })
     }
 
     fn launched(&self, pid: i32) -> bool {
@@ -519,13 +536,18 @@ impl StatusItems {
         let me = std::process::id() as i32;
         // INVARIANT: without the apps that quit, the known ones are all listed.
         // As many of them as the list has means there is nobody new.
-        self.apps.retain(|&pid, _| bar.runs(pid));
+        self.apps
+            .retain(|&pid, known| bar.born(pid) == Some(known.born));
         if self.apps.len() != bar.running() {
             let mut known = std::mem::take(&mut self.apps);
+            let new = |pid| AppExtras {
+                born: bar.born(pid).unwrap_or_default(),
+                ..Default::default()
+            };
             self.apps = bar
                 .pids()
                 .into_iter()
-                .map(|pid| (pid, known.remove(&pid).unwrap_or_default()))
+                .map(|pid| (pid, known.remove(&pid).unwrap_or_else(|| new(pid))))
                 .collect();
         }
         self.apps.retain(|&pid, extras| {
@@ -544,7 +566,7 @@ impl StatusItems {
                 extras.update(read, Instant::now());
             }
             // One that did not answer may have quit since.
-            extras.failures == 0 || bar.runs(pid)
+            (extras.failures == 0 && !extras.refused) || bar.born(pid) == Some(extras.born)
         });
         checked_status_boundary(self.apps.values(), own_start, |right| bar.clear_gap(right))
     }
@@ -580,8 +602,7 @@ fn app_extras(pid: i32, bar_width: f64, bar_height: f64) -> ExtrasRead {
 fn unread_bar(error: AXError) -> ExtrasRead {
     match error {
         AXError::NoValue | AXError::AttributeUnsupported => ExtrasRead::Absent,
-        AXError::CannotComplete => ExtrasRead::BarTimeout,
-        AXError::APIDisabled => ExtrasRead::BarRefused,
+        AXError::APIDisabled => ExtrasRead::Refused,
         _ => ExtrasRead::Incomplete(None),
     }
 }
@@ -792,20 +813,18 @@ mod tests {
         let mut host = AppExtras::default();
         let mut neighbor = AppExtras::default();
         neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
-        let unread = Err(UnreadStatusItems {
-            known_start: Some(1250.0),
-        });
+        let unread = Err(UnreadStatusItems::Partial(Some(1250.0)));
         for _ in 0..2 {
-            host.update(ExtrasRead::BarTimeout, now);
+            host.update(ExtrasRead::Incomplete(None), now);
             assert_eq!(
                 checked_status_boundary([&neighbor, &host], None, |_| panic!()),
                 unread
             );
         }
-        host.update(ExtrasRead::BarTimeout, now);
+        host.update(ExtrasRead::Incomplete(None), now);
         assert_eq!(
             checked_status_boundary([&host], None, |_| panic!()),
-            Err(UnreadStatusItems { known_start: None })
+            Err(UnreadStatusItems::Partial(None))
         );
         assert_eq!(
             checked_status_boundary([&neighbor, &host], None, |x| x == 1250.0),
@@ -813,7 +832,7 @@ mod tests {
         );
         assert_eq!(
             checked_status_boundary([&neighbor, &host], None, |_| false),
-            unread
+            Err(UnreadStatusItems::Taken)
         );
         let other = AppExtras::default();
         assert_eq!(
@@ -834,7 +853,7 @@ mod tests {
         let mut neighbor = AppExtras::default();
         neighbor.update(ExtrasRead::Complete(Some(1690.0)), now);
         for _ in 0..3 {
-            host.update(ExtrasRead::BarTimeout, now);
+            host.update(ExtrasRead::Incomplete(None), now);
         }
         // The icon sits next to the leftmost item of another app.
         let own_icon = 1656.0..1692.0;
@@ -853,13 +872,11 @@ mod tests {
         // Blocked space or no measured neighbor still hides the strip.
         assert_eq!(
             checked_status_boundary([&neighbor, &host], Some(1656.0), |_| false),
-            Err(UnreadStatusItems {
-                known_start: Some(1690.0)
-            })
+            Err(UnreadStatusItems::Taken)
         );
         assert_eq!(
             checked_status_boundary([&host], Some(1656.0), |_| panic!()),
-            Err(UnreadStatusItems { known_start: None })
+            Err(UnreadStatusItems::Partial(None))
         );
     }
 
@@ -885,11 +902,9 @@ mod tests {
         );
         assert_eq!(
             checked_status_boundary([&neighbor, &host], None, |_| false),
-            Err(UnreadStatusItems {
-                known_start: Some(900.0)
-            })
+            Err(UnreadStatusItems::Taken)
         );
-        // Any other error says nothing about the host.
+        // Any other error has to repeat before it says as much.
         let mut other = AppExtras::default();
         other.update(unread_bar(AXError::Failure), now);
         assert!(checked_status_boundary([&neighbor, &other], None, |_| panic!()).is_err());
@@ -901,44 +916,42 @@ mod tests {
         let mut host = AppExtras::default();
         let mut neighbor = AppExtras::default();
         neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
-        for _ in 0..2 {
-            host.update(ExtrasRead::BarTimeout, now);
-        }
-        host.update(ExtrasRead::Incomplete(None), now);
-        host.update(ExtrasRead::BarTimeout, now);
-        assert!(checked_status_boundary([&neighbor, &host], None, |_| panic!()).is_err());
         host.update(ExtrasRead::Incomplete(Some(910.0)), now);
         for _ in 0..3 {
-            host.update(ExtrasRead::BarTimeout, now);
+            host.update(ExtrasRead::Incomplete(None), now);
         }
         assert_eq!(
             checked_status_boundary([&neighbor, &host], None, |_| panic!()),
-            Err(UnreadStatusItems {
-                known_start: Some(910.0)
-            })
+            Err(UnreadStatusItems::Partial(Some(910.0)))
         );
-        // A located item survives a passing timeout as it was. Once the host
+        // A located item survives a passing failure as it was. Once the host
         // stalls, it still limits the strip but has to be confirmed.
         host.update(ExtrasRead::Complete(Some(900.0)), now);
         for _ in 0..2 {
-            host.update(ExtrasRead::BarTimeout, now);
+            host.update(ExtrasRead::Incomplete(None), now);
             assert_eq!(host.retry_after, None, "a stall shows on the next scans");
             assert_eq!(
                 checked_status_boundary([&neighbor, &host], None, |_| panic!()),
                 Ok(Some(900.0))
             );
         }
-        host.update(ExtrasRead::BarTimeout, now);
-        assert!(host.retry_after.is_some());
+        // Answers that leave its items out do not vouch for the old position.
+        for observed in [None, Some(950.0), None] {
+            host.update(ExtrasRead::Incomplete(observed), now);
+            assert!(host.retry_after.is_some());
+            assert_eq!(
+                checked_status_boundary([&neighbor, &host], None, |x| x == 900.0),
+                Ok(Some(840.0))
+            );
+            assert_eq!(
+                checked_status_boundary([&neighbor, &host], None, |_| false),
+                Err(UnreadStatusItems::Taken)
+            );
+        }
+        host.update(ExtrasRead::Complete(Some(950.0)), now);
         assert_eq!(
-            checked_status_boundary([&neighbor, &host], None, |x| x == 900.0),
-            Ok(Some(840.0))
-        );
-        assert_eq!(
-            checked_status_boundary([&neighbor, &host], None, |_| false),
-            Err(UnreadStatusItems {
-                known_start: Some(900.0)
-            })
+            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
+            Ok(Some(950.0))
         );
     }
 
@@ -948,8 +961,8 @@ mod tests {
         let mut host = AppExtras::default();
         let mut neighbor = AppExtras::default();
         neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
-        let (refused, timeout) = (ExtrasRead::BarRefused, ExtrasRead::BarTimeout);
-        for read in [refused, timeout, timeout, refused, timeout] {
+        let (refused, unread) = (ExtrasRead::Refused, ExtrasRead::Incomplete(None));
+        for read in [refused, unread, unread, refused, unread] {
             host.update(read, now);
             assert_eq!(
                 checked_status_boundary([&neighbor, &host], None, |x| x == 1250.0),
@@ -958,17 +971,14 @@ mod tests {
             // Every scan still needs its own confirmed gap.
             assert!(checked_status_boundary([&neighbor, &host], None, |_| false).is_err());
         }
-        // An answer ends it: from here on only three timeouts in a row count.
-        for answer in [ExtrasRead::Complete(None), ExtrasRead::Incomplete(None)] {
-            host.update(refused, now);
-            host.update(answer, now);
-            for _ in 0..2 {
-                host.update(timeout, now);
-                assert!(checked_status_boundary([&neighbor, &host], None, |_| panic!()).is_err());
-            }
-            host.update(timeout, now);
-            assert!(checked_status_boundary([&neighbor, &host], None, |_| true).is_ok());
+        // An answer ends it: from here on only three failures in a row count.
+        host.update(ExtrasRead::Complete(None), now);
+        for _ in 0..2 {
+            host.update(unread, now);
+            assert!(checked_status_boundary([&neighbor, &host], None, |_| panic!()).is_err());
         }
+        host.update(unread, now);
+        assert!(checked_status_boundary([&neighbor, &host], None, |_| true).is_ok());
     }
 
     #[test]
@@ -976,7 +986,7 @@ mod tests {
         let now = Instant::now();
         let mut host = AppExtras::default();
         for _ in 0..4 {
-            host.update(ExtrasRead::BarRefused, now);
+            host.update(ExtrasRead::Refused, now);
             assert_eq!(host.retry_after, None);
         }
         for _ in 0..2 {
@@ -987,10 +997,10 @@ mod tests {
         // so does one that hangs after a refusal.
         host.update(ExtrasRead::Incomplete(None), now);
         assert!(host.retry_after.is_some());
-        host.update(ExtrasRead::BarRefused, now);
+        host.update(ExtrasRead::Refused, now);
         assert_eq!(host.retry_after, None);
         for _ in 0..3 {
-            host.update(ExtrasRead::BarTimeout, now);
+            host.update(ExtrasRead::Incomplete(None), now);
         }
         assert!(host.retry_after.is_some());
     }
@@ -1000,6 +1010,8 @@ mod tests {
         apps: RefCell<Vec<(i32, ExtrasRead)>>,
         launching: Cell<Option<i32>>,
         quits_when_asked: Cell<Option<i32>>,
+        /// The app that was given the pid of one that quit.
+        reused: Cell<Option<i32>>,
         asked: RefCell<Vec<i32>>,
         listings: Cell<u8>,
         probed: Cell<Option<f64>>,
@@ -1023,8 +1035,9 @@ mod tests {
             self.apps.borrow().iter().map(|app| app.0).collect()
         }
 
-        fn runs(&self, pid: i32) -> bool {
-            self.apps.borrow().iter().any(|app| app.0 == pid)
+        fn born(&self, pid: i32) -> Option<u64> {
+            let runs = self.apps.borrow().iter().any(|app| app.0 == pid);
+            runs.then(|| u64::from(self.reused.get() == Some(pid)))
         }
 
         fn launched(&self, pid: i32) -> bool {
@@ -1111,14 +1124,47 @@ mod tests {
     }
 
     #[test]
-    fn an_app_that_quits_during_the_scan_leaves_nothing_unread() {
+    fn an_app_that_can_have_items_again_is_read_at_once() {
+        let now = Instant::now();
+        let mut app = AppExtras::default();
+        app.update(ExtrasRead::Complete(None), now);
+        // An app that only works in the background for a while, long after it
+        // launched, is like one still launching.
+        let later = now + LAUNCH_WINDOW * 2;
+        app.update(ExtrasRead::Unlaunched, later);
+        assert_eq!(app.retry_after, None);
+        app.update(ExtrasRead::Complete(None), later + LAUNCH_WINDOW);
+        app.update(ExtrasRead::Unlaunched, later + LAUNCH_WINDOW);
+        assert_eq!(app.retry_after, None);
+    }
+
+    #[test]
+    fn an_app_given_the_pid_of_another_is_read_at_once() {
         let bar = FakeBar::default();
+        let mut items = StatusItems::default();
         bar.apps.replace(vec![
             (1, ExtrasRead::Complete(Some(1250.0))),
-            (2, ExtrasRead::BarTimeout),
+            (2, ExtrasRead::Absent),
         ]);
-        bar.quits_when_asked.set(Some(2));
-        assert_eq!(StatusItems::default().scan(&bar, 9, None), Ok(Some(1250.0)));
+        assert_eq!(items.scan(&bar, 1, None), Ok(Some(1250.0)));
+        bar.apps.borrow_mut()[1].1 = ExtrasRead::Complete(Some(840.0));
+        bar.reused.set(Some(2));
+        assert_eq!(items.scan(&bar, 1, None), Ok(Some(840.0)));
+        assert_eq!((bar.asked(), bar.listings.get()), (vec![1, 1, 2, 2], 2));
+        items.scan(&bar, 1, None).unwrap();
+        assert_eq!(bar.listings.get(), 2);
+    }
+
+    #[test]
+    fn an_app_that_quits_during_the_scan_leaves_nothing_unread() {
+        for read in [ExtrasRead::Incomplete(None), ExtrasRead::Refused] {
+            let bar = FakeBar::default();
+            bar.apps
+                .replace(vec![(1, ExtrasRead::Complete(Some(1250.0))), (2, read)]);
+            bar.quits_when_asked.set(Some(2));
+            assert_eq!(StatusItems::default().scan(&bar, 9, None), Ok(Some(1250.0)));
+            assert_eq!(bar.probed.get(), None);
+        }
     }
 
     #[test]
@@ -1126,7 +1172,7 @@ mod tests {
         let bar = FakeBar::default();
         bar.apps.replace(vec![
             (1, ExtrasRead::Complete(Some(1690.0))),
-            (2, ExtrasRead::BarRefused),
+            (2, ExtrasRead::Refused),
         ]);
         let mut items = StatusItems::default();
         assert_eq!(items.scan(&bar, 9, Some(1656.0)), Ok(Some(1596.0)));
@@ -1144,17 +1190,13 @@ mod tests {
             app.update(ExtrasRead::Incomplete(observed), now);
             assert_eq!(
                 status_boundary([neighbor, app.boundary]),
-                Err(UnreadStatusItems {
-                    known_start: Some(observed.unwrap_or(1250.0))
-                })
+                Err(UnreadStatusItems::Partial(Some(observed.unwrap_or(1250.0))))
             );
         }
         app.update(ExtrasRead::Complete(None), now);
         assert_eq!(
             status_boundary([neighbor, app.boundary]),
-            Err(UnreadStatusItems {
-                known_start: Some(1100.0)
-            })
+            Err(UnreadStatusItems::Partial(Some(1100.0)))
         );
         assert_eq!(app.retry_after, None);
         app.update(ExtrasRead::Complete(None), now);
@@ -1163,7 +1205,7 @@ mod tests {
         app.update(ExtrasRead::Incomplete(None), now);
         assert_eq!(
             status_boundary([app.boundary]),
-            Err(UnreadStatusItems { known_start: None })
+            Err(UnreadStatusItems::Partial(None))
         );
         app.update(ExtrasRead::Complete(Some(820.0)), now);
         assert_eq!(status_boundary([neighbor, app.boundary]), Ok(Some(820.0)));

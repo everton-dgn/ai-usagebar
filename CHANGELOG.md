@@ -23,15 +23,17 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
-- A faixa central some assim que o ícone do AI Usage anda para a esquerda e
-  ela deixa de caber, sem esperar a próxima leitura da barra. Se ainda couber,
-  continua no lugar. Uma leitura feita antes do movimento não a traz de volta.
-- Um aplicativo congelado não prende mais a leitura da barra por três segundos,
-  e um ícone já localizado que para de responder só libera a faixa depois que o
-  macOS confirma espaço livre antes dele.
-- A leitura dos ícones da barra gasta menos da metade da CPU: a lista de
-  aplicativos só é refeita quando muda, e os processos sem interface são
-  consultados com menos frequência.
+- A faixa central acompanha o ícone do AI Usage sem esperar a próxima leitura da
+  barra. Quando ele anda para a esquerda e ela deixa de caber, some em cerca de
+  dois décimos de segundo; se ainda couber, continua no lugar. Uma leitura feita
+  no meio do movimento não a traz de volta antes da hora nem a faz piscar.
+- Um aplicativo congelado não prende mais a leitura da barra por três segundos.
+  O ícone de um aplicativo que para de responder só deixa a faixa no lugar
+  enquanto o macOS confirma espaço livre antes dele; se há algo ali, ela some na
+  hora.
+- A leitura dos ícones da barra gasta menos da metade da CPU: os aplicativos
+  abertos não são mais identificados de novo a cada leitura, e os processos sem
+  interface são consultados com menos frequência.
 - A faixa central volta a aparecer quando o ícone do AI Usage é o primeiro da
   barra e outro aplicativo não responde, ou quando um processo recusa a leitura
   de Acessibilidade, como o Chrome sem janela usado em automações. Nos dois

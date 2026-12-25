@@ -63,6 +63,7 @@ mod menu_space {
     pub static EXTRAS_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static OWN_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static EXTRAS_READABLE: Fixture<bool> = Fixture::new(true);
+    pub static GAP_TAKEN: Fixture<bool> = Fixture::new(false);
     pub fn trusted() -> bool {
         TRUSTED.get()
     }
@@ -75,19 +76,27 @@ mod menu_space {
 
     use std::sync::mpsc::{self, Receiver, Sender};
     static NEXT_READ: Mutex<Option<(Sender<()>, Receiver<()>)>> = Mutex::new(None);
+    /// Whether a delayed read stops before it measures anything, or only once
+    /// it did.
+    pub static DELAY_FIRST: Fixture<bool> = Fixture::new(false);
     pub fn delay_one_read() -> (Receiver<()>, Sender<()>) {
         let (started, observed) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         *NEXT_READ.lock().unwrap() = Some((started, wait));
         (observed, release)
     }
-    pub fn app_menu_end(_owner: i32, _bar_width: f64) -> Option<MenuEnd> {
-        let end = MENU_END.get().filter(|_| trusted());
+    fn wait_if_delayed() {
         let next_read = NEXT_READ.lock().unwrap().take();
         if let Some((started, wait)) = next_read {
             started.send(()).unwrap();
             wait.recv_timeout(std::time::Duration::from_secs(3))
                 .unwrap();
+        }
+    }
+    pub fn app_menu_end(_owner: i32, _bar_width: f64) -> Option<MenuEnd> {
+        let end = MENU_END.get().filter(|_| trusted());
+        if !DELAY_FIRST.get() {
+            wait_if_delayed();
         }
         end
     }
@@ -103,13 +112,17 @@ mod menu_space {
             _bar_height: f64,
             own_start: Option<f64>,
         ) -> Result<Option<f64>, UnreadStatusItems> {
+            if DELAY_FIRST.get() {
+                wait_if_delayed();
+            }
             OWN_START.set(own_start);
+            if GAP_TAKEN.get() {
+                return Err(UnreadStatusItems::Taken);
+            }
             EXTRAS_READABLE
                 .get()
                 .then(|| EXTRAS_START.get())
-                .ok_or(UnreadStatusItems {
-                    known_start: EXTRAS_START.get(),
-                })
+                .ok_or(UnreadStatusItems::Partial(EXTRAS_START.get()))
         }
     }
 }
@@ -1273,15 +1286,52 @@ fn main() {
         release.send(()).unwrap();
         settle(own - 60.0, others - 60.0);
     }
+    // The items move along with the icon, and the worker reads them at any
+    // moment of that. The room they leave to the strip is still there.
+    menu_space::DELAY_FIRST.set(true);
+    for (others, read_at, icon_goes) in [
+        (100.0, 0.0, &[-40.0][..]),
+        (100.0, -40.0, &[-40.0]),
+        (50.0, 120.0, &[120.0, 0.0]),
+        (60.0, -40.0, &[-40.0, 0.0]),
+    ] {
+        settle(end + 190.0, end + others);
+        let settled = panel.frame();
+        let release_stale = park("worker parked before the items move along");
+        menu_space::EXTRAS_START.set(Some(end + others + read_at));
+        for dx in icon_goes {
+            move_chart(end + 190.0 + dx, 0.0);
+            run(0.2);
+        }
+        let (fresh, release_fresh) = menu_space::delay_one_read();
+        release_stale.send(()).unwrap();
+        wait_for_read("the moved items are read again", fresh);
+        assert!(
+            panel.isVisible(),
+            "items read {read_at} pt away hid the strip"
+        );
+        assert_eq!(panel.frame(), settled, "a late answer moved the strip");
+        menu_space::EXTRAS_START.set(Some(end + others + icon_goes.last().unwrap()));
+        release_fresh.send(()).unwrap();
+    }
+    menu_space::DELAY_FIRST.set(false);
     // A late answer still hides the strip over whatever it did find.
-    for found in ["menus", "unreadable menus", "an item", "a partial item"] {
+    for found in [
+        "menus",
+        "unreadable menus",
+        "an item",
+        "a partial item",
+        "an item in the gap",
+    ] {
         settle(end + 100.0, end + 134.0);
         let strip = panel.frame();
         match found {
             "menus" => menu_space::MENU_END.set(menu_end(Some(strip.origin.x + 1.0), true)),
             "unreadable menus" => menu_space::MENU_END.set(None),
+            "an item in the gap" => menu_space::GAP_TAKEN.set(true),
             _ => {
-                menu_space::EXTRAS_START.set(Some(strip.max().x - 1.0));
+                // Read before it came left with the icon, over the strip.
+                menu_space::EXTRAS_START.set(Some(strip.max().x + 5.0));
                 menu_space::EXTRAS_READABLE.set(found == "an item");
             }
         }
@@ -1291,17 +1341,28 @@ fn main() {
         release_stale.send(()).unwrap();
         wait_for_read("the moved item is read again too", fresh);
         assert!(!panel.isVisible(), "the strip stayed over {found}");
+        menu_space::GAP_TAKEN.set(false);
         release_fresh.send(()).unwrap();
     }
+    // Moves the icon during the parked reading, and parks the one after it. A
+    // regular one would only come 750 ms after the last was asked for.
+    let answer_late = |release: std::sync::mpsc::Sender<()>, own: f64| {
+        let (parked, release_next) = menu_space::delay_one_read();
+        move_chart(own, 0.0);
+        let answered = std::time::Instant::now();
+        release.send(()).unwrap();
+        wait_for_read("the bar is read again", parked);
+        let seconds = answered.elapsed().as_secs_f64();
+        assert!(seconds < 0.5, "the bar waited {seconds} s to be read again");
+        release_next
+    };
     // An icon that never rests makes every answer late. Far from the strip, it
     // must not touch it.
     settle(end + 240.0, end + 100.0);
     let settled = panel.frame();
-    for dx in [20.0, 0.0, 20.0, 40.0, 0.0, 40.0] {
-        let release = park("worker parked while the icon moves");
-        move_chart(end + 240.0 + dx, 0.0);
-        release.send(()).unwrap();
-        run(0.05);
+    let mut release = park("worker parked while the icon moves");
+    for dx in [20.0, 0.0, -20.0, 0.0, 20.0, -20.0] {
+        release = answer_late(release, end + 240.0 + dx);
         assert!(panel.isVisible(), "an icon clear of the strip hid it");
         assert_eq!(
             panel.frame(),
@@ -1309,22 +1370,20 @@ fn main() {
             "an icon clear of the strip moved it"
         );
     }
-    // A move is read at once: a regular reading comes 750 ms after the last.
-    let soonest = [10.0, 20.0, 30.0].map(|dx| {
-        park("worker parked before a timed move").send(()).unwrap();
-        run(0.2);
-        let own = end + 240.0 - dx;
-        move_chart(own, 0.0);
-        let moved = std::time::Instant::now();
-        wait_for("the moved icon is read", || {
-            menu_space::OWN_START.get() == Some(own)
-        });
-        moved.elapsed().as_secs_f64()
-    });
-    assert!(
-        soonest.iter().any(|&seconds| seconds < 0.3),
-        "a moved icon waited for the regular reading: {soonest:?}"
-    );
+    // Nor can it keep the strip away once there is room again: that takes one
+    // late answer more than an icon that rests.
+    menu_space::MENU_END.set(None);
+    release = answer_late(release, end + 240.0);
+    menu_space::MENU_END.set(menu_end(Some(left), true));
+    for (own, shown, answer) in [
+        (end + 240.0, false, "unreadable menus"),
+        (end + 260.0, false, "the first late answer"),
+        (end + 240.0, true, "the second late answer"),
+    ] {
+        release = answer_late(release, own);
+        assert_eq!(panel.isVisible(), shown, "the strip after {answer}");
+    }
+    release.send(()).unwrap();
     chart_window.setFrame_display(original_chart, true);
     items.clear();
     // Providers in their own status items: where the menu bar tracks their

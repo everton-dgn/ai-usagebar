@@ -40,6 +40,7 @@ dependencies = [
  "directories",
  "fs2",
  "global-hotkey",
+ "libc",
  "mockito",
  "objc2",
  "objc2-app-kit",

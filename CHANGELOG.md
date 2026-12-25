@@ -29,6 +29,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 - Um aplicativo congelado não prende mais a leitura da barra por três segundos,
   e um ícone já localizado que para de responder só libera a faixa depois que o
   macOS confirma espaço livre antes dele.
+- A leitura dos ícones da barra gasta menos da metade da CPU: a lista de
+  aplicativos só é refeita quando muda, e os processos sem interface são
+  consultados com menos frequência.
 - A faixa central volta a aparecer quando o ícone do AI Usage é o primeiro da
   barra e outro aplicativo não responde, ou quando um processo recusa a leitura
   de Acessibilidade, como o Chrome sem janela usado em automações. Nos dois

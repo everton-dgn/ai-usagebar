@@ -128,6 +128,9 @@ const MENUS_TIMEOUT: f32 = 0.25;
 const EXTRAS_TIMEOUT: f32 = 0.1;
 /// Recheck apps that exposed no extras at all without querying them every tick.
 const ABSENT_EXTRAS_RECHECK: Duration = Duration::from_secs(5);
+/// How long an app may take to launch. A process that has not by then is most
+/// likely a helper that never will, and moves to that slower recheck too.
+const LAUNCH_WINDOW: Duration = Duration::from_secs(30);
 
 /// Where menus with these frames, left to right, end, or `None` once the app
 /// stops answering. `Ok(None)` stands for a menu without a size. Only the
@@ -222,10 +225,12 @@ struct AppExtras {
     failures: u8,
     timeouts: u8,
     refused: bool,
+    first_seen: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
 enum ExtrasRead {
+    Unlaunched,
     Absent,
     Complete(Option<f64>),
     Incomplete(Option<f64>),
@@ -360,7 +365,11 @@ impl AppExtras {
     }
 
     fn update(&mut self, read: ExtrasRead, now: Instant) {
-        let absent = matches!(read, ExtrasRead::Absent);
+        let first_seen = *self.first_seen.get_or_insert(now);
+        let hosts_nothing = match read {
+            ExtrasRead::Unlaunched => now >= first_seen + LAUNCH_WINDOW,
+            _ => matches!(read, ExtrasRead::Absent),
+        };
         match read {
             // A timeout is not an answer: the host that refused still does.
             ExtrasRead::BarTimeout => self.timeouts = self.timeouts.saturating_add(1),
@@ -370,7 +379,7 @@ impl AppExtras {
             }
         }
         let (observed, complete) = match read {
-            ExtrasRead::Absent => (None, true),
+            ExtrasRead::Unlaunched | ExtrasRead::Absent => (None, true),
             ExtrasRead::Complete(left) => (left, true),
             ExtrasRead::Incomplete(left) => (left, false),
             ExtrasRead::BarTimeout | ExtrasRead::BarRefused => (None, false),
@@ -388,7 +397,7 @@ impl AppExtras {
             self.boundary = observed.map_or(StatusBoundary::Empty, StatusBoundary::Located);
             // An existing but offscreen item can reappear as soon as the menus
             // change. Only a host without extras uses the slower discovery cadence.
-            self.retry_after = absent.then(|| now + ABSENT_EXTRAS_RECHECK);
+            self.retry_after = hosts_nothing.then(|| now + ABSENT_EXTRAS_RECHECK);
         } else {
             self.boundary = match self.boundary {
                 StatusBoundary::Located(left) => {
@@ -410,9 +419,67 @@ impl AppExtras {
     }
 }
 
+/// What a scan asks the system. Tests answer in its place.
+trait Bar {
+    /// How many apps are running.
+    fn running(&self) -> usize;
+    /// The pid of each one. AppKit builds the list anew on every call and then
+    /// looks each app up again, which costs more than reading the bar.
+    fn pids(&self) -> Vec<i32>;
+    fn runs(&self, pid: i32) -> bool;
+    /// Whether it is an app that finished launching.
+    fn launched(&self, pid: i32) -> bool;
+    fn extras(&self, pid: i32) -> ExtrasRead;
+    /// Whether the bar is empty right before `right`.
+    fn clear_gap(&self, right: f64) -> bool;
+}
+
+struct MenuBar {
+    owner: i32,
+    width: f64,
+    height: f64,
+}
+
+fn running_app(pid: i32) -> Option<Retained<NSRunningApplication>> {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+}
+
+impl Bar for MenuBar {
+    fn running(&self) -> usize {
+        NSWorkspace::sharedWorkspace().runningApplications().len()
+    }
+
+    fn pids(&self) -> Vec<i32> {
+        NSWorkspace::sharedWorkspace()
+            .runningApplications()
+            .iter()
+            .map(|app| app.processIdentifier())
+            .collect()
+    }
+
+    fn runs(&self, pid: i32) -> bool {
+        running_app(pid).is_some()
+    }
+
+    fn launched(&self, pid: i32) -> bool {
+        running_app(pid).is_some_and(|app| {
+            app.activationPolicy() != NSApplicationActivationPolicy::Prohibited
+                && app.isFinishedLaunching()
+        })
+    }
+
+    fn extras(&self, pid: i32) -> ExtrasRead {
+        app_extras(pid, self.width, self.height)
+    }
+
+    fn clear_gap(&self, right: f64) -> bool {
+        clear_menu_gap(self.owner, right, self.height)
+    }
+}
+
 #[derive(Default)]
 pub struct StatusItems {
-    apps: HashMap<Retained<NSRunningApplication>, AppExtras>,
+    apps: HashMap<i32, AppExtras>,
     display_epoch: u64,
     menu_owner: Option<i32>,
 }
@@ -434,35 +501,52 @@ impl StatusItems {
         own_start: Option<f64>,
     ) -> Result<Option<f64>, UnreadStatusItems> {
         self.select_display(display_epoch);
+        let bar = MenuBar {
+            owner,
+            width: bar_width,
+            height: bar_height,
+        };
+        self.scan(&bar, owner, own_start)
+    }
+
+    fn scan(
+        &mut self,
+        bar: &impl Bar,
+        owner: i32,
+        own_start: Option<f64>,
+    ) -> Result<Option<f64>, UnreadStatusItems> {
         let owner_changed = self.menu_owner.replace(owner) != Some(owner);
         let me = std::process::id() as i32;
-        let previous = std::mem::take(&mut self.apps);
-        for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
-            let pid = app.processIdentifier();
-            // NSWorkspace also lists XPC services and system helpers that
-            // never launch an NSApplication. Wait for AppKit's launch
-            // notification before treating a process as a status-item host.
-            if pid == me
-                || app.activationPolicy() == NSApplicationActivationPolicy::Prohibited
-                || !app.isFinishedLaunching()
-            {
-                continue;
-            }
-            // NSRunningApplication equality distinguishes a reused PID.
-            let mut extras = previous.get(&app).copied().unwrap_or_default();
+        // INVARIANT: without the apps that quit, the known ones are all listed.
+        // As many of them as the list has means there is nobody new.
+        self.apps.retain(|&pid, _| bar.runs(pid));
+        if self.apps.len() != bar.running() {
+            let mut known = std::mem::take(&mut self.apps);
+            self.apps = bar
+                .pids()
+                .into_iter()
+                .map(|pid| (pid, known.remove(&pid).unwrap_or_default()))
+                .collect();
+        }
+        self.apps.retain(|&pid, extras| {
             if (owner_changed && pid == owner)
                 || extras.retry_after.is_none_or(|time| Instant::now() >= time)
             {
-                let read = app_extras(pid, bar_width, bar_height);
+                // NSWorkspace also lists XPC services and system helpers that
+                // never launch an NSApplication. Wait for AppKit's launch
+                // notification before treating a process as a status-item host.
+                let located = matches!(extras.boundary, StatusBoundary::Located(_));
+                let read = if located || (pid != me && bar.launched(pid)) {
+                    bar.extras(pid)
+                } else {
+                    ExtrasRead::Unlaunched
+                };
                 extras.update(read, Instant::now());
             }
-            if !app.isTerminated() {
-                self.apps.insert(app, extras);
-            }
-        }
-        checked_status_boundary(self.apps.values(), own_start, |right| {
-            clear_menu_gap(owner, right, bar_height)
-        })
+            // One that did not answer may have quit since.
+            extras.failures == 0 || bar.runs(pid)
+        });
+        checked_status_boundary(self.apps.values(), own_start, |right| bar.clear_gap(right))
     }
 }
 
@@ -561,6 +645,7 @@ pub fn centered_x(width: f64, left: f64, right: f64) -> Option<f64> {
 mod tests {
     use super::*;
     use objc2_core_foundation::{CGPoint, CGSize};
+    use std::cell::{Cell, RefCell};
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
@@ -910,6 +995,146 @@ mod tests {
         assert!(host.retry_after.is_some());
     }
 
+    #[derive(Default)]
+    struct FakeBar {
+        apps: RefCell<Vec<(i32, ExtrasRead)>>,
+        launching: Cell<Option<i32>>,
+        quits_when_asked: Cell<Option<i32>>,
+        asked: RefCell<Vec<i32>>,
+        listings: Cell<u8>,
+        probed: Cell<Option<f64>>,
+    }
+
+    impl FakeBar {
+        fn asked(&self) -> Vec<i32> {
+            let mut pids = self.asked.take();
+            pids.sort();
+            pids
+        }
+    }
+
+    impl Bar for FakeBar {
+        fn running(&self) -> usize {
+            self.apps.borrow().len()
+        }
+
+        fn pids(&self) -> Vec<i32> {
+            self.listings.set(self.listings.get() + 1);
+            self.apps.borrow().iter().map(|app| app.0).collect()
+        }
+
+        fn runs(&self, pid: i32) -> bool {
+            self.apps.borrow().iter().any(|app| app.0 == pid)
+        }
+
+        fn launched(&self, pid: i32) -> bool {
+            self.launching.get() != Some(pid)
+        }
+
+        fn extras(&self, pid: i32) -> ExtrasRead {
+            self.asked.borrow_mut().push(pid);
+            let read = self
+                .apps
+                .borrow()
+                .iter()
+                .find(|app| app.0 == pid)
+                .unwrap()
+                .1;
+            if self.quits_when_asked.get() == Some(pid) {
+                self.apps.borrow_mut().retain(|app| app.0 != pid);
+            }
+            read
+        }
+
+        fn clear_gap(&self, right: f64) -> bool {
+            self.probed.set(Some(right));
+            true
+        }
+    }
+
+    #[test]
+    fn a_scan_lists_the_running_apps_only_when_they_change() {
+        let item = |x| ExtrasRead::Complete(Some(x));
+        let bar = FakeBar::default();
+        let mut items = StatusItems::default();
+        bar.apps.replace(vec![
+            (1, item(1250.0)),
+            (2, ExtrasRead::Absent),
+            (3, ExtrasRead::Complete(None)),
+        ]);
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(1250.0)));
+        assert_eq!((bar.asked(), bar.listings.get()), (vec![1, 2, 3], 1));
+        // Only an app without a bar of its own waits for the slower cadence.
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(1250.0)));
+        assert_eq!((bar.asked(), bar.listings.get()), (vec![1, 3], 1));
+        // A new app is read at once, also when another one quit meanwhile.
+        bar.apps.borrow_mut().push((4, item(1100.0)));
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(1100.0)));
+        assert_eq!((bar.asked(), bar.listings.get()), (vec![1, 3, 4], 2));
+        bar.apps.borrow_mut()[3] = (5, item(1000.0));
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(1000.0)));
+        assert_eq!((bar.asked(), bar.listings.get()), (vec![1, 3, 5], 3));
+        // One that quits takes its items along, with nobody to list.
+        bar.apps.borrow_mut().pop();
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(1250.0)));
+        assert_eq!(bar.listings.get(), 3);
+        // The app whose menus came to the front is read again right away.
+        bar.asked();
+        items.scan(&bar, 2, None).unwrap();
+        assert_eq!(bar.asked(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn an_app_is_read_on_the_first_scan_after_it_launches() {
+        let bar = FakeBar::default();
+        let mut items = StatusItems::default();
+        bar.apps.replace(vec![
+            (1, ExtrasRead::Complete(Some(1250.0))),
+            (2, ExtrasRead::Complete(Some(1000.0))),
+        ]);
+        bar.launching.set(Some(2));
+        for _ in 0..2 {
+            assert_eq!(items.scan(&bar, 9, None), Ok(Some(1250.0)));
+            assert_eq!(bar.asked(), [1], "nobody asks an app still launching");
+        }
+        bar.launching.set(None);
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(1000.0)));
+        // One that never launches ends up on the slower cadence.
+        let now = Instant::now();
+        let mut helper = AppExtras::default();
+        helper.update(ExtrasRead::Unlaunched, now);
+        assert_eq!(helper.boundary, StatusBoundary::Empty);
+        assert_eq!(helper.retry_after, None);
+        let later = now + LAUNCH_WINDOW;
+        helper.update(ExtrasRead::Unlaunched, later);
+        assert_eq!(helper.retry_after, Some(later + ABSENT_EXTRAS_RECHECK));
+    }
+
+    #[test]
+    fn an_app_that_quits_during_the_scan_leaves_nothing_unread() {
+        let bar = FakeBar::default();
+        bar.apps.replace(vec![
+            (1, ExtrasRead::Complete(Some(1250.0))),
+            (2, ExtrasRead::BarTimeout),
+        ]);
+        bar.quits_when_asked.set(Some(2));
+        assert_eq!(StatusItems::default().scan(&bar, 9, None), Ok(Some(1250.0)));
+    }
+
+    #[test]
+    fn a_scan_probes_the_gap_before_this_apps_icon() {
+        let bar = FakeBar::default();
+        bar.apps.replace(vec![
+            (1, ExtrasRead::Complete(Some(1690.0))),
+            (2, ExtrasRead::BarRefused),
+        ]);
+        let mut items = StatusItems::default();
+        assert_eq!(items.scan(&bar, 9, Some(1656.0)), Ok(Some(1596.0)));
+        assert_eq!(bar.probed.get(), Some(1656.0));
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(1630.0)));
+        assert_eq!(bar.probed.get(), Some(1690.0));
+    }
+
     #[test]
     fn a_first_timeout_cannot_establish_free_space() {
         let now = Instant::now();
@@ -973,9 +1198,8 @@ mod tests {
     #[test]
     fn a_new_display_discards_the_previous_status_positions() {
         let mut cache = StatusItems::default();
-        let app = NSRunningApplication::currentApplication();
         cache.apps.insert(
-            app.clone(),
+            42,
             AppExtras {
                 boundary: StatusBoundary::Located(750.0),
                 ..Default::default()
@@ -983,7 +1207,7 @@ mod tests {
         );
         cache.select_display(0);
         assert_eq!(
-            cache.apps.get(&app).unwrap().boundary,
+            cache.apps.get(&42).unwrap().boundary,
             StatusBoundary::Located(750.0)
         );
         cache.select_display(1);

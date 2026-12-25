@@ -1,7 +1,7 @@
 //! Fail-closed behavior of the tray frontend build that `build.rs` runs.
 //!
 //! Hermetic: every frontend, `OUT_DIR` and builder is a fixture under a fresh
-//! temp dir that is kept, never removed. Nothing here resolves a real Node,
+//! temp dir that goes away with the test. Nothing here resolves a real Node,
 //! reads `$HOME`, or touches `frontend/`.
 
 #[path = "../src/build_support.rs"]
@@ -11,16 +11,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use build_support::{BuildError, REQUIRED_ASSETS, build_popover, build_popover_with};
+use tempfile::TempDir;
 
-fn sandbox(label: &str) -> PathBuf {
+fn sandbox(label: &str) -> TempDir {
     tempfile::Builder::new()
         .prefix(&format!("aiub-build-support-{label}-"))
         .tempdir()
         .expect("temp dir")
-        .keep()
 }
 
 struct Fixture {
+    _root: TempDir,
     frontend: PathBuf,
     out_dir: PathBuf,
 }
@@ -30,7 +31,7 @@ impl Fixture {
     /// the stale output a fail-closed build must never mistake for its own.
     fn new(label: &str, installed: bool) -> Self {
         let root = sandbox(label);
-        let frontend = root.join("popover");
+        let frontend = root.path().join("popover");
         fs::create_dir_all(frontend.join("dist")).unwrap();
         fs::write(frontend.join("package-lock.json"), "{}\n").unwrap();
         for name in REQUIRED_ASSETS {
@@ -40,9 +41,13 @@ impl Fixture {
             fs::create_dir_all(frontend.join("node_modules/vite/bin")).unwrap();
             fs::write(vite_cli(&frontend), "#!/usr/bin/env node\n").unwrap();
         }
-        let out_dir = root.join("out");
+        let out_dir = root.path().join("out");
         fs::create_dir_all(&out_dir).unwrap();
-        Self { frontend, out_dir }
+        Self {
+            _root: root,
+            frontend,
+            out_dir,
+        }
     }
 
     fn staged(&self) -> PathBuf {

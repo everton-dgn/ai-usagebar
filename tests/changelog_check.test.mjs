@@ -1,19 +1,20 @@
 // Contract of scripts/check-changelog-immutable.sh against fixture repositories.
 //
-// Hermetic: every repository is a fresh mkdtemp sandbox with its own copy of
+// Hermetic: every repository is a fresh temporary sandbox with its own copy of
 // the script, whose pinned archive commit, cutoff tag and reconciliation digest
 // are rewritten to the fixture's. Global and system git config are disabled, so no user identity,
 // hook or signing setting applies.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-// Sandboxes are kept, never removed, like the other script contract tests.
+import { sandbox } from "./sandbox.mjs";
+
 const script = fileURLToPath(new URL("../scripts/check-changelog-immutable.sh", import.meta.url));
 const HISTORY = "docs/history/CHANGELOG.original.md";
 const RECONCILIATIONS = "docs/history/changelog-reconciliations.tsv";
@@ -71,7 +72,7 @@ function changelog(...sections) {
 /// with a v0.1.0 cut before CHANGELOG.md existed, and `superseded` tags a
 /// v1.0.1 that v1.1.0 replaces; both are pinned as unshipped.
 function fixture({ tagged = true, untagged = [], amend = false, reconcile = amend, early = false, superseded = false } = {}) {
-  const root = mkdtempSync(path.join(tmpdir(), "aiub-changelog-"));
+  const root = sandbox("aiub-changelog-");
   const git = (...args) => execFileSync("git", args, { cwd: root, env, encoding: "utf8" }).trim();
   const write = (file, body) => {
     mkdirSync(path.dirname(path.join(root, file)), { recursive: true });

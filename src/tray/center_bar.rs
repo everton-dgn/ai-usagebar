@@ -54,6 +54,7 @@ struct Measurement {
     owner: i32,
     width: f64,
     height: f64,
+    chart: Option<f64>,
 }
 
 struct Placement {
@@ -127,7 +128,13 @@ impl CenterBar {
                     // Sample the foreground menus last: scanning status items from
                     // many processes can take longer than reading this single app.
                     let right = menu_space::trusted().then(|| {
-                        status_items.start(job.display_epoch, job.owner, job.width, job.height)
+                        status_items.start(
+                            job.display_epoch,
+                            job.owner,
+                            job.width,
+                            job.height,
+                            job.chart,
+                        )
                     });
                     let end = menu_space::app_menu_end(job.owner, job.width);
                     let left = menu_space::stable_menu_end(end, job.generation, &mut last_partial);
@@ -398,24 +405,6 @@ impl Placement {
         let top = frame.max().y;
         let bar =
             (top - screen.visibleFrame().max().y).max(NSStatusBar::systemStatusBar().thickness());
-        if due {
-            self.pending.set(
-                self.requests
-                    .send(Measurement {
-                        generation: self.generation.get(),
-                        display_epoch: self.display_epoch.get(),
-                        owner,
-                        width: frame.size.width,
-                        height: bar,
-                    })
-                    .is_ok(),
-            );
-            self.last_request.set(Some(Instant::now()));
-        }
-        let Some((left, extras)) = self.edges.get() else {
-            self.hide();
-            return;
-        };
         let chart = self
             .chart
             .borrow()
@@ -429,6 +418,25 @@ impl Placement {
                     && (frame.origin.x..frame.max().x).contains(&bounds.origin.x)
             })
             .map(|bounds| bounds.origin.x);
+        if due {
+            self.pending.set(
+                self.requests
+                    .send(Measurement {
+                        generation: self.generation.get(),
+                        display_epoch: self.display_epoch.get(),
+                        owner,
+                        width: frame.size.width,
+                        height: bar,
+                        chart,
+                    })
+                    .is_ok(),
+            );
+            self.last_request.set(Some(Instant::now()));
+        }
+        let Some((left, extras)) = self.edges.get() else {
+            self.hide();
+            return;
+        };
         let Some(right) = chart.into_iter().chain(extras).reduce(f64::min) else {
             self.held.set(false);
             self.hide();

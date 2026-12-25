@@ -23,6 +23,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- A faixa central continua visível quando um aplicativo não responde e o ícone
+  do AI Usage fica à esquerda dos demais, e quando um processo recusa a leitura
+  de Acessibilidade, como o Chrome sem janela usado em automações.
 - A faixa central volta a exibir os provedores quando um aplicativo trava
   ao iniciar e o macOS confirma espaço livre antes dos ícones da barra.
 - A faixa central preserva a posição durante uma falha passageira na leitura

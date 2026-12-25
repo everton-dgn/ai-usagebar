@@ -220,7 +220,7 @@ struct AppExtras {
     retry_after: Option<Instant>,
     confirming_removal: bool,
     failures: u8,
-    bar_timeouts: u8,
+    unanswered: u8,
 }
 
 enum ExtrasRead {
@@ -228,6 +228,7 @@ enum ExtrasRead {
     Complete(Option<f64>),
     Incomplete(Option<f64>),
     BarTimeout,
+    BarRefused,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -277,17 +278,22 @@ fn status_boundary(
 // the hit target padding of the first known item.
 const PROBE_STEP: f64 = 12.0;
 const PROBE_COUNT: u8 = 5;
+/// Timeouts in a row before a host counts as stalled.
+const STALLED_AFTER: u8 = 3;
 
-/// A process can finish launching yet never answer AXExtrasMenuBar. Only
-/// bypass that particular failure when the system independently confirms
-/// a gap before a known item. Never cache that confirmation across scans.
+/// A process can finish launching yet never answer AXExtrasMenuBar, or refuse
+/// it, as a headless Chrome does. Only bypass those failures when the system
+/// independently confirms a gap before a known item. `own_start` is this app's
+/// own icon, which the scan skips but the hit test sees. Never cache that
+/// confirmation across scans.
 fn checked_status_boundary<'a>(
     apps: impl IntoIterator<Item = &'a AppExtras>,
+    own_start: Option<f64>,
     clear_gap: impl FnOnce(f64) -> bool,
 ) -> Result<Option<f64>, UnreadStatusItems> {
     let mut stalled = false;
     let known_start = status_boundary(apps.into_iter().filter_map(|app| {
-        if app.boundary == StatusBoundary::Unread && app.bar_timeouts >= 3 {
+        if app.boundary == StatusBoundary::Unread && app.unanswered >= STALLED_AFTER {
             stalled = true;
             None
         } else {
@@ -298,7 +304,7 @@ fn checked_status_boundary<'a>(
         return Ok(known_start);
     }
     let margin = PROBE_STEP * f64::from(PROBE_COUNT);
-    match known_start {
+    match known_start.map(|x| own_start.map_or(x, |own| own.min(x))) {
         Some(x) if x > margin && clear_gap(x) => Ok(Some(x - margin)),
         _ => Err(UnreadStatusItems { known_start }),
     }
@@ -344,16 +350,16 @@ fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
 impl AppExtras {
     fn update(&mut self, read: ExtrasRead, now: Instant) {
         let absent = matches!(read, ExtrasRead::Absent);
-        self.bar_timeouts = if matches!(read, ExtrasRead::BarTimeout) {
-            self.bar_timeouts.saturating_add(1)
-        } else {
-            0
+        self.unanswered = match read {
+            ExtrasRead::BarTimeout => self.unanswered.saturating_add(1),
+            ExtrasRead::BarRefused => STALLED_AFTER,
+            _ => 0,
         };
         let (observed, complete) = match read {
             ExtrasRead::Absent => (None, true),
             ExtrasRead::Complete(left) => (left, true),
             ExtrasRead::Incomplete(left) => (left, false),
-            ExtrasRead::BarTimeout => (None, false),
+            ExtrasRead::BarTimeout | ExtrasRead::BarRefused => (None, false),
         };
         let located = matches!(self.boundary, StatusBoundary::Located(_));
         let saw_item = located || matches!(self.boundary, StatusBoundary::Partial(_));
@@ -406,6 +412,7 @@ impl StatusItems {
         owner: i32,
         bar_width: f64,
         bar_height: f64,
+        own_start: Option<f64>,
     ) -> Result<Option<f64>, UnreadStatusItems> {
         self.select_display(display_epoch);
         let owner_changed = self.menu_owner.replace(owner) != Some(owner);
@@ -434,7 +441,7 @@ impl StatusItems {
                 self.apps.insert(app, extras);
             }
         }
-        checked_status_boundary(self.apps.values(), |right| {
+        checked_status_boundary(self.apps.values(), own_start, |right| {
             clear_menu_gap(owner, right, bar_height)
         })
     }
@@ -447,9 +454,7 @@ fn app_extras(pid: i32, bar_width: f64, bar_height: f64) -> ExtrasRead {
     unsafe { element.set_messaging_timeout(EXTRAS_TIMEOUT) };
     let extras = match attribute(&element, "AXExtrasMenuBar") {
         Ok(value) => value.downcast::<AXUIElement>().ok(),
-        Err(AXError::NoValue | AXError::AttributeUnsupported) => return ExtrasRead::Absent,
-        Err(AXError::CannotComplete) => return ExtrasRead::BarTimeout,
-        Err(_) => return ExtrasRead::Incomplete(None),
+        Err(error) => return unread_bar(error),
     };
     let Some(children) = extras.and_then(|bar| children(&bar, EXTRAS_TIMEOUT)) else {
         return ExtrasRead::Incomplete(None);
@@ -466,6 +471,15 @@ fn app_extras(pid: i32, bar_width: f64, bar_height: f64) -> ExtrasRead {
         ExtrasRead::Complete(left)
     } else {
         ExtrasRead::Incomplete(left)
+    }
+}
+
+fn unread_bar(error: AXError) -> ExtrasRead {
+    match error {
+        AXError::NoValue | AXError::AttributeUnsupported => ExtrasRead::Absent,
+        AXError::CannotComplete => ExtrasRead::BarTimeout,
+        AXError::APIDisabled => ExtrasRead::BarRefused,
+        _ => ExtrasRead::Incomplete(None),
     }
 }
 
@@ -680,33 +694,94 @@ mod tests {
         for _ in 0..2 {
             host.update(ExtrasRead::BarTimeout, now);
             assert_eq!(
-                checked_status_boundary([&neighbor, &host], |_| panic!()),
+                checked_status_boundary([&neighbor, &host], None, |_| panic!()),
                 unread
             );
         }
         host.update(ExtrasRead::BarTimeout, now);
         assert_eq!(
-            checked_status_boundary([&host], |_| panic!()),
+            checked_status_boundary([&host], None, |_| panic!()),
             Err(UnreadStatusItems { known_start: None })
         );
         assert_eq!(
-            checked_status_boundary([&neighbor, &host], |x| x == 1250.0),
+            checked_status_boundary([&neighbor, &host], None, |x| x == 1250.0),
             Ok(Some(1190.0))
         );
         assert_eq!(
-            checked_status_boundary([&neighbor, &host], |_| false),
+            checked_status_boundary([&neighbor, &host], None, |_| false),
             unread
         );
         let other = AppExtras::default();
         assert_eq!(
-            checked_status_boundary([&neighbor, &host, &other], |_| panic!()),
+            checked_status_boundary([&neighbor, &host, &other], None, |_| panic!()),
             unread
         );
         host.update(ExtrasRead::Complete(Some(900.0)), now);
         assert_eq!(
-            checked_status_boundary([&neighbor, &host], |_| panic!()),
+            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
             Ok(Some(900.0))
         );
+    }
+
+    #[test]
+    fn the_gap_is_probed_before_this_apps_own_icon() {
+        let now = Instant::now();
+        let mut host = AppExtras::default();
+        let mut neighbor = AppExtras::default();
+        neighbor.update(ExtrasRead::Complete(Some(1690.0)), now);
+        for _ in 0..3 {
+            host.update(ExtrasRead::BarTimeout, now);
+        }
+        // The icon sits next to the leftmost item of another app.
+        let own_icon = 1656.0..1692.0;
+        let clear = |right: f64| {
+            (1..=PROBE_COUNT).all(|i| !own_icon.contains(&(right - PROBE_STEP * f64::from(i))))
+        };
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], Some(1656.0), clear),
+            Ok(Some(1596.0))
+        );
+        // An icon further right leaves the other app's item as the edge.
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], Some(1800.0), |x| x == 1690.0),
+            Ok(Some(1630.0))
+        );
+        // Blocked space or no measured neighbor still hides the strip.
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], Some(1656.0), |_| false),
+            Err(UnreadStatusItems {
+                known_start: Some(1690.0)
+            })
+        );
+        assert_eq!(
+            checked_status_boundary([&host], Some(1656.0), |_| panic!()),
+            Err(UnreadStatusItems { known_start: None })
+        );
+    }
+
+    #[test]
+    fn a_host_that_refuses_accessibility_needs_the_same_clear_gap() {
+        let now = Instant::now();
+        let mut host = AppExtras::default();
+        let mut neighbor = AppExtras::default();
+        neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
+        host.update(unread_bar(AXError::APIDisabled), now);
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |x| x == 1250.0),
+            Ok(Some(1190.0))
+        );
+        assert!(checked_status_boundary([&neighbor, &host], None, |_| false).is_err());
+        // An item seen before the refusal still limits the strip.
+        host.update(ExtrasRead::Complete(Some(900.0)), now);
+        host.update(unread_bar(AXError::APIDisabled), now);
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
+            Ok(Some(900.0))
+        );
+        // Any other error says nothing about the host.
+        let mut other = AppExtras::default();
+        other.update(unread_bar(AXError::Failure), now);
+        assert!(checked_status_boundary([&neighbor, &other], None, |_| panic!()).is_err());
     }
 
     #[test]
@@ -720,13 +795,13 @@ mod tests {
         }
         host.update(ExtrasRead::Incomplete(None), now);
         host.update(ExtrasRead::BarTimeout, now);
-        assert!(checked_status_boundary([&neighbor, &host], |_| panic!()).is_err());
+        assert!(checked_status_boundary([&neighbor, &host], None, |_| panic!()).is_err());
         host.update(ExtrasRead::Incomplete(Some(910.0)), now);
         for _ in 0..3 {
             host.update(ExtrasRead::BarTimeout, now);
         }
         assert_eq!(
-            checked_status_boundary([&neighbor, &host], |_| panic!()),
+            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
             Err(UnreadStatusItems {
                 known_start: Some(910.0)
             })
@@ -736,7 +811,7 @@ mod tests {
             host.update(ExtrasRead::BarTimeout, now);
         }
         assert_eq!(
-            checked_status_boundary([&neighbor, &host], |_| panic!()),
+            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
             Ok(Some(900.0))
         );
     }

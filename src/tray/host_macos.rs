@@ -35,7 +35,9 @@ use tao::platform::macos::{
 use tao::window::{Window, WindowBuilder};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::http::{Request, Response};
-use wry::{NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtDarwin};
+use wry::{
+    BackgroundThrottlingPolicy, NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
+};
 
 use super::assets;
 use super::browse;
@@ -2340,6 +2342,9 @@ fn build_webview(window: &Window, proxy: EventLoopProxy<UserEvent>) -> Result<We
         .with_background_color((0, 0, 0, 0))
         .with_accept_first_mouse(true)
         .with_data_store_identifier(STORE)
+        // WHY: WebKit suspends the page of a closed popover, and every script
+        // sent to it then left display refresh callbacks running in this app.
+        .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
         .build(window)
         .map_err(|error| error.to_string())
 }

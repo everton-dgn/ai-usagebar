@@ -162,10 +162,13 @@ export default function App() {
     document.documentElement.lang = layout.language;
   }, [layout.language]);
 
+  // WHY: the host keeps this page running behind the closed popover, where a
+  // ticking clock would redraw, every second, what nobody sees.
   useEffect(() => {
+    if (!popoverVisible) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [popoverVisible]);
 
   useEffect(() => {
     window.__AIUB_APPLY__ = (raw) => {
@@ -181,6 +184,9 @@ export default function App() {
       });
     };
     window.__AIUB_FOCUS__ = (id, revision, targetScreen = "dashboard") => {
+      // The host shows the window only after this render: it must not open on
+      // the time the clock stopped at.
+      setNowMs(Date.now());
       setFocusId(typeof id === "string" ? id : "");
       // Even reopening the same provider must acknowledge this native request.
       if (revision !== undefined) setPresentationRevision(revision);

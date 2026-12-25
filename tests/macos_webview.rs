@@ -45,7 +45,7 @@ fn main() {
         },
         window::WindowBuilder,
     };
-    use wry::{NewWindowResponse, WebViewBuilder};
+    use wry::{BackgroundThrottlingPolicy, NewWindowResponse, WebViewBuilder};
 
     if !std::env::args().any(|arg| arg == "--run-native") {
         println!("SKIP: WKWebView requires a macOS graphical session; opt in with --run-native");
@@ -60,6 +60,8 @@ fn main() {
         Navigation { allowed: bool },
         CogProbe,
         CogState(String),
+        ClockProbe,
+        ClockState(String),
     }
 
     let mut event_loop = EventLoopBuilder::<Signal>::with_user_event().build();
@@ -84,7 +86,11 @@ fn main() {
              addEventListener('error', e => window.__testErrors.push('error: ' + e.message));\
              addEventListener('unhandledrejection', e => window.__testErrors.push('rejection: ' + String(e.reason)));\
              const consoleError = console.error.bind(console);\
-             console.error = (...args) => { window.__testErrors.push('console: ' + args.map(String).join(' ')); consoleError(...args); };",
+             console.error = (...args) => { window.__testErrors.push('console: ' + args.map(String).join(' ')); consoleError(...args); };\
+             window.__testClocks = new Set();\
+             const startClock = window.setInterval.bind(window), stopClock = window.clearInterval.bind(window);\
+             window.setInterval = (...args) => { const id = startClock(...args); window.__testClocks.add(id); return id; };\
+             window.clearInterval = id => { window.__testClocks.delete(id); stopClock(id); };",
         )
         .with_ipc_handler(move |request| {
             let result = ipc::accept(&request.uri().to_string(), request.body());
@@ -96,9 +102,11 @@ fn main() {
             allowed
         })
         .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_background_throttling(BackgroundThrottlingPolicy::Disabled)
         .build(&window)
         .expect("nonpersistent fixture WebView");
 
+    let resets_at = (chrono::Utc::now() + chrono::Duration::minutes(210)).to_rfc3339();
     let payload = json!({
         "os": "macos", "version": "test", "primary": "openai@fixture",
         "entries": [{
@@ -114,7 +122,7 @@ fn main() {
                 {"type": "spacer"},
                 {"type": "metric", "label": "Session (5h)", "percent": 12, "value": "12%",
                     "detail": "Resets in 3h · 40% elapsed · under", "headline": "percent",
-                    "severity": "low", "reset_at": "2099-01-01T03:00:00Z", "window_secs": 18000},
+                    "severity": "low", "reset_at": resets_at, "window_secs": 18000},
                 {"type": "spacer"},
                 {"type": "metric", "label": "Weekly", "percent": 55, "value": "55%",
                     "detail": "Resets in 4d · 43% elapsed · over", "headline": "percent",
@@ -140,6 +148,8 @@ fn main() {
     let mut cog_clicked = false;
     let mut cog_state = None;
     let mut refocus_measured = false;
+    let mut clock_started = false;
+    let mut clock_state = None;
     let mut failures = Vec::new();
     let snapshots = event_loop.create_proxy();
 
@@ -248,7 +258,58 @@ fn main() {
                     failures.push(error.to_string());
                 }
             }
+            Event::UserEvent(Signal::ClockProbe) => {
+                let state = snapshots.clone();
+                if let Err(error) = webview.evaluate_script_with_callback(
+                    "JSON.stringify(window.__testClock)",
+                    move |result_json| {
+                        let _ = state.send_event(Signal::ClockState(result_json));
+                    },
+                ) {
+                    failures.push(error.to_string());
+                }
+            }
+            Event::UserEvent(Signal::ClockState(result)) => {
+                let encoded: String = serde_json::from_str(&result).unwrap();
+                let state: Value = serde_json::from_str(&encoded).unwrap();
+                if state["reopened"].is_null() {
+                    let probe = snapshots.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(200));
+                        let _ = probe.send_event(Signal::ClockProbe);
+                    });
+                } else {
+                    clock_state = Some(state);
+                }
+            }
             _ => {}
+        }
+        if refocus_measured && !clock_started {
+            // The host closes the popover. An hour later, a click on Z.AI asks
+            // for its panel and shows the window once it is rendered.
+            clock_started = true;
+            if let Err(error) = webview.evaluate_script(
+                "(async () => {\
+                    const settle = () => new Promise(done => setTimeout(done, 100));\
+                    const clock = window.__testClock = {};\
+                    await settle();\
+                    clock.open = window.__testClocks.size;\
+                    window.__AIUB_VISIBLE__(false, null, 'dashboard');\
+                    await settle();\
+                    clock.closed = window.__testClocks.size;\
+                    const now = Date.now;\
+                    Date.now = () => now() + 3600000;\
+                    window.__AIUB_FOCUS__('zai', 10, 'dashboard');\
+                    await settle();\
+                    clock.text = document.body.innerText;\
+                    window.__AIUB_VISIBLE__(true, 'zai', 'dashboard');\
+                    await settle();\
+                    clock.reopened = window.__testClocks.size;\
+                 })();",
+            ) {
+                failures.push(error.to_string());
+            }
+            let _ = snapshots.send_event(Signal::ClockProbe);
         }
         if measured && strip_received && !snapshot_sent {
             snapshot_sent = true;
@@ -283,7 +344,7 @@ fn main() {
             }
         }
         if !failures.is_empty()
-            || (boundary_done && refocus_measured)
+            || (boundary_done && clock_state.is_some())
             || Instant::now() >= deadline
         {
             *control_flow = ControlFlow::Exit;
@@ -334,9 +395,19 @@ fn main() {
         refocus_measured,
         "a later provider focus is measured after customization"
     );
+    let clock = clock_state.expect("state of the clock once the popover reopened");
+    println!("clock state: {clock}");
+    assert_eq!(clock["open"], 1, "the open popover keeps its clock");
+    assert_eq!(clock["closed"], 0, "a closed popover has no clock ticking");
+    assert_eq!(clock["reopened"], 1, "the clock runs again once reopened");
+    let text = clock["text"].as_str().unwrap();
+    assert!(
+        text.contains("2h 2") && !text.contains("3h 2"),
+        "the panel opens on the present time: {text}"
+    );
     assert_eq!(webview.url().unwrap(), "aiub://localhost/index.html");
     println!(
-        "PASS: real WKWebView frontend, styles, identity, focused resize, strip, refresh, IPC rejection, navigation boundary and focus after provider customization"
+        "PASS: real WKWebView frontend, styles, identity, focused resize, strip, refresh, IPC rejection, navigation boundary, focus after provider customization and a clock that only runs while the popover is open"
     );
 }
 

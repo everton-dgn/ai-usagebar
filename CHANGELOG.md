@@ -23,6 +23,12 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- A faixa central some assim que o ícone do AI Usage anda para a esquerda e
+  ela deixa de caber, sem esperar a próxima leitura da barra. Se ainda couber,
+  continua no lugar. Uma leitura feita antes do movimento não a traz de volta.
+- Um aplicativo congelado não prende mais a leitura da barra por três segundos,
+  e um ícone já localizado que para de responder só libera a faixa depois que o
+  macOS confirma espaço livre antes dele.
 - A faixa central volta a aparecer quando o ícone do AI Usage é o primeiro da
   barra e outro aplicativo não responde, ou quando um processo recusa a leitura
   de Acessibilidade, como o Chrome sem janela usado em automações. Nos dois

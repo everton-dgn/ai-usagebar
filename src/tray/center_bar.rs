@@ -39,6 +39,7 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(750);
 
 struct Edges {
     generation: u64,
+    chart: Option<f64>,
     reading: EdgeReading,
 }
 
@@ -46,6 +47,34 @@ enum EdgeReading {
     Measured(f64, Option<f64>),
     ExtrasUnread(f64, Option<f64>),
     Unavailable,
+}
+
+/// The free stretch of the bar as one reading found it, and where this app's
+/// own icon was then.
+#[derive(Clone, Copy)]
+struct Room {
+    left: f64,
+    extras: Option<f64>,
+    chart: Option<f64>,
+}
+
+impl Room {
+    /// Where the room ends with the icon now at `chart`. When an item to its
+    /// right grows, the icon and the items before it move left together, so
+    /// the limit moves as far as the icon did. An icon that went right says
+    /// nothing about the others: the old limit stands.
+    fn right(&self, chart: Option<f64>) -> Option<f64> {
+        let shift = self
+            .chart
+            .zip(chart)
+            .map_or(0.0, |(then, now)| (then - now).max(0.0));
+        self.chart
+            .into_iter()
+            .chain(self.extras)
+            .map(|x| x - shift)
+            .chain(chart)
+            .reduce(f64::min)
+    }
 }
 
 struct Measurement {
@@ -65,7 +94,7 @@ struct Placement {
     generation: Cell<u64>,
     display_epoch: Cell<u64>,
     menu_owner: Cell<Option<i32>>,
-    edges: Cell<Option<(f64, Option<f64>)>>,
+    room: Cell<Option<Room>>,
     extras_retry_until: Cell<Option<Instant>>,
     requests: Sender<Measurement>,
     replies: Receiver<Edges>,
@@ -147,6 +176,7 @@ impl CenterBar {
                     };
                     Edges {
                         generation: job.generation,
+                        chart: job.chart,
                         reading,
                     }
                 });
@@ -163,7 +193,7 @@ impl CenterBar {
             generation: Cell::new(0),
             display_epoch: Cell::new(0),
             menu_owner: Cell::new(None),
-            edges: Cell::new(None),
+            room: Cell::new(None),
             extras_retry_until: Cell::new(None),
             requests,
             replies,
@@ -310,7 +340,7 @@ impl Drop for CenterBar {
 impl Placement {
     fn invalidate(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
-        self.edges.set(None);
+        self.room.set(None);
         self.extras_retry_until.set(None);
         self.last_request.set(None);
         self.quick_retries.set(2);
@@ -327,9 +357,14 @@ impl Placement {
         if sample.generation != self.generation.get() {
             return;
         }
+        let chart = sample.chart;
         match sample.reading {
-            EdgeReading::Measured(left, right) => {
-                self.edges.set(Some((left, right)));
+            EdgeReading::Measured(left, extras) => {
+                self.room.set(Some(Room {
+                    left,
+                    extras,
+                    chart,
+                }));
                 self.extras_retry_until.set(None);
                 self.quick_retries.set(0);
                 return;
@@ -337,11 +372,18 @@ impl Placement {
             EdgeReading::ExtrasUnread(left, known_start)
                 if self.extras_retry_until.get().is_none() && self.panel.isVisible() =>
             {
-                if let Some((previous_left, right)) = self.edges.get() {
+                if let Some(room) = self.room.get() {
                     // Keep only the visible, still-fitting frame during one prompt retry.
                     // A slow host cannot move the strip into unmeasured space.
-                    let right = right.into_iter().chain(known_start).reduce(f64::min);
-                    self.edges.set(Some((left.max(previous_left), right)));
+                    self.room.set(Some(Room {
+                        left: left.max(room.left),
+                        extras: room
+                            .right(chart)
+                            .into_iter()
+                            .chain(known_start)
+                            .reduce(f64::min),
+                        chart,
+                    }));
                     self.extras_retry_until.set(Some(now + SAMPLE_INTERVAL));
                     self.last_request.set(None);
                     return;
@@ -349,13 +391,30 @@ impl Placement {
             }
             _ => {}
         }
-        self.edges.set(None);
+        self.room.set(None);
         self.extras_retry_until.set(None);
         self.held.set(false);
         if self.quick_retries.get() > 0 {
             self.quick_retries.set(self.quick_retries.get() - 1);
             self.last_request.set(None);
         }
+    }
+
+    /// The left edge of this app's own icon, while it shows in the menu bar.
+    fn chart_start(&self, screen: &NSScreen, mtm: MainThreadMarker) -> Option<f64> {
+        let frame = screen.frame();
+        self.chart
+            .borrow()
+            .as_ref()
+            .and_then(|item| item.button(mtm))
+            .and_then(|button| button.window())
+            .map(|window| window.frame())
+            .filter(|bounds| {
+                (bounds.max().y - frame.max().y).abs() <= 1.0
+                    && bounds.size.width > 0.0
+                    && (frame.origin.x..frame.max().x).contains(&bounds.origin.x)
+            })
+            .map(|bounds| bounds.origin.x)
     }
 
     fn tick(&self, mtm: MainThreadMarker, force_layout: bool) {
@@ -381,23 +440,31 @@ impl Placement {
             .get()
             .is_some_and(|until| now >= until);
         if retry_expired {
-            self.edges.set(None);
+            self.room.set(None);
             self.extras_retry_until.set(None);
             self.held.set(false);
         }
+        let screen = NSScreen::screens(mtm).firstObject();
+        let chart = screen
+            .as_ref()
+            .and_then(|screen| self.chart_start(screen, mtm));
+        // The icon moves at any time, also while the worker reads the bar.
+        let shifted = self.room.get().is_some_and(|room| room.chart != chart);
         let due = !self.pending.get()
-            && self
-                .last_request
-                .get()
-                .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL);
-        if !force_layout && !layout_changed && !received && !retry_expired && (!available || !due) {
+            && (shifted
+                || self
+                    .last_request
+                    .get()
+                    .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL));
+        let changed = force_layout || layout_changed || received || retry_expired || shifted;
+        if !changed && (!available || !due) {
             return;
         }
         let Some(owner) = owner.filter(|_| available) else {
             self.hide();
             return;
         };
-        let Some(screen) = NSScreen::screens(mtm).firstObject() else {
+        let Some(screen) = screen else {
             self.hide();
             return;
         };
@@ -405,19 +472,6 @@ impl Placement {
         let top = frame.max().y;
         let bar =
             (top - screen.visibleFrame().max().y).max(NSStatusBar::systemStatusBar().thickness());
-        let chart = self
-            .chart
-            .borrow()
-            .as_ref()
-            .and_then(|item| item.button(mtm))
-            .and_then(|button| button.window())
-            .map(|window| window.frame())
-            .filter(|bounds| {
-                (bounds.max().y - top).abs() <= 1.0
-                    && bounds.size.width > 0.0
-                    && (frame.origin.x..frame.max().x).contains(&bounds.origin.x)
-            })
-            .map(|bounds| bounds.origin.x);
         if due {
             self.pending.set(
                 self.requests
@@ -433,11 +487,15 @@ impl Placement {
             );
             self.last_request.set(Some(Instant::now()));
         }
-        let Some((left, extras)) = self.edges.get() else {
+        if !changed {
+            return;
+        }
+        let Some(room) = self.room.get() else {
             self.hide();
             return;
         };
-        let Some(right) = chart.into_iter().chain(extras).reduce(f64::min) else {
+        let left = room.left;
+        let Some(right) = room.right(chart) else {
             self.held.set(false);
             self.hide();
             return;
@@ -450,15 +508,17 @@ impl Placement {
         let right = right.min(frame.max().x);
         let housing = menu_space::camera_housing(&screen);
         let old = self.panel.frame();
-        let waiting_for_extras = self.extras_retry_until.get().is_some();
-        let anchored = (self.held.get() || waiting_for_extras)
+        // Without a full reading of the bar as it is now, the strip can stay
+        // where it still fits, but neither show up nor move.
+        let unconfirmed = shifted || self.extras_retry_until.get().is_some();
+        let anchored = (self.held.get() || unconfirmed)
             && old.size.width > 0.0
             && old.origin.x >= left
             && old.max().x <= right
             && housing.is_none_or(|(start, end)| old.max().x <= start || old.origin.x >= end)
             && (old.max().y - top).abs() <= 1.0
             && old.size.height == bar;
-        if waiting_for_extras {
+        if unconfirmed {
             if !anchored {
                 self.hide();
             }
@@ -506,5 +566,33 @@ fn quits_another_app(notification: &NSNotification) -> bool {
     match (app_of(notification), menu_space::menu_owner()) {
         (Some(app), Some(owner)) => app.processIdentifier() != owner,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_limit_follows_the_icon_left_but_never_right() {
+        let room = |extras, chart| super::Room {
+            left: 674.0,
+            extras,
+            chart,
+        };
+        // Another app's item, or the icon itself, limits the strip.
+        let others = room(Some(920.0), Some(1120.0));
+        let own = room(Some(1014.0), Some(980.0));
+        assert_eq!(others.right(Some(1120.0)), Some(920.0));
+        assert_eq!(own.right(Some(980.0)), Some(980.0));
+        // The icon came 110 pt left, and so may have everything before it.
+        assert_eq!(others.right(Some(1010.0)), Some(810.0));
+        assert_eq!(own.right(Some(870.0)), Some(870.0));
+        // It went right: what it was next to can still be there.
+        assert_eq!(others.right(Some(1200.0)), Some(920.0));
+        assert_eq!(own.right(Some(1200.0)), Some(980.0));
+        // An icon that comes or goes limits the strip where it is or was.
+        assert_eq!(room(Some(920.0), None).right(Some(870.0)), Some(870.0));
+        assert_eq!(others.right(None), Some(920.0));
+        assert_eq!(own.right(None), Some(980.0));
+        assert_eq!(room(None, None).right(None), None);
     }
 }

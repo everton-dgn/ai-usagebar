@@ -220,9 +220,11 @@ struct AppExtras {
     retry_after: Option<Instant>,
     confirming_removal: bool,
     failures: u8,
-    unanswered: u8,
+    timeouts: u8,
+    refused: bool,
 }
 
+#[derive(Clone, Copy)]
 enum ExtrasRead {
     Absent,
     Complete(Option<f64>),
@@ -283,9 +285,10 @@ const STALLED_AFTER: u8 = 3;
 
 /// A process can finish launching yet never answer AXExtrasMenuBar, or refuse
 /// it, as a headless Chrome does. Only bypass those failures when the system
-/// independently confirms a gap before a known item. `own_start` is this app's
-/// own icon, which the scan skips but the hit test sees. Never cache that
-/// confirmation across scans.
+/// independently confirms a gap before a known item. An item located before
+/// its host went silent still counts, but can have moved: it needs the same
+/// gap. `own_start` is this app's own icon, which the scan skips but the hit
+/// test sees. Never cache that confirmation across scans.
 fn checked_status_boundary<'a>(
     apps: impl IntoIterator<Item = &'a AppExtras>,
     own_start: Option<f64>,
@@ -293,12 +296,10 @@ fn checked_status_boundary<'a>(
 ) -> Result<Option<f64>, UnreadStatusItems> {
     let mut stalled = false;
     let known_start = status_boundary(apps.into_iter().filter_map(|app| {
-        if app.boundary == StatusBoundary::Unread && app.unanswered >= STALLED_AFTER {
-            stalled = true;
-            None
-        } else {
-            Some(app.boundary)
-        }
+        let bypassed = app.silent() && app.boundary == StatusBoundary::Unread;
+        let located = matches!(app.boundary, StatusBoundary::Located(_));
+        stalled |= bypassed || (app.silent() && located);
+        (!bypassed).then_some(app.boundary)
     }))?;
     if !stalled {
         return Ok(known_start);
@@ -325,6 +326,11 @@ fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
     };
     // SAFETY: the system-wide element takes no arguments.
     let system = unsafe { AXUIElement::new_system_wide() };
+    // WHY: a probe over a hung app's item waits three seconds otherwise. Set on
+    // this element, the timeout is the default of the whole process; the other
+    // elements this module reads all carry their own.
+    // SAFETY: a plain setter on a live element.
+    unsafe { system.set_messaging_timeout(MENUS_TIMEOUT) };
     (1..=PROBE_COUNT).all(|i| {
         let x = right - PROBE_STEP * f64::from(i);
         let mut hit: *const AXUIElement = std::ptr::null();
@@ -348,13 +354,21 @@ fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
 }
 
 impl AppExtras {
+    /// Whether the host no longer says where its items are.
+    fn silent(&self) -> bool {
+        self.refused || self.timeouts >= STALLED_AFTER
+    }
+
     fn update(&mut self, read: ExtrasRead, now: Instant) {
         let absent = matches!(read, ExtrasRead::Absent);
-        self.unanswered = match read {
-            ExtrasRead::BarTimeout => self.unanswered.saturating_add(1),
-            ExtrasRead::BarRefused => STALLED_AFTER,
-            _ => 0,
-        };
+        match read {
+            // A timeout is not an answer: the host that refused still does.
+            ExtrasRead::BarTimeout => self.timeouts = self.timeouts.saturating_add(1),
+            _ => {
+                self.timeouts = 0;
+                self.refused = matches!(read, ExtrasRead::BarRefused);
+            }
+        }
         let (observed, complete) = match read {
             ExtrasRead::Absent => (None, true),
             ExtrasRead::Complete(left) => (left, true),
@@ -385,8 +399,13 @@ impl AppExtras {
                 }
                 _ => observed.map_or(StatusBoundary::Unread, StatusBoundary::Partial),
             };
-            self.failures = self.failures.saturating_add(1);
-            self.retry_after = (located || self.failures > 2).then(|| now + Duration::from_secs(5));
+            // A refusal comes back at once: only hosts that keep the scan
+            // waiting, or answer in part, end up on the slower pace.
+            self.failures = match read {
+                ExtrasRead::BarRefused => 0,
+                _ => self.failures.saturating_add(1),
+            };
+            self.retry_after = (self.failures > 2).then(|| now + Duration::from_secs(5));
         }
     }
 }
@@ -771,12 +790,19 @@ mod tests {
             Ok(Some(1190.0))
         );
         assert!(checked_status_boundary([&neighbor, &host], None, |_| false).is_err());
-        // An item seen before the refusal still limits the strip.
+        // An item seen before the refusal still limits the strip, but it can
+        // have moved since: the gap is confirmed from there.
         host.update(ExtrasRead::Complete(Some(900.0)), now);
         host.update(unread_bar(AXError::APIDisabled), now);
         assert_eq!(
-            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
-            Ok(Some(900.0))
+            checked_status_boundary([&neighbor, &host], None, |x| x == 900.0),
+            Ok(Some(840.0))
+        );
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |_| false),
+            Err(UnreadStatusItems {
+                known_start: Some(900.0)
+            })
         );
         // Any other error says nothing about the host.
         let mut other = AppExtras::default();
@@ -806,14 +832,82 @@ mod tests {
                 known_start: Some(910.0)
             })
         );
+        // A located item survives a passing timeout as it was. Once the host
+        // stalls, it still limits the strip but has to be confirmed.
         host.update(ExtrasRead::Complete(Some(900.0)), now);
+        for _ in 0..2 {
+            host.update(ExtrasRead::BarTimeout, now);
+            assert_eq!(host.retry_after, None, "a stall shows on the next scans");
+            assert_eq!(
+                checked_status_boundary([&neighbor, &host], None, |_| panic!()),
+                Ok(Some(900.0))
+            );
+        }
+        host.update(ExtrasRead::BarTimeout, now);
+        assert!(host.retry_after.is_some());
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |x| x == 900.0),
+            Ok(Some(840.0))
+        );
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |_| false),
+            Err(UnreadStatusItems {
+                known_start: Some(900.0)
+            })
+        );
+    }
+
+    #[test]
+    fn a_refusal_stands_until_the_host_answers() {
+        let now = Instant::now();
+        let mut host = AppExtras::default();
+        let mut neighbor = AppExtras::default();
+        neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
+        let (refused, timeout) = (ExtrasRead::BarRefused, ExtrasRead::BarTimeout);
+        for read in [refused, timeout, timeout, refused, timeout] {
+            host.update(read, now);
+            assert_eq!(
+                checked_status_boundary([&neighbor, &host], None, |x| x == 1250.0),
+                Ok(Some(1190.0))
+            );
+            // Every scan still needs its own confirmed gap.
+            assert!(checked_status_boundary([&neighbor, &host], None, |_| false).is_err());
+        }
+        // An answer ends it: from here on only three timeouts in a row count.
+        for answer in [ExtrasRead::Complete(None), ExtrasRead::Incomplete(None)] {
+            host.update(refused, now);
+            host.update(answer, now);
+            for _ in 0..2 {
+                host.update(timeout, now);
+                assert!(checked_status_boundary([&neighbor, &host], None, |_| panic!()).is_err());
+            }
+            host.update(timeout, now);
+            assert!(checked_status_boundary([&neighbor, &host], None, |_| true).is_ok());
+        }
+    }
+
+    #[test]
+    fn refusals_never_slow_down_the_next_partial_answer() {
+        let now = Instant::now();
+        let mut host = AppExtras::default();
+        for _ in 0..4 {
+            host.update(ExtrasRead::BarRefused, now);
+            assert_eq!(host.retry_after, None);
+        }
+        for _ in 0..2 {
+            host.update(ExtrasRead::Incomplete(None), now);
+            assert_eq!(host.retry_after, None);
+        }
+        // A host that keeps answering in part does reach the slower pace, and
+        // so does one that hangs after a refusal.
+        host.update(ExtrasRead::Incomplete(None), now);
+        assert!(host.retry_after.is_some());
+        host.update(ExtrasRead::BarRefused, now);
+        assert_eq!(host.retry_after, None);
         for _ in 0..3 {
             host.update(ExtrasRead::BarTimeout, now);
         }
-        assert_eq!(
-            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
-            Ok(Some(900.0))
-        );
+        assert!(host.retry_after.is_some());
     }
 
     #[test]

@@ -1137,7 +1137,7 @@ fn main() {
         .and_then(|button| button.window())
         .expect("native chart window");
     let original_chart = chart_window.frame();
-    items.sync(&more, &more_tips, true, Some(chart_item));
+    items.sync(&more, &more_tips, true, Some(chart_item.clone()));
     menu_space::EXTRAS_READABLE.set(false);
     wait_for(
         "an unread extra hides the strip even with a chart anchor",
@@ -1175,6 +1175,155 @@ fn main() {
     wait_for(
         "the status item scan receives the chart's live edge",
         || menu_space::OWN_START.get() == Some(shifted_chart.origin.x),
+    );
+    // From here on the item moves with no notification, as it does when an app
+    // to its right gains or loses an item.
+    let run = |seconds| {
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));
+    };
+    let strip_width = panel.frame().size.width;
+    let end = left + strip_width;
+    let move_chart = |x: f64, y: f64| {
+        let origin = NSPoint::new(x, original_chart.origin.y + y);
+        chart_window.setFrame_display(
+            objc2_foundation::NSRect::new(origin, original_chart.size),
+            true,
+        );
+    };
+    let settle = |own: f64, others: f64| {
+        move_chart(own, 0.0);
+        menu_space::MENU_END.set(menu_end(Some(left), true));
+        menu_space::EXTRAS_START.set(Some(others));
+        menu_space::EXTRAS_READABLE.set(true);
+        wait_for("the strip settles before the first item", || {
+            menu_space::OWN_START.get() == Some(own) && centered(left, own.min(others))
+        });
+    };
+    let park = |label| {
+        let (parked, release) = menu_space::delay_one_read();
+        wait_for_read(label, parked);
+        release
+    };
+    // An answer for the item's previous position cannot open the strip.
+    for (from, to) in [
+        ((end + 100.0, 0.0), (end + 70.0, 0.0)),
+        ((end + 100.0, 0.0), (end + 100.0, -200.0)),
+        ((end + 100.0, -200.0), (end + 100.0, 0.0)),
+    ] {
+        settle(end + 100.0, end + 134.0);
+        move_chart(from.0, from.1);
+        menu_space::EXTRAS_READABLE.set(false);
+        wait_for("an unread extra hides the strip before the move", || {
+            !panel.isVisible()
+        });
+        let release_unread = park("worker parked on an unread scan");
+        menu_space::EXTRAS_READABLE.set(true);
+        let (stale, release_stale) = menu_space::delay_one_read();
+        release_unread.send(()).unwrap();
+        wait_for_read("worker measured the previous position", stale);
+        let (fresh, release_fresh) = menu_space::delay_one_read();
+        move_chart(to.0, to.1);
+        release_stale.send(()).unwrap();
+        wait_for_read("the moved item is read again", fresh);
+        assert!(
+            !panel.isVisible(),
+            "an answer for the previous position opened the strip"
+        );
+        release_fresh.send(()).unwrap();
+        wait_for("the strip returns for the current position", || {
+            panel.isVisible()
+        });
+    }
+    // New titles are laid out in the room of the last answer, with no reading
+    // in between. That room is gone once the item moved.
+    for moved in [false, true] {
+        settle(end + 15.0, end + 49.0);
+        items.sync(&wide, &more_tips, true, Some(chart_item.clone()));
+        assert!(!panel.isVisible(), "longer titles do not fit");
+        let release = park("worker parked before the titles shrink");
+        if moved {
+            move_chart(end + 10.0, 0.0);
+        }
+        items.sync(&more, &more_tips, true, Some(chart_item.clone()));
+        assert_eq!(
+            panel.isVisible(),
+            !moved,
+            "shorter titles take the last room only while the item stays put"
+        );
+        release.send(()).unwrap();
+    }
+    // The items can come left by any distance while the worker is still
+    // reading. The strip stays while it fits before all of them, and leaves
+    // without waiting for the answer once it might not.
+    for (own, others) in [
+        (end + 100.0, end + 134.0),
+        // The first item is another app's, and moves along with the icon.
+        (end + 240.0, end + 100.0),
+    ] {
+        settle(own, others);
+        let settled = panel.frame();
+        let release = park("worker parked before the items move");
+        move_chart(own - 40.0, 0.0);
+        run(0.4);
+        assert!(panel.isVisible(), "a move with room to spare hid the strip");
+        assert_eq!(panel.frame(), settled, "the strip moved with no reading");
+        move_chart(own - 60.0, 0.0);
+        run(0.4);
+        assert!(!panel.isVisible(), "the strip stayed where the items went");
+        release.send(()).unwrap();
+        settle(own - 60.0, others - 60.0);
+    }
+    // A late answer still hides the strip over whatever it did find.
+    for found in ["menus", "unreadable menus", "an item", "a partial item"] {
+        settle(end + 100.0, end + 134.0);
+        let strip = panel.frame();
+        match found {
+            "menus" => menu_space::MENU_END.set(menu_end(Some(strip.origin.x + 1.0), true)),
+            "unreadable menus" => menu_space::MENU_END.set(None),
+            _ => {
+                menu_space::EXTRAS_START.set(Some(strip.max().x - 1.0));
+                menu_space::EXTRAS_READABLE.set(found == "an item");
+            }
+        }
+        let release_stale = park("worker measured what is under the strip");
+        let (fresh, release_fresh) = menu_space::delay_one_read();
+        move_chart(end + 90.0, 0.0);
+        release_stale.send(()).unwrap();
+        wait_for_read("the moved item is read again too", fresh);
+        assert!(!panel.isVisible(), "the strip stayed over {found}");
+        release_fresh.send(()).unwrap();
+    }
+    // An icon that never rests makes every answer late. Far from the strip, it
+    // must not touch it.
+    settle(end + 240.0, end + 100.0);
+    let settled = panel.frame();
+    for dx in [20.0, 0.0, 20.0, 40.0, 0.0, 40.0] {
+        let release = park("worker parked while the icon moves");
+        move_chart(end + 240.0 + dx, 0.0);
+        release.send(()).unwrap();
+        run(0.05);
+        assert!(panel.isVisible(), "an icon clear of the strip hid it");
+        assert_eq!(
+            panel.frame(),
+            settled,
+            "an icon clear of the strip moved it"
+        );
+    }
+    // A move is read at once: a regular reading comes 750 ms after the last.
+    let soonest = [10.0, 20.0, 30.0].map(|dx| {
+        park("worker parked before a timed move").send(()).unwrap();
+        run(0.2);
+        let own = end + 240.0 - dx;
+        move_chart(own, 0.0);
+        let moved = std::time::Instant::now();
+        wait_for("the moved icon is read", || {
+            menu_space::OWN_START.get() == Some(own)
+        });
+        moved.elapsed().as_secs_f64()
+    });
+    assert!(
+        soonest.iter().any(|&seconds| seconds < 0.3),
+        "a moved icon waited for the regular reading: {soonest:?}"
     );
     chart_window.setFrame_display(original_chart, true);
     items.clear();

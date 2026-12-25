@@ -61,6 +61,7 @@ mod menu_space {
     pub static MENU_OWNER: Fixture<Option<i32>> = Fixture::new(Some(42));
     pub static MENU_END: Fixture<Option<MenuEnd>> = Fixture::new(None);
     pub static EXTRAS_START: Fixture<Option<f64>> = Fixture::new(None);
+    pub static OWN_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static EXTRAS_READABLE: Fixture<bool> = Fixture::new(true);
     pub fn trusted() -> bool {
         TRUSTED.get()
@@ -100,7 +101,9 @@ mod menu_space {
             _owner: i32,
             _bar_width: f64,
             _bar_height: f64,
+            own_start: Option<f64>,
         ) -> Result<Option<f64>, UnreadStatusItems> {
+            OWN_START.set(own_start);
             EXTRAS_READABLE
                 .get()
                 .then(|| EXTRAS_START.get())
@@ -1168,6 +1171,10 @@ fn main() {
     wait_for(
         "wake must clear the chart's live position without another host sync",
         || panel.isVisible() && panel.frame().max().x <= shifted_chart.origin.x,
+    );
+    wait_for(
+        "the status item scan receives the chart's live edge",
+        || menu_space::OWN_START.get() == Some(shifted_chart.origin.x),
     );
     chart_window.setFrame_display(original_chart, true);
     items.clear();

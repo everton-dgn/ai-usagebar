@@ -236,7 +236,7 @@ fn check_account_marks() {
     const SCALE: f64 = 8.0;
     // Where a color is: its middle, from the left and from the bottom.
     type Spot = Option<(f64, f64)>;
-    let draw = |active_account: bool, sign_in: bool, value: Option<&str>| -> (f64, Spot, Spot) {
+    let draw = |active_account, sign_in, value: Option<&str>, mark| -> (f64, Spot, Spot) {
         let title = status_items::chip_title(&menu_bar::Chip {
             id: "openai".into(),
             name: "Codex".into(),
@@ -245,7 +245,7 @@ fn check_account_marks() {
             sign_in,
             level: None,
             active_account,
-            mark: None,
+            mark,
         });
         let size = NSSize::new(80.0, 24.0);
         // SAFETY: AppKit allocates the planes of a plain RGBA bitmap.
@@ -293,20 +293,25 @@ fn check_account_marks() {
             middle(|green| (0.45..0.68).contains(&green)),
         )
     };
+    // A mark that covers all of its square, to see the corner that the badge takes.
+    let square = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M0 0h24v24H0z"/></svg>"#;
     for value in [Some("11%"), None] {
-        let (plain, no_star, no_triangle) = draw(false, false, value);
-        assert_eq!((no_star, no_triangle), (None, None));
-        let (width, star, no_triangle) = draw(true, false, value);
-        let star = star.expect("the star of the account in use");
-        assert!(width > plain && no_triangle.is_none());
-        for active in [true, false] {
-            let (both, above, triangle) = draw(active, true, value);
-            assert!((both - width).abs() < 0.01, "{both} instead of {width}");
-            assert_eq!(above.is_some(), active);
-            let (across, up) = triangle.expect("the triangle of a session that ended");
-            assert!((across - star.0).abs() < 0.5, "{across} under {star:?}");
-            assert!(up < star.1 - 4.0, "{up} under {star:?}");
+        let (plain, no_star, no_badge) = draw(false, false, value, Some(square));
+        assert_eq!((no_star, no_badge), (None, None));
+        let (starred, star, no_badge) = draw(true, false, value, Some(square));
+        assert!(starred > plain && star.is_some() && no_badge.is_none());
+        for (active, width) in [(false, plain), (true, starred)] {
+            let (badged, above, badge) = draw(active, true, value, Some(square));
+            assert!((badged - width).abs() < 0.01, "{badged} instead of {width}");
+            assert_eq!(above, star.filter(|_| active), "the badge moved the star");
+            let (across, up) = badge.expect("the badge of a session that ended");
+            assert!((10.0..14.0).contains(&across), "{across} from the left");
+            assert!((3.0..8.0).contains(&up), "{up} from the bottom");
         }
+        // Without a mark, the name is what tells the provider.
+        let (named, _, no_badge) = draw(false, false, value, None);
+        let (badged, _, badge) = draw(false, true, value, None);
+        assert!(no_badge.is_none() && badge.is_some() && badged > named);
     }
 }
 

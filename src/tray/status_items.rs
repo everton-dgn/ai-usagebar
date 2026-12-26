@@ -18,14 +18,13 @@ use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBaselineOffsetAttributeName, NSBezierPath, NSButton,
     NSColor, NSCompositingOperation, NSControl, NSControlStateValueOn, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSImage, NSImageSymbolConfiguration, NSKernAttributeName, NSLineCapStyle, NSMenu, NSMenuItem,
+    NSImage, NSImageSymbolConfiguration, NSLineCapStyle, NSMenu, NSMenuItem,
     NSRectFillUsingOperation, NSResponder, NSStatusBar, NSStatusItem, NSTextAttachment,
     NSTextField, NSVariableStatusItemLength, NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSData, NSDictionary, NSMutableAttributedString,
-    NSNumber, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRange, NSRect, NSSize,
-    NSString,
+    NSNumber, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::{CAAutoresizingMask, CALayer};
 
@@ -44,10 +43,10 @@ const ITEM_ROOM: f64 = 1.25;
 /// further from a rule than from another account of their own.
 const RULE_ROOM: f64 = 12.75;
 
-/// Width of the triangle of an account to sign in again, and how far from the
-/// baseline it starts: right under the star of the account in use.
-const SIGN_IN_MARK_SIDE: f64 = 8.0;
-const SIGN_IN_MARK_BOTTOM: f64 = -3.5;
+/// Width of the triangle of an account to sign in again, in the bottom right
+/// corner of its provider mark, and of the clear outline that sets it apart.
+const SIGN_IN_BADGE_SIDE: f64 = 9.0;
+const SIGN_IN_BADGE_OUTLINE: f64 = 1.0;
 
 /// What a provider item or its menu reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1214,36 +1213,36 @@ pub fn chip_title(chip: &Chip) -> Retained<NSMutableAttributedString> {
         }
     };
     let title = NSMutableAttributedString::new();
-    match chip.mark.and_then(mark_image) {
+    match chip.mark.and_then(|svg| mark_image(svg, chip.sign_in)) {
         Some(image) => {
-            let attachment = NSTextAttachment::new();
-            attachment.setImage(Some(&image));
             // Centred on the menu bar font's cap height rather than its baseline.
             let offset = (font.capHeight() - MARK_SIDE) / 2.0;
-            attachment.setBounds(NSRect::new(
-                NSPoint::new(0.0, offset),
-                NSSize::new(MARK_SIDE, MARK_SIDE),
-            ));
-            title.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(
-                &attachment,
-            ));
-            if let Some(value) = &chip.value {
-                title.appendAttributedString(&run(" "));
-                title.appendAttributedString(&value_run(value, chip.level, &font));
-            }
+            title.appendAttributedString(&image_run(&image, offset));
         }
         None => {
             title.appendAttributedString(&run(&chip.name));
-            if let Some(value) = &chip.value {
+            if let Some(badge) = chip.sign_in.then(sign_in_badge).flatten() {
                 title.appendAttributedString(&run(" "));
-                title.appendAttributedString(&value_run(value, chip.level, &font));
+                title.appendAttributedString(&image_run(&badge, 0.0));
             }
         }
     }
-    if chip.active_account || chip.sign_in {
-        title.appendAttributedString(&account_marks(chip.active_account, chip.sign_in));
+    if let Some(value) = &chip.value {
+        title.appendAttributedString(&run(" "));
+        title.appendAttributedString(&value_run(value, chip.level, &font));
+    }
+    if chip.active_account {
+        title.appendAttributedString(&star_run());
     }
     title
+}
+
+/// `image` inside a title, `bottom` points from the baseline.
+fn image_run(image: &NSImage, bottom: f64) -> Retained<NSAttributedString> {
+    let attachment = NSTextAttachment::new();
+    attachment.setImage(Some(image));
+    attachment.setBounds(NSRect::new(NSPoint::new(0.0, bottom), image.size()));
+    NSAttributedString::attributedStringWithAttachment(&attachment)
 }
 
 /// A faint vertical rule between providers, and before the chart glyph.
@@ -1299,65 +1298,27 @@ fn level_color(level: Level) -> Option<Retained<NSColor>> {
     Some(unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) })
 }
 
-/// The star of the account in use over the triangle of one that needs a new
-/// sign-in, in one narrow column after the value.
-fn account_marks(active: bool, sign_in: bool) -> Retained<NSAttributedString> {
-    let marks = NSMutableAttributedString::new();
-    marks.appendAttributedString(&raised_run(" "));
-    let star = raised_run("★");
-    let column = star.size().width;
-    if active {
-        marks.appendAttributedString(&star);
-    }
-    if let Some(image) = sign_in.then(|| sign_in_image(column)).flatten() {
-        if active {
-            // Back over the star, so both share its column.
-            let back = NSNumber::numberWithDouble(-column);
-            let last = NSRange::new(marks.length() - 1, 1);
-            // SAFETY: the kern attribute takes a number, and the star is there.
-            unsafe { marks.addAttribute_value_range(NSKernAttributeName, &back, last) };
-        }
-        let attachment = NSTextAttachment::new();
-        attachment.setImage(Some(&image));
-        attachment.setBounds(NSRect::new(
-            NSPoint::new(0.0, SIGN_IN_MARK_BOTTOM),
-            image.size(),
-        ));
-        marks.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(
-            &attachment,
-        ));
-    }
-    Retained::into_super(marks)
-}
-
-/// The triangle in the middle of an image as wide as the star's column.
-fn sign_in_image(width: f64) -> Option<Retained<NSImage>> {
+/// The triangle of an account that needs a new sign-in.
+fn sign_in_badge() -> Option<Retained<NSImage>> {
     let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
         &NSString::from_str("exclamationmark.triangle.fill"),
         None,
     )?;
     let colors = NSArray::from_slice(&[&*NSColor::blackColor(), &*NSColor::systemOrangeColor()]);
-    let symbol = symbol.imageWithSymbolConfiguration(
+    let badge = symbol.imageWithSymbolConfiguration(
         &NSImageSymbolConfiguration::configurationWithPaletteColors(&colors),
     )?;
-    let height = SIGN_IN_MARK_SIDE * symbol.size().height / symbol.size().width;
-    let handler = RcBlock::new(move |rect: NSRect| -> Bool {
-        let left = (rect.size.width - SIGN_IN_MARK_SIDE) / 2.0;
-        symbol.drawInRect(NSRect::new(
-            NSPoint::new(left, 0.0),
-            NSSize::new(SIGN_IN_MARK_SIDE, rect.size.height),
-        ));
-        Bool::YES
-    });
-    Some(NSImage::imageWithSize_flipped_drawingHandler(
-        NSSize::new(width.max(SIGN_IN_MARK_SIDE), height),
-        false,
-        &handler,
-    ))
+    let size = badge.size();
+    badge.setSize(NSSize::new(
+        SIGN_IN_BADGE_SIDE,
+        SIGN_IN_BADGE_SIDE * size.height / size.width,
+    ));
+    Some(badge)
 }
 
-/// The popover's star for the account in use is small and raised.
-fn raised_run(text: &str) -> Retained<NSAttributedString> {
+/// The star after the value of the account in use: like the popover's, small
+/// and raised.
+fn star_run() -> Retained<NSAttributedString> {
     let font = NSFont::menuBarFontOfSize(8.0);
     let font_object: &AnyObject = font.as_ref();
     let color = NSColor::systemYellowColor();
@@ -1377,7 +1338,7 @@ fn raised_run(text: &str) -> Retained<NSAttributedString> {
     unsafe {
         NSAttributedString::initWithString_attributes(
             NSAttributedString::alloc(),
-            &NSString::from_str(text),
+            &NSString::from_str(" ★"),
             Some(&attributes),
         )
     }
@@ -1410,7 +1371,7 @@ fn value_run(value: &str, level: Option<Level>, font: &NSFont) -> Retained<NSAtt
 /// cannot read SVG. An image inside an attributed title is never tinted as a
 /// template, so the mark is filled with `labelColor` each time it is drawn and
 /// follows the menu bar between light and dark.
-fn mark_image(svg: &str) -> Option<Retained<NSImage>> {
+fn mark_image(svg: &str, sign_in: bool) -> Option<Retained<NSImage>> {
     // Only the shape's alpha is kept; a concrete fill keeps AppKit from
     // guessing what `currentColor` means outside a document.
     let svg = svg.replace("currentColor", "#000");
@@ -1418,10 +1379,27 @@ fn mark_image(svg: &str) -> Option<Retained<NSImage>> {
     let shape = NSImage::initWithData(NSImage::alloc(), &data)?;
     let size = NSSize::new(MARK_SIDE, MARK_SIDE);
     shape.setSize(size);
+    let badge = sign_in.then(sign_in_badge).flatten();
     let handler = RcBlock::new(move |rect: NSRect| -> Bool {
         shape.drawInRect(rect);
         NSColor::labelColor().set();
         NSRectFillUsingOperation(rect, NSCompositingOperation::SourceAtop);
+        if let Some(badge) = &badge {
+            let size = badge.size();
+            let place = |outline: f64| {
+                NSRect::new(
+                    NSPoint::new(rect.size.width - size.width - outline, -outline),
+                    NSSize::new(size.width + 2.0 * outline, size.height + 2.0 * outline),
+                )
+            };
+            badge.drawInRect_fromRect_operation_fraction(
+                place(SIGN_IN_BADGE_OUTLINE),
+                NSRect::ZERO,
+                NSCompositingOperation::DestinationOut,
+                1.0,
+            );
+            badge.drawInRect(place(0.0));
+        }
         Bool::YES
     });
     Some(NSImage::imageWithSize_flipped_drawingHandler(

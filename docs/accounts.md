@@ -43,7 +43,7 @@ não cadastra nem ativa contas.
 ### Entrar de novo numa conta com a sessão expirada
 
 Quando a sessão de uma conta do Claude Code ou do Codex expira, a barra mostra
-um triângulo laranja ao lado da porcentagem, embaixo da estrela da conta em uso.
+um triângulo laranja no canto inferior direito do ícone do provedor.
 Uma conta sem leitura salva aparece só com o ícone e o triângulo.
 
 Há dois caminhos para o login, e os dois abrem a página no navegador:

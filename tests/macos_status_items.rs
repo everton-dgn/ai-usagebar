@@ -67,6 +67,8 @@ mod menu_space {
     pub static EXTRAS_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static OWN_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static EXTRAS_READABLE: Fixture<bool> = Fixture::new(true);
+    /// Whether the bar is free before the items of the apps that did answer.
+    pub static GAP_CLEAR: Fixture<bool> = Fixture::new(false);
     pub static GAP_TAKEN: Fixture<bool> = Fixture::new(false);
     /// A camera housing in place of the one that the display may have.
     pub static HOUSING: Fixture<Option<(f64, f64)>> = Fixture::new(None);
@@ -171,10 +173,14 @@ mod menu_space {
             if GAP_TAKEN.get() {
                 return Err(UnreadStatusItems::Taken);
             }
-            EXTRAS_READABLE
-                .get()
-                .then(|| EXTRAS_START.get())
-                .ok_or(UnreadStatusItems::Partial(EXTRAS_START.get()))
+            let start = EXTRAS_START.get();
+            if EXTRAS_READABLE.get() {
+                return Ok(start);
+            }
+            Err(match start.filter(|_| GAP_CLEAR.get()) {
+                Some(x) => UnreadStatusItems::Clear(x),
+                None => UnreadStatusItems::Partial(start),
+            })
         }
     }
 }
@@ -1529,24 +1535,33 @@ fn main() {
     wait_for("the strip returns once the item rests", || {
         before(Some(end + 140.0), end + 40.0)
     });
-    // A host has three readings to answer in. Until then the strip stays put.
+    // While an app is slow to answer, the strip stays put for one more reading,
+    // and past that only as long as the bar is seen to be free next to it.
     settle(Some(end + 100.0), end + 40.0);
     let placed = panel.frame();
-    menu_space::EXTRAS_READABLE.set(false);
-    let mut release = park("worker found an app that does not answer");
-    for _ in 0..2 {
+    for clear in [true, false] {
+        menu_space::GAP_CLEAR.set(clear);
+        menu_space::EXTRAS_READABLE.set(false);
+        let mut release = park("worker found an app that does not answer");
+        for _ in 0..if clear { 4 } else { 1 } {
+            release = read_again(release);
+            assert!(panel.isVisible(), "a slow host flashed the strip");
+            assert_eq!(panel.frame(), placed, "a slow host moved the strip");
+        }
+        menu_space::GAP_CLEAR.set(false);
+        if clear {
+            // This one was read before the bar filled up.
+            release = read_again(release);
+            assert!(panel.isVisible());
+        }
         release = read_again(release);
-        assert!(panel.isVisible(), "a slow host flashed the strip");
-        assert_eq!(panel.frame(), placed, "a slow host moved the strip");
+        assert!(!panel.isVisible(), "the strip can cover an item");
+        menu_space::EXTRAS_READABLE.set(true);
+        release.send(()).unwrap();
+        wait_for("the strip returns once the host answers", || {
+            panel.frame() == placed && panel.isVisible()
+        });
     }
-    release.send(()).unwrap();
-    wait_for("the third unread sample in a row hides the strip", || {
-        !panel.isVisible()
-    });
-    menu_space::EXTRAS_READABLE.set(true);
-    wait_for("the strip returns once the host answers", || {
-        panel.frame() == placed && panel.isVisible()
-    });
     // For a few milliseconds after a move, the others still report the place
     // they left. Not even a refresh in between has the bar read that soon.
     let read_at_rest = |items: &mut status_items::ProviderItems, own, since| {

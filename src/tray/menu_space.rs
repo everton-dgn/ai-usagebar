@@ -345,8 +345,6 @@ struct AppExtras {
     failures: u8,
     refused: bool,
     unlaunched_since: Option<Instant>,
-    /// Its last whole answer: it has no items, not even outside the menu bar.
-    hosts_nothing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -372,6 +370,9 @@ enum StatusBoundary {
 pub enum UnreadStatusItems {
     /// Some app did not say where its items are. The others start here.
     Partial(Option<f64>),
+    /// The same, but the bar is free right before the others, where the items
+    /// of that app would be.
+    Clear(f64),
     /// The bar does not look free right before the first known item, where the
     /// items of an app that went silent can be.
     Taken,
@@ -531,7 +532,6 @@ impl AppExtras {
         }
         self.confirming_removal = false;
         if complete {
-            self.hosts_nothing = hosts_nothing;
             self.boundary = observed.map_or(StatusBoundary::Empty, StatusBoundary::Located);
             // An existing but offscreen item can reappear as soon as the menus
             // change. Only a host without extras uses the slower discovery cadence.
@@ -543,10 +543,6 @@ impl AppExtras {
                 }
                 StatusBoundary::Partial(left) => {
                     StatusBoundary::Partial(observed.map_or(left, |x| left.min(x)))
-                }
-                // Items outside the bar can come back, but this one has none.
-                StatusBoundary::Empty if self.hosts_nothing && observed.is_none() => {
-                    StatusBoundary::Empty
                 }
                 _ => observed.map_or(StatusBoundary::Unread, StatusBoundary::Partial),
             };
@@ -705,7 +701,15 @@ impl StatusItems {
         self.apps.retain(|&pid, extras| {
             (extras.failures == 0 && !extras.refused) || bar.born(pid) == Some(extras.born)
         });
-        checked_status_boundary(self.apps.values(), own_start, |right| bar.clear_gap(right))
+        let clear_gap = |right| bar.clear_gap(right);
+        match checked_status_boundary(self.apps.values(), own_start, clear_gap) {
+            Err(UnreadStatusItems::Partial(Some(x)))
+                if clear_gap(own_start.map_or(x, |own| own.min(x))) =>
+            {
+                Err(UnreadStatusItems::Clear(x))
+            }
+            start => start,
+        }
     }
 }
 
@@ -1199,6 +1203,7 @@ mod tests {
         asked: RefCell<Vec<i32>>,
         listings: Cell<u8>,
         probed: Cell<Option<f64>>,
+        taken: Cell<bool>,
     }
 
     impl FakeBar {
@@ -1247,7 +1252,7 @@ mod tests {
 
         fn clear_gap(&self, right: f64) -> bool {
             self.probed.set(Some(right));
-            true
+            !self.taken.get()
         }
     }
 
@@ -1376,6 +1381,41 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_that_misses_an_answer_looks_at_the_bar_itself() {
+        let neighbor = (1, ExtrasRead::Complete(Some(1250.0)));
+        // Whether it had no items before or some outside the bar, an app that
+        // does not answer now can show one, right before the others.
+        for before in [ExtrasRead::Absent, ExtrasRead::Complete(None)] {
+            let bar = FakeBar::default();
+            let mut items = StatusItems::default();
+            bar.apps.replace(vec![neighbor, (2, before)]);
+            assert_eq!(items.scan(&bar, 9, None), Ok(Some(1250.0)));
+            assert_eq!(bar.probed.get(), None);
+            bar.apps.borrow_mut()[1].1 = ExtrasRead::Incomplete(None);
+            bar.taken.set(true);
+            assert_eq!(
+                items.scan(&bar, 2, None),
+                Err(UnreadStatusItems::Partial(Some(1250.0)))
+            );
+            assert_eq!(bar.probed.get(), Some(1250.0));
+            bar.taken.set(false);
+            assert_eq!(
+                items.scan(&bar, 2, Some(1200.0)),
+                Err(UnreadStatusItems::Clear(1250.0))
+            );
+            assert_eq!(bar.probed.get(), Some(1200.0));
+        }
+        // Nothing tells where to look without an item that is known.
+        let bar = FakeBar::default();
+        bar.apps.replace(vec![(2, ExtrasRead::Incomplete(None))]);
+        assert_eq!(
+            StatusItems::default().scan(&bar, 9, Some(1200.0)),
+            Err(UnreadStatusItems::Partial(None))
+        );
+        assert_eq!(bar.probed.get(), None);
+    }
+
+    #[test]
     fn a_first_timeout_cannot_establish_free_space() {
         let now = Instant::now();
         let mut app = AppExtras::default();
@@ -1403,49 +1443,6 @@ mod tests {
         );
         app.update(ExtrasRead::Complete(Some(820.0)), now);
         assert_eq!(status_boundary([neighbor, app.boundary]), Ok(Some(820.0)));
-    }
-
-    #[test]
-    fn an_app_without_items_can_be_slow_to_say_so_again() {
-        let now = Instant::now();
-        let unread = ExtrasRead::Incomplete(None);
-        let mut neighbor = AppExtras::default();
-        neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
-        let mut app = AppExtras::default();
-        app.update(ExtrasRead::Absent, now);
-        for _ in 0..2 {
-            app.update(unread, now);
-            assert_eq!(app.retry_after, None, "it is asked again at once");
-            assert_eq!(
-                checked_status_boundary([&neighbor, &app], None, |_| panic!()),
-                Ok(Some(1250.0))
-            );
-        }
-        // Once it stalls, that takes a confirmed gap, as for any other host.
-        app.update(unread, now);
-        assert_eq!(
-            checked_status_boundary([&neighbor, &app], None, |_| false),
-            Err(UnreadStatusItems::Taken)
-        );
-        assert_eq!(
-            checked_status_boundary([&neighbor, &app], None, |x| x == 1250.0),
-            Ok(Some(1190.0))
-        );
-        // It says nothing of a bar that changed since, nor of an item it shows.
-        app.update(ExtrasRead::Absent, now);
-        app.forget_place();
-        app.update(unread, now);
-        assert_eq!(app.boundary, StatusBoundary::Unread);
-        app.update(ExtrasRead::Absent, now);
-        app.update(ExtrasRead::Incomplete(Some(900.0)), now);
-        assert_eq!(app.boundary, StatusBoundary::Partial(900.0));
-        // One that had items outside the bar gets no such credit.
-        app.update(ExtrasRead::Complete(Some(900.0)), now);
-        app.update(ExtrasRead::Complete(None), now);
-        app.update(ExtrasRead::Complete(None), now);
-        assert_eq!(app.boundary, StatusBoundary::Empty);
-        app.update(unread, now);
-        assert_eq!(app.boundary, StatusBoundary::Unread);
     }
 
     #[test]
@@ -1508,12 +1505,12 @@ mod tests {
             .replace(vec![neighbor, (2, ExtrasRead::Incomplete(None))]);
         // A passing failure keeps the last answer, until something moves.
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(860.0)));
+        assert_eq!(bar.probed.get(), None);
         items.select_display(1);
         assert_eq!(
             items.scan(&bar, 9, None),
-            Err(UnreadStatusItems::Partial(Some(960.0)))
+            Err(UnreadStatusItems::Clear(960.0))
         );
-        assert_eq!(bar.probed.get(), None);
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(900.0)));
         assert_eq!(bar.probed.get(), Some(960.0));
     }
@@ -1532,7 +1529,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(
                 items.scan(&bar, 9, None),
-                Err(UnreadStatusItems::Partial(Some(940.0)))
+                Err(UnreadStatusItems::Clear(940.0))
             );
         }
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(880.0)));

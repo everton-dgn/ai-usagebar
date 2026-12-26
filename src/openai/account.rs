@@ -435,15 +435,16 @@ pub fn store_sign_in(
     let own_path = config.resolve_auth_path(label)?;
     let _locks = lock_dirs([default_path.as_path(), own_path.as_path()].into_iter())
         .map_err(|error| error.for_account(AccountFailure::LockUnavailable))?;
-    // A login that cannot be read may be the only one of its account. To the
-    // look at the identities below, it would be nobody's.
-    for path in [&default_path, &own_path] {
-        read_optional(path)
-            .map_err(|error| error.for_account(AccountFailure::StorageUnavailable))?;
-    }
+    // A login that cannot be read may be the only one of its account, so it must
+    // not pass for nobody's.
+    let read = |path| {
+        read_optional(path).map_err(|error| error.for_account(AccountFailure::StorageUnavailable))
+    };
+    read(&default_path)?;
+    let own = read(&own_path)?.and_then(|raw| account_id_of(&raw));
     let known = match label {
-        Some(label) => identity(find(&config.accounts, label)?),
-        None => account_id_in(&default_path),
+        Some(label) => own.or(marker_account_id(find(&config.accounts, label)?)),
+        None => own,
     };
     let taken = config.accounts.iter().any(|other| {
         Some(other.label.as_str()) != label && identity(other).as_deref() == Some(id.as_str())

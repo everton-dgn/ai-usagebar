@@ -141,7 +141,16 @@ pub async fn refresh(
     }
 
     serde_json::from_str(&body)
-        .map_err(|e| AppError::Schema(format!("token refresh response: {e}")).into())
+        .map_err(|e| AppError::Schema(format!("token refresh response: {}", at_fault(&e))).into())
+}
+
+/// What is wrong with an answer, without quoting any of it.
+pub fn at_fault(error: &serde_json::Error) -> String {
+    let what = match error.classify() {
+        serde_json::error::Category::Data => "unexpected format",
+        _ => "not valid JSON",
+    };
+    format!("{what} at line {} column {}", error.line(), error.column())
 }
 
 /// RFC 6749 §5.2: a refused refresh token is `invalid_grant`, sent as 400

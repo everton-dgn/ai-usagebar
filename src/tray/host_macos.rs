@@ -673,7 +673,6 @@ fn refresh_account_facts(facts: &SharedFacts) {
                     fact.target.clone_from(&old.target);
                     fact.switching = old.switching;
                     fact.error.clone_from(&old.error);
-                    fact.turns = old.turns;
                 }
                 fact
             })
@@ -690,11 +689,7 @@ fn run_account_switch(facts: &SharedFacts, vendor: &str, label: &str) {
     let error = result
         .err()
         .map_or_else(String::new, |error| error.message().to_owned());
-    with_facts(facts, |f| {
-        for fact in f.accounts.iter_mut().filter(|fact| fact.vendor == vendor) {
-            fact.end(&error);
-        }
-    });
+    with_facts(facts, |f| f.end_switch(vendor, &error));
 }
 
 async fn push_report(proxy: &EventLoopProxy<UserEvent>, facts: &SharedFacts) {
@@ -1764,20 +1759,16 @@ fn set_menu_bar_window(state: &mut TrayState, window: UsageWindow) {
 /// Start a switch the popover asked for. Only a vendor and label the host
 /// itself reported are accepted, and never while one is already running.
 fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
-    let allowed = facts_snapshot(&state.facts).accounts.iter().any(|fact| {
+    let facts = facts_snapshot(&state.facts);
+    let known = facts.accounts.iter().any(|fact| {
         fact.vendor == vendor
-            && !fact.switching
             && fact.active.as_deref() != Some(label)
             && fact.labels.iter().any(|known| known == label)
     });
-    if !allowed {
+    if !known || facts.turns(vendor).is_none() {
         return;
     }
-    with_facts(&state.facts, |f| {
-        for fact in f.accounts.iter_mut().filter(|fact| fact.vendor == vendor) {
-            fact.begin(label);
-        }
-    });
+    with_facts(&state.facts, |f| f.begin_switch(vendor, label));
     apply_facts(state);
     let facts = state.facts.clone();
     let proxy = state.proxy.clone();
@@ -1795,13 +1786,7 @@ fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
         });
     if spawned.is_err() {
         with_facts(&state.facts, |f| {
-            for fact in f
-                .accounts
-                .iter_mut()
-                .filter(|fact| fact.vendor == failed_vendor)
-            {
-                fact.end("could not start the account switch");
-            }
+            f.end_switch(&failed_vendor, "could not start the account switch");
         });
         apply_facts(state);
         let _ = state.worker.send(WorkerCmd::Refresh);
@@ -1928,7 +1913,10 @@ fn forget_settled_sign_ins(state: &mut TrayState, reported: Option<&str>) {
         f.sign_ins.retain(|id, fact| match fact {
             SignInFact::Waiting => true,
             SignInFact::Done => needed.contains(id) && reported != Some(id),
-            SignInFact::Failed(_) => needed.contains(id),
+            // Every report has the accounts where they are now.
+            SignInFact::Failed(why) => {
+                needed.contains(id) && *why != sign_in::Failure::Switching.message()
+            }
         });
     });
 }

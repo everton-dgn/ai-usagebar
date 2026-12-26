@@ -34,6 +34,9 @@ pub struct HostFacts {
     /// The same for the entries that show a login of the Claude Desktop app. An
     /// account of Claude Code may go by the same label.
     pub desktop_emails: std::collections::BTreeMap<String, String>,
+    /// How often a switch of each vendor's account began or ended: odd while one
+    /// goes on. Apart from `accounts`, which a reading can leave empty.
+    pub turns: std::collections::BTreeMap<String, u64>,
     /// The report entries that the host can sign in again.
     pub sign_in_ids: std::collections::BTreeSet<String>,
     /// The sign-ins asked for, by report entry. One that ended well leaves with
@@ -69,24 +72,6 @@ pub struct AccountSwitchFact {
     pub switching: bool,
     /// Why that switch failed, or empty.
     pub error: String,
-    /// How often a switch began. A report from before the last one may ask for a
-    /// sign-in to an account that is no longer in that place.
-    pub turns: u64,
-}
-
-impl AccountSwitchFact {
-    pub(crate) fn begin(&mut self, label: &str) {
-        self.target = label.to_owned();
-        self.switching = true;
-        self.error.clear();
-        self.turns += 1;
-    }
-
-    /// `error` is empty when it went well.
-    pub(crate) fn end(&mut self, error: &str) {
-        self.switching = false;
-        self.error = error.to_owned();
-    }
 }
 
 impl HostFacts {
@@ -106,15 +91,30 @@ impl HostFacts {
             .retain(|id, email| current.desktop_emails.get(id) == Some(email));
     }
 
-    /// The turns of the switches that move the login of the entry `id`, or
-    /// `None` while one goes on.
-    fn turns(&self, id: &str) -> Option<u64> {
-        let vendor = id.split('@').next();
-        let mut switches = self.accounts.iter();
-        match switches.find(|fact| Some(fact.vendor.as_str()) == vendor) {
-            Some(fact) => (!fact.switching).then_some(fact.turns),
-            None => Some(0),
+    pub(crate) fn begin_switch(&mut self, vendor: &str, label: &str) {
+        *self.turns.entry(vendor.to_owned()).or_default() += 1;
+        for fact in self.accounts.iter_mut().filter(|it| it.vendor == vendor) {
+            fact.target = label.to_owned();
+            fact.switching = true;
+            fact.error.clear();
         }
+    }
+
+    /// `error` is empty when it went well.
+    pub(crate) fn end_switch(&mut self, vendor: &str, error: &str) {
+        *self.turns.entry(vendor.to_owned()).or_default() += 1;
+        for fact in self.accounts.iter_mut().filter(|it| it.vendor == vendor) {
+            fact.switching = false;
+            fact.error = error.to_owned();
+        }
+    }
+
+    /// How often the logins of a vendor's accounts moved, by the id of an entry
+    /// or the vendor itself. `None` while they do.
+    pub(crate) fn turns(&self, id: &str) -> Option<u64> {
+        let vendor = id.split('@').next().unwrap_or(id);
+        let turns = self.turns.get(vendor).copied().unwrap_or_default();
+        turns.is_multiple_of(2).then_some(turns)
     }
 }
 
@@ -129,6 +129,7 @@ impl Default for HostFacts {
             accounts: Vec::new(),
             account_emails: Default::default(),
             desktop_emails: Default::default(),
+            turns: Default::default(),
             sign_in_ids: Default::default(),
             sign_ins: Default::default(),
         }
@@ -640,7 +641,6 @@ mod tests {
             target: "work".into(),
             switching: false,
             error: "no stored Codex login".into(),
-            turns: 0,
         }];
         let payload = wrap_report(&sample_report(), &host, 0, None);
         let openai = &payload["accounts"]["openai"];
@@ -724,14 +724,19 @@ mod tests {
         };
         let before = read(&host);
         assert_eq!(begins(&before, &host), [true, true]);
-        host.accounts[0].begin("work");
+        host.begin_switch("anthropic", "work");
+        assert!(host.accounts[0].switching);
         let during = read(&host);
         assert_eq!(begins(&before, &host), [false, true]);
         assert_eq!(begins(&during, &host), [false, true]);
-        host.accounts[0].end("");
+        host.end_switch("anthropic", "");
+        assert!(!host.accounts[0].switching);
         assert_eq!(begins(&before, &host), [false, true]);
         assert_eq!(begins(&during, &host), [false, true]);
         assert_eq!(begins(&read(&host), &host), [true, true]);
+        // A look that found no accounts makes no older report valid again.
+        host.accounts.clear();
+        assert_eq!(begins(&before, &host), [false, true]);
     }
 
     #[test]
@@ -935,8 +940,9 @@ mod tests {
             json!({"error": {"code": "refresh_token_reused", "message": prose}}),
             json!({"error": {"message": prose}}),
             json!({"error": prose}),
+            json!({"access_token": "a", "expires_in": prose}),
         ] {
-            for status in [400, 401, 404, 429, 503] {
+            for status in [200, 400, 401, 404, 429, 503] {
                 for vendor in ["anthropic", "openai"] {
                     for cached in [Cached::Nothing, Cached::Reading] {
                         let entry = entry_after(vendor, status, &error.to_string(), cached).await;

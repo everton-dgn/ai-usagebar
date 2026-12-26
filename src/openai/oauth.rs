@@ -101,7 +101,10 @@ pub async fn refresh(
             body: msg,
         });
     }
-    serde_json::from_str(&body).map_err(|e| AppError::Schema(format!("openai token response: {e}")))
+    serde_json::from_str(&body).map_err(|e| {
+        let fault = crate::anthropic::oauth::at_fault(&e);
+        AppError::Schema(format!("openai token response: {fault}"))
+    })
 }
 
 pub fn needs_refresh(expires_at_secs: i64, now_secs: i64) -> bool {

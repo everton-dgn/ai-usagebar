@@ -134,6 +134,11 @@ fn account_with(
             login.with_file_name(format!(".{name}{REMEMBERED}"))
         }
     };
+    // Another account can keep its login under that very name.
+    let mut logins = config.openai.accounts.iter();
+    if logins.any(|other| other.codex_auth_path == profile_file) {
+        return None;
+    }
     Some(Account {
         provider,
         label: label.map(str::to_owned),
@@ -576,6 +581,12 @@ mod tests {
         for id in ["", "zai", "anthropic@gone", "openai@gone", "anthropic@"] {
             assert_eq!(account(&config, id), None, "{id}");
         }
+        config.openai.accounts[1].codex_auth_path = "/codex/.home.json.chrome-profile".into();
+        assert_eq!(
+            account(&config, "openai@home"),
+            None,
+            "work's login is there"
+        );
         config.anthropic.credentials_path = Some("/chosen/credentials.json".into());
         assert_eq!(account(&config, "anthropic"), None);
         assert!(!entry_ids_with(&config, default_login).contains("anthropic"));

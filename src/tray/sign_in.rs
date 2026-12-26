@@ -597,8 +597,10 @@ mod tests {
     fn a_menu_does_not_wait_for_a_disk_that_does_not_answer() {
         assert_eq!(within(SOON, || 7), Some(7));
         let (_silent, answer) = mpsc::channel::<u8>();
+        let begun = Instant::now();
         let waited = within(Duration::from_millis(20), move || answer.recv());
         assert_eq!(waited, None);
+        assert!(begun.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

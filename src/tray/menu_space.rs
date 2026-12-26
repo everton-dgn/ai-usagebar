@@ -627,9 +627,16 @@ pub struct StatusItems {
     apps: HashMap<i32, AppExtras>,
     display_epoch: u64,
     menu_owner: Option<i32>,
+    seen_free: Option<Instant>,
 }
 
 impl StatusItems {
+    /// When the last scan began to look for a free bar, if it had to because
+    /// some app did not say where its items are.
+    pub fn seen_free(&self) -> Option<Instant> {
+        self.seen_free
+    }
+
     fn select_display(&mut self, display_epoch: u64) {
         if self.display_epoch != display_epoch {
             self.apps.values_mut().for_each(AppExtras::forget_place);
@@ -699,7 +706,11 @@ impl StatusItems {
         self.apps.retain(|&pid, extras| {
             (extras.failures == 0 && !extras.refused) || bar.born(pid) == Some(extras.born)
         });
-        checked_status_boundary(self.apps.values(), own_start, |right| bar.clear_gap(right))
+        self.seen_free = None;
+        checked_status_boundary(self.apps.values(), own_start, |right| {
+            self.seen_free = Some(Instant::now());
+            bar.clear_gap(right)
+        })
     }
 }
 

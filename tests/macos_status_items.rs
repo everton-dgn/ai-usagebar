@@ -79,6 +79,8 @@ mod menu_space {
     pub static ASKED_OWNER: Fixture<u64> = Fixture::new(0);
     /// When the last scan began, and for which layout of the bar.
     pub static LAST_SCAN: Fixture<Option<(Instant, u64)>> = Fixture::new(None);
+    /// The tick that asked for it, or the one after that.
+    pub static LAST_SCAN_TICK: Fixture<u64> = Fixture::new(0);
     pub fn trusted() -> bool {
         TRUSTED.get()
     }
@@ -189,6 +191,7 @@ mod menu_space {
             own_start: Option<f64>,
         ) -> Result<Option<f64>, UnreadStatusItems> {
             LAST_SCAN.set(Some((Instant::now(), display_epoch)));
+            LAST_SCAN_TICK.set(TICKS.get());
             OWN_START.set(own_start);
             if GAP_TAKEN.get() {
                 return Err(UnreadStatusItems::Taken);
@@ -1577,12 +1580,11 @@ fn main() {
         probed_after(missed);
         assert!(in_place(), "a slow host flashed or moved the strip");
         third();
-        let missed = std::time::Instant::now();
+        let missed = menu_space::TICKS.get();
         let release = read_again(release);
-        let waited = menu_space::LAST_SCAN.get().unwrap().0 - missed;
         assert!(
-            waited >= std::time::Duration::from_millis(100),
-            "the bar was read {waited:?} after the second missing answer"
+            menu_space::LAST_SCAN_TICK.get() >= missed + 2,
+            "the bar was read again before the strip could have left it"
         );
         release
     };
@@ -1650,12 +1652,18 @@ fn main() {
                 release.send(()).unwrap();
             }
             "hangs" => {
+                // The time counts from when the last one began to look.
                 let (probing, answer) = menu_space::delay_one_probe();
-                wait_for_read("a probe does not come back", probing);
+                wait_for_read("a probe takes its time", probing);
+                std::thread::sleep(std::time::Duration::from_millis(400));
                 let (began, _) = menu_space::LAST_PROBE.get().unwrap();
+                let (probing, hanging) = menu_space::delay_one_probe();
+                answer.send(()).unwrap();
+                let answer = hanging;
+                wait_for_read("a probe does not come back", probing);
                 wait_for("the strip leaves", || !panel.isVisible());
                 let stayed = began.elapsed().as_secs_f64();
-                assert!((0.5..1.0).contains(&stayed), "it stayed {stayed} s");
+                assert!((0.75..1.1).contains(&stayed), "it stayed {stayed} s");
                 answer.send(()).unwrap();
                 release.send(()).unwrap();
             }
@@ -1671,11 +1679,11 @@ fn main() {
         );
         rest(&mut items);
     }
-    // A reading that says where all the items are ends the wait, and what a
-    // probe finds after that changes nothing. One that a probe came before
-    // brings the strip back as if it had never stayed.
+    // A probe that finds the bar taken can know more than a reading that began
+    // before it. Whichever answers first, and also with both at once, the strip
+    // leaves until the bar is read anew, and forgets its place.
     for open in [false, true] {
-        for first in ["probe", "reading"] {
+        for first in ["probe", "both", "reading"] {
             let case = format!("open: {open}, first: {first}");
             items.highlight(open.then_some(0));
             menu_space::GAP_CLEAR.set(true);
@@ -1684,26 +1692,85 @@ fn main() {
             let (probing, answer) = menu_space::delay_one_probe();
             wait_for_read("the bar is probed once more", probing);
             menu_space::GAP_CLEAR.set(false);
-            if first == "probe" {
-                answer.send(()).unwrap();
-                wait_for(&format!("the strip leaves: {case}"), || !panel.isVisible());
+            let (parked, next) = menu_space::delay_one_read();
+            if first == "reading" {
                 release.send(()).unwrap();
-                wait_for(&format!("the strip returns: {case}"), laid_out_anew);
-            } else {
-                let (taken_in, next) = menu_space::delay_one_read();
-                release.send(()).unwrap();
-                wait_for_read("the reading is taken in", taken_in);
+                wait_for_read("the reading is taken in", parked);
                 let as_read = || if open { in_place() } else { laid_out_anew() };
                 assert!(as_read(), "{case}");
                 answer.send(()).unwrap();
-                ticked();
-                ticked();
-                assert!(as_read(), "{case}");
-                next.send(()).unwrap();
+                wait_for(&format!("the strip leaves: {case}"), || !panel.isVisible());
+            } else {
+                answer.send(()).unwrap();
+                if first == "probe" {
+                    wait_for(&format!("the strip leaves: {case}"), || !panel.isVisible());
+                }
+                release.send(()).unwrap();
+                // No tick in between: the next one hears both.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                wait_for_read("the bar is read anew", parked);
+                assert!(!panel.isVisible(), "an older reading won: {case}");
             }
+            next.send(()).unwrap();
+            wait_for(&format!("the strip returns: {case}"), laid_out_anew);
             rest(&mut items);
         }
     }
+    // It stays if the probe found an item that the reading knows, or if the
+    // reading came before the strip would have left without a probe.
+    for misses in [1, 2] {
+        menu_space::GAP_CLEAR.set(true);
+        let nearer = || {
+            menu_space::EXTRAS_READABLE.set(true);
+            menu_space::EXTRAS_START.set(Some(end + 140.0));
+        };
+        let release = if misses == 2 {
+            miss_two(&nearer)
+        } else {
+            menu_space::EXTRAS_READABLE.set(false);
+            let release = park("worker found an app that does not answer");
+            menu_space::EXTRAS_READABLE.set(true);
+            read_again(release)
+        };
+        let (probing, answer) = menu_space::delay_one_probe();
+        wait_for_read("the bar is probed once more", probing);
+        menu_space::GAP_CLEAR.set(false);
+        let (parked, next) = menu_space::delay_one_read();
+        release.send(()).unwrap();
+        wait_for_read("the reading is taken in", parked);
+        answer.send(()).unwrap();
+        for _ in 0..3 {
+            ticked();
+            assert!(panel.isVisible(), "{misses} missing answers");
+        }
+        next.send(()).unwrap();
+        rest(&mut items);
+    }
+    // What a probe finds next to one item says nothing about another, not even
+    // when the bar is read again at once, as after a reading that took long.
+    menu_space::GAP_CLEAR.set(true);
+    let release = miss_two(&answers);
+    menu_space::EXTRAS_READABLE.set(false);
+    menu_space::EXTRAS_START.set(Some(end + 140.0));
+    let hanging = std::time::Instant::now();
+    while hanging.elapsed() < std::time::Duration::from_millis(800) {
+        ticked();
+    }
+    assert!(in_place(), "a slow host flashed or moved the strip");
+    let (probing, answer) = menu_space::delay_one_probe();
+    wait_for_read("the bar is probed once more", probing);
+    let release = read_again(release);
+    let release = read_again(release);
+    let (probing, hanging) = menu_space::delay_one_probe();
+    answer.send(()).unwrap();
+    wait_for_read("the bar is probed next to the other item", probing);
+    assert!(panel.isVisible(), "the first missing answer took the strip");
+    let release = read_again(release);
+    assert!(!panel.isVisible(), "another gap was seen free");
+    hanging.send(()).unwrap();
+    release.send(()).unwrap();
+    rest(&mut items);
+    menu_space::GAP_CLEAR.set(false);
     // For a few milliseconds after a move, the others still report the place
     // they left. Not even a refresh in between has the bar read that soon.
     let read_at_rest = |items: &mut status_items::ProviderItems, own, since| {

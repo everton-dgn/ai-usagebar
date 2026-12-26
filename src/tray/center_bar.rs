@@ -66,6 +66,11 @@ struct Wait {
 }
 
 impl Wait {
+    /// Whether only a free bar keeps the strip by now.
+    fn is_extended(&self, now: Instant) -> bool {
+        self.retry.is_none_or(|until| now >= until)
+    }
+
     fn is_over(&self, now: Instant) -> bool {
         let free = self.free.map(|seen| seen + SAMPLE_INTERVAL);
         self.retry.max(free).is_none_or(|until| now >= until)
@@ -112,6 +117,8 @@ struct Placement {
     bar_changed: Cell<Option<Instant>>,
     edges: Cell<Option<(f64, Option<f64>)>>,
     wait: Cell<Option<Wait>>,
+    /// Whether a reading ended an extended wait before its last probe came back.
+    outlasted: Cell<bool>,
     requests: Sender<Measurement>,
     replies: Receiver<Edges>,
     probes: Sender<Probe>,
@@ -238,6 +245,7 @@ impl CenterBar {
             bar_changed: Cell::new(None),
             edges: Cell::new(None),
             wait: Cell::new(None),
+            outlasted: Cell::new(false),
             requests,
             replies,
             probes,
@@ -409,12 +417,34 @@ impl Placement {
         }
     }
 
-    fn accept_gap(&self, gap: Gap) {
+    /// The strip can be all that a probe of the gap found, so it is read again
+    /// once nothing can find it there anymore.
+    fn leave(&self, now: Instant) {
+        self.hide();
+        self.held.set(false);
+        self.bar_changed.set(Some(now));
+        self.last_request.set(None);
+    }
+
+    fn accept_gap(&self, gap: Gap, now: Instant) {
         self.probing.set(false);
-        if gap.generation == self.generation.get()
-            && let Some(wait) = self.wait.get()
-            && wait.start == Some(gap.start)
-        {
+        let outlasted = self.outlasted.take();
+        if gap.generation != self.generation.get() {
+            return;
+        }
+        let wait = self.wait.get();
+        let wait = wait.filter(|wait| wait.start == Some(gap.start));
+        let extended = wait.is_some_and(|wait| wait.is_extended(now));
+        // What it found can be an item that a reading since then knows.
+        let known = self.edges.get().and_then(|(_, right)| right);
+        let news = wait.is_some() || known.is_none_or(|x| x >= gap.start);
+        if gap.free.is_none() && (extended || outlasted) && news {
+            // A reading under way can be older than what the probe found.
+            self.generation.set(self.generation.get().wrapping_add(1));
+            self.edges.set(None);
+            self.wait.set(None);
+            self.leave(now);
+        } else if let Some(wait) = wait {
             let free = gap.free;
             self.wait.set(Some(Wait { free, ..wait }));
         }
@@ -428,7 +458,9 @@ impl Placement {
         match sample.reading {
             EdgeReading::Measured(left, right) => {
                 self.edges.set(Some((left, right)));
-                self.wait.set(None);
+                let wait = self.wait.take();
+                let extended = wait.is_some_and(|wait| wait.is_extended(now));
+                self.outlasted.set(extended && self.probing.get());
                 self.quick_retries.set(0);
                 return;
             }
@@ -475,11 +507,7 @@ impl Placement {
         self.edges.set(None);
         self.wait.set(None);
         if self.panel.isVisible() {
-            // The strip can be all that a probe of the gap found.
-            self.hide();
-            self.held.set(false);
-            self.bar_changed.set(Some(now));
-            self.last_request.set(None);
+            self.leave(now);
         } else if self.quick_retries.get() > 0 {
             self.quick_retries.set(self.quick_retries.get() - 1);
             self.last_request.set(None);
@@ -602,7 +630,7 @@ impl Placement {
         let sample = self.replies.try_recv().ok();
         let received = sample.is_some();
         if let Ok(gap) = self.gaps.try_recv() {
-            self.accept_gap(gap);
+            self.accept_gap(gap, now);
         }
         if let Some(sample) = sample {
             self.accept_sample(sample, now);
@@ -693,14 +721,8 @@ impl Placement {
         if waiting_for_extras {
             if !anchored {
                 self.hide();
-                // A free bar only keeps a strip that shows.
-                let (start, free) = (None, None);
-                let wait = self.wait.get();
-                self.wait.set(wait.map(|wait| Wait {
-                    start,
-                    free,
-                    ..wait
-                }));
+                self.edges.set(None);
+                self.wait.set(None);
             }
             return;
         }

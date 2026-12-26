@@ -42,7 +42,8 @@ Acessibilidade. Use a orientação nativa se o aplicativo indicar falta de acess
 Quando a faixa de provedores não cabe inteira entre os menus e os ícones do
 macOS, ela mostra os primeiros, na ordem dos cartões do painel, até onde houver
 espaço. Os que ficam de fora continuam no painel e na dica do ícone principal, e
-voltam para a faixa assim que couberem. Ela se oculta em tela cheia e quando não
+voltam para a faixa quando couberem. Com o painel aberto sob um provedor, a
+faixa fica como está enquanto couber. Ela se oculta em tela cheia e quando não
 há espaço nem para o primeiro. Também some por um instante quando o ícone
 principal muda de lugar, até medir a barra de novo. Enquanto o macOS não permite
 medir os menus, use o ícone principal do AI Usage. A faixa fica no monitor

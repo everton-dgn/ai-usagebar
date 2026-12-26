@@ -432,10 +432,24 @@ impl Placement {
             })
     }
 
+    /// Where the strip starts and ends if it stays in place. The panel grows to
+    /// the right on its own as its providers take more room.
+    fn reach(&self) -> (f64, f64) {
+        let frame = self.panel.frame();
+        let width = self.stack.fittingSize().width.ceil();
+        let empty = width <= 0.0 || frame.size.width <= 0.0;
+        let width = if empty {
+            0.0
+        } else {
+            width.max(frame.size.width)
+        };
+        (frame.origin.x, frame.origin.x + width)
+    }
+
     /// Whether the strip can stay where it is between these edges.
     fn fits(&self, left: f64, right: f64) -> bool {
-        let frame = self.panel.frame();
-        frame.size.width > 0.0 && frame.origin.x >= left && frame.max().x <= right
+        let (start, end) = self.reach();
+        start < end && start >= left && end <= right
     }
 
     /// The left edge of this app's own icon, while it shows in the menu bar.
@@ -563,15 +577,19 @@ impl Placement {
         let housing = menu_space::camera_housing(&screen);
         let old = self.panel.frame();
         let waiting_for_extras = self.extras_retry_until.get().is_some();
-        let anchored = (self.held.get() || waiting_for_extras)
-            && self.fits(left, right)
-            && housing.is_none_or(|(start, end)| old.max().x <= start || old.origin.x >= end)
-            && (old.max().y - top).abs() <= 1.0
-            && old.size.height == bar;
-        if anchored {
+        let stays = self.held.get() || waiting_for_extras;
+        if stays {
             // The host may have rebuilt the providers since.
             self.show_first(self.shown.get());
         }
+        let anchored = stays
+            && self.fits(left, right)
+            && housing.is_none_or(|(from, to)| {
+                let (start, end) = self.reach();
+                end <= from || start >= to
+            })
+            && (old.max().y - top).abs() <= 1.0
+            && old.size.height == bar;
         if waiting_for_extras {
             if !anchored {
                 self.hide();

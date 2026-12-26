@@ -38,8 +38,7 @@ mod native_menu_space;
 #[cfg(target_os = "macos")]
 mod menu_space {
     pub(crate) use super::native_menu_space::{
-        MenuEnd, UnreadStatusItems, accessibility_prompt, camera_housing, centered_x, free_span,
-        stable_menu_end,
+        MenuEnd, UnreadStatusItems, accessibility_prompt, centered_x, free_span, stable_menu_end,
     };
     use objc2_foundation::MainThreadMarker;
     use std::{cell::RefCell, rc::Rc, sync::Mutex, time::Instant};
@@ -64,6 +63,8 @@ mod menu_space {
     pub static OWN_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static EXTRAS_READABLE: Fixture<bool> = Fixture::new(true);
     pub static GAP_TAKEN: Fixture<bool> = Fixture::new(false);
+    /// A camera housing in place of the one that the display may have.
+    pub static HOUSING: Fixture<Option<(f64, f64)>> = Fixture::new(None);
     /// The strip looks at the state of the bar once per tick, and nowhere else.
     pub static TICKS: Fixture<u64> = Fixture::new(0);
     /// How often that took asking the system.
@@ -72,6 +73,11 @@ mod menu_space {
     pub static LAST_SCAN: Fixture<Option<(Instant, u64)>> = Fixture::new(None);
     pub fn trusted() -> bool {
         TRUSTED.get()
+    }
+    pub fn camera_housing(screen: &objc2_app_kit::NSScreen) -> Option<(f64, f64)> {
+        HOUSING
+            .get()
+            .or_else(|| super::native_menu_space::camera_housing(screen))
     }
     pub fn bar_available(_: MainThreadMarker) -> bool {
         ASKED.set(ASKED.get() + 1);
@@ -1633,6 +1639,96 @@ fn main() {
         }
         items.highlight(None);
     }
+    // What shows can also take more room in place: longer values, a rule where
+    // there was a gap, or another order. A strip that has to stay cannot reach
+    // over what comes after it, not even until the bar is read again.
+    let chip = |id: &str, value: &str| menu_bar::Chip {
+        id: id.into(),
+        value: Some(value.into()),
+        ..more[0].clone()
+    };
+    let narrow = ["anthropic@home", "anthropic@work", "openai"].map(|id| chip(id, "4%"));
+    let show = |items: &mut status_items::ProviderItems, chips: &[menu_bar::Chip]| {
+        let tips: Vec<_> = chips.iter().map(status_items::tooltip_line).collect();
+        items.sync(chips, &tips, true, Some(chart_item.clone()));
+    };
+    let longer = ["anthropic@home", "anthropic@work", "openai"].map(|id| chip(id, "100%"));
+    let ruled = ["anthropic@home", "zai", "openai"].map(|id| chip(id, "4%"));
+    let reordered = ["anthropic@home", "openai", "anthropic@work"].map(|id| chip(id, "4%"));
+    for (wide, open, before_camera) in [
+        (&longer, true, false),
+        (&longer, true, true),
+        (&longer, false, false),
+        (&ruled, true, false),
+        (&reordered, true, false),
+    ] {
+        menu_space::HOUSING.set(None);
+        menu_space::EXTRAS_START.set(Some(right));
+        show(&mut items, &narrow[..2]);
+        wait_for("two accounts fit", || {
+            items.frames().len() == 2 && centered(left, right)
+        });
+        let edge = left + panel.frame().size.width;
+        if before_camera {
+            menu_space::HOUSING.set(Some((edge, right - 10.0)));
+        } else {
+            menu_space::EXTRAS_START.set(Some(edge));
+        }
+        show(&mut items, &narrow);
+        wait_for("two accounts take all the room", || {
+            items.frames().len() == 2 && panel.isVisible() && panel.frame().origin.x == left
+        });
+        items.highlight(open.then_some(0));
+        let release_retry = (!open).then(|| {
+            menu_space::EXTRAS_READABLE.set(false);
+            let release_unread = park("worker found an app that does not answer");
+            menu_space::EXTRAS_READABLE.set(true);
+            read_again(release_unread)
+        });
+        assert_eq!(items.frames().len(), 2, "the strip has to stay");
+        show(&mut items, wide);
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < until {
+            NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+            let ends = items.frames().into_iter().map(|(_, frame)| frame.max().x);
+            let end = ends.fold(panel.frame().max().x, f64::max);
+            assert!(
+                !panel.isVisible() || end <= edge,
+                "the strip grew {} points over what comes after it",
+                end - edge
+            );
+        }
+        if let Some(release) = release_retry {
+            release.send(()).unwrap();
+        }
+        wait_for("the one that still fits stays", || {
+            items.frames().len() == 1 && panel.frame().max().x <= edge
+        });
+        items.highlight(None);
+    }
+    menu_space::HOUSING.set(None);
+    // With room for it to grow, it does so to the right of an open popover.
+    menu_space::EXTRAS_START.set(Some(right));
+    show(&mut items, &narrow);
+    wait_for("three providers fit", || centered(left, right));
+    items.highlight(Some(0));
+    let placed = panel.frame();
+    show(&mut items, &longer);
+    wait_for("the strip makes room for longer values", || {
+        panel.frame().size.width > placed.size.width
+    });
+    assert_eq!(panel.frame().origin, placed.origin, "the strip moved");
+    assert_eq!(items.frames().len(), 3);
+    // One without providers has nothing to wait for.
+    items.highlight(None);
+    menu_space::EXTRAS_READABLE.set(false);
+    let release_unread = park("worker found an app that does not answer");
+    menu_space::EXTRAS_READABLE.set(true);
+    let release_retry = read_again(release_unread);
+    assert!(panel.isVisible());
+    show(&mut items, &[]);
+    assert!(!panel.isVisible(), "an empty strip stayed on screen");
+    release_retry.send(()).unwrap();
     chart_window.setFrame_display(original_chart, true);
     items.clear();
     // Providers in their own status items: where the menu bar tracks their

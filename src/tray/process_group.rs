@@ -125,7 +125,9 @@ mod tests {
         let id = ours.id().unwrap();
         assert_eq!(group(Some(id)), group(None));
         // By itself it leaves the rest of the group, this test, alone.
+        let begun = Instant::now();
         drop(ours);
+        assert!(begun.elapsed() < SOON);
         assert!(rustix::process::test_kill_process(id).is_err());
         assert_ne!(group(shell("sleep 60").id()), group(None));
     }

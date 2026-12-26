@@ -242,7 +242,8 @@ fn check_account_marks() {
     const SCALE: f64 = 8.0;
     // Where a color is: its middle, from the left and from the bottom.
     type Spot = Option<(f64, f64)>;
-    let draw = |active_account, sign_in, value: Option<&str>, mark| -> (f64, Spot, Spot) {
+    // The width, then the middles of the star, of the badge and of the mark.
+    let draw = |active_account, sign_in, value: Option<&str>, mark| -> (f64, Spot, Spot, Spot) {
         let title = status_items::chip_title(&menu_bar::Chip {
             id: "openai".into(),
             name: "Codex".into(),
@@ -268,7 +269,7 @@ fn check_account_marks() {
         NSGraphicsContext::setCurrentContext(Some(&context));
         title.drawAtPoint(NSPoint::new(0.0, 4.0));
         NSGraphicsContext::setCurrentContext(None);
-        let middle = |wanted: fn(f64) -> bool| -> Spot {
+        let middle = |wanted: fn([f64; 4]) -> bool| -> Spot {
             let (mut left, mut right, mut low, mut high) = (f64::MAX, 0.0f64, f64::MAX, 0.0f64);
             for y in 0..bitmap.pixelsHigh() {
                 for x in 0..bitmap.pixelsWide() {
@@ -278,12 +279,12 @@ fn check_account_marks() {
                             color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
                         })
                         .unwrap();
-                    let (red, blue) = (color.redComponent(), color.blueComponent());
-                    if color.alphaComponent() > 0.9
-                        && red > 0.9
-                        && blue < 0.35
-                        && wanted(color.greenComponent())
-                    {
+                    if wanted([
+                        color.redComponent(),
+                        color.greenComponent(),
+                        color.blueComponent(),
+                        color.alphaComponent(),
+                    ]) {
                         let up = size.height - y as f64 / SCALE;
                         let across = x as f64 / SCALE;
                         (left, right) = (left.min(across), right.max(across));
@@ -295,28 +296,37 @@ fn check_account_marks() {
         };
         (
             title.size().width,
-            middle(|green| green > 0.74),
-            middle(|green| (0.45..0.68).contains(&green)),
+            middle(|[red, green, blue, alpha]| {
+                alpha > 0.9 && red > 0.9 && blue < 0.35 && green > 0.74
+            }),
+            middle(|[red, green, blue, alpha]| {
+                alpha > 0.9 && red > 0.9 && blue < 0.35 && (0.45..0.68).contains(&green)
+            }),
+            middle(|[_, _, _, alpha]| alpha > 0.5),
         )
     };
     // A mark that covers all of its square, to see the corner that the badge takes.
     let square = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M0 0h24v24H0z"/></svg>"#;
+    // The height of a line of text is not the same on every display.
+    let (_, _, _, mark) = draw(false, false, None, Some(square));
+    let (mark_across, mark_up) = mark.expect("the mark alone");
     for value in [Some("11%"), None] {
-        let (plain, no_star, no_badge) = draw(false, false, value, Some(square));
+        let (plain, no_star, no_badge, _) = draw(false, false, value, Some(square));
         assert_eq!((no_star, no_badge), (None, None));
-        let (starred, star, no_badge) = draw(true, false, value, Some(square));
+        let (starred, star, no_badge, _) = draw(true, false, value, Some(square));
         assert!(starred > plain && star.is_some() && no_badge.is_none());
         for (active, width) in [(false, plain), (true, starred)] {
-            let (badged, above, badge) = draw(active, true, value, Some(square));
+            let (badged, above, badge, _) = draw(active, true, value, Some(square));
             assert!((badged - width).abs() < 0.01, "{badged} instead of {width}");
             assert_eq!(above, star.filter(|_| active), "the badge moved the star");
             let (across, up) = badge.expect("the badge of a session that ended");
-            assert!((10.0..14.0).contains(&across), "{across} from the left");
-            assert!((3.0..8.0).contains(&up), "{up} from the bottom");
+            let (right, down) = (across - mark_across, mark_up - up);
+            assert!((1.0..7.5).contains(&right), "{right} right of the middle");
+            assert!((1.0..7.5).contains(&down), "{down} below the middle");
         }
         // Without a mark, the name is what tells the provider.
-        let (named, _, no_badge) = draw(false, false, value, None);
-        let (badged, _, badge) = draw(false, true, value, None);
+        let (named, _, no_badge, _) = draw(false, false, value, None);
+        let (badged, _, badge, _) = draw(false, true, value, None);
         assert!(no_badge.is_none() && badge.is_some() && badged > named);
     }
 }

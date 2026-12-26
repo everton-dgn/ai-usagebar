@@ -36,6 +36,9 @@ pub(super) const CENTER_ROOM: f64 = 6.0;
 /// queries can time out in other processes, so one worker samples the edges.
 const TICK: f64 = 0.15;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(750);
+/// How often in a row to ask again at once for what a reading left out. On the
+/// third failure of a host, the reading itself settles whether the bar is free.
+const EXTRAS_RETRIES: u8 = 2;
 /// How long to wait before reading a bar that this app saw change. The items
 /// next to its icon take a few milliseconds to report where they went, and so
 /// does a probe to miss a strip that left.
@@ -77,7 +80,8 @@ struct Placement {
     icon: Cell<Option<f64>>,
     bar_changed: Cell<Option<Instant>>,
     edges: Cell<Option<(f64, Option<f64>)>>,
-    extras_retry_until: Cell<Option<Instant>>,
+    /// Until when an incomplete reading waits for the next, and how many did.
+    extras_retry: Cell<Option<(Instant, u8)>>,
     requests: Sender<Measurement>,
     replies: Receiver<Edges>,
     pending: Cell<bool>,
@@ -180,7 +184,7 @@ impl CenterBar {
             icon: Cell::new(None),
             bar_changed: Cell::new(None),
             edges: Cell::new(None),
-            extras_retry_until: Cell::new(None),
+            extras_retry: Cell::new(None),
             requests,
             replies,
             pending: Cell::new(false),
@@ -336,7 +340,7 @@ impl Placement {
     fn invalidate(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.edges.set(None);
-        self.extras_retry_until.set(None);
+        self.extras_retry.set(None);
         self.last_request.set(None);
         self.quick_retries.set(2);
     }
@@ -355,21 +359,23 @@ impl Placement {
         match sample.reading {
             EdgeReading::Measured(left, right) => {
                 self.edges.set(Some((left, right)));
-                self.extras_retry_until.set(None);
+                self.extras_retry.set(None);
                 self.quick_retries.set(0);
                 return;
             }
-            EdgeReading::ExtrasUnread(left, known_start)
-                if self.extras_retry_until.get().is_none() && self.panel.isVisible() =>
-            {
-                if let Some((previous_left, right)) = self.edges.get() {
-                    // Keep only the visible, still-fitting frame during one prompt retry.
+            EdgeReading::ExtrasUnread(left, known_start) if self.panel.isVisible() => {
+                let retries = self.extras_retry.get().map_or(0, |(_, retries)| retries);
+                if retries < EXTRAS_RETRIES
+                    && let Some((previous_left, right)) = self.edges.get()
+                {
+                    // Keep only the visible, still-fitting frame during the prompt retries.
                     // A slow host cannot move the strip into unmeasured space.
                     let left = left.max(previous_left);
                     let right = right.into_iter().chain(known_start).reduce(f64::min);
                     if self.fits(left, right.unwrap_or(f64::INFINITY)) {
                         self.edges.set(Some((left, right)));
-                        self.extras_retry_until.set(Some(now + SAMPLE_INTERVAL));
+                        self.extras_retry
+                            .set(Some((now + SAMPLE_INTERVAL, retries + 1)));
                         self.last_request.set(None);
                         return;
                     }
@@ -378,7 +384,7 @@ impl Placement {
             _ => {}
         }
         self.edges.set(None);
-        self.extras_retry_until.set(None);
+        self.extras_retry.set(None);
         if self.panel.isVisible() {
             // The strip can be all that a probe of the gap found.
             self.hide();
@@ -510,12 +516,12 @@ impl Placement {
             self.accept_sample(sample, now);
         }
         let retry_expired = self
-            .extras_retry_until
+            .extras_retry
             .get()
-            .is_some_and(|until| now >= until);
+            .is_some_and(|(until, _)| now >= until);
         if retry_expired {
             self.edges.set(None);
-            self.extras_retry_until.set(None);
+            self.extras_retry.set(None);
             self.held.set(false);
         }
         let due = !self.pending.get()
@@ -575,7 +581,7 @@ impl Placement {
         let right = right.min(frame.max().x);
         let housing = menu_space::camera_housing(&screen);
         let old = self.panel.frame();
-        let waiting_for_extras = self.extras_retry_until.get().is_some();
+        let waiting_for_extras = self.extras_retry.get().is_some();
         let stays = self.held.get() || waiting_for_extras;
         if stays {
             // The host may have rebuilt the providers since.

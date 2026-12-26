@@ -47,6 +47,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
   casos o macOS precisa confirmar espaço livre antes dos ícones.
 - A faixa central volta a exibir os provedores quando um aplicativo trava
   ao iniciar e o macOS confirma espaço livre antes dos ícones da barra.
+- A faixa central não pisca mais quando um aplicativo demora a responder. Uma
+  falha passageira de quem não tem ícone na barra não conta, e nos outros casos
+  a faixa espera parada até a terceira falha seguida.
 - A faixa central preserva a posição durante uma falha passageira na leitura
   dos ícones da barra. Aplicativos sem ícones são consultados com menos
   frequência para reduzir o uso de CPU.

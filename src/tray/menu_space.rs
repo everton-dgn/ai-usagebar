@@ -345,6 +345,8 @@ struct AppExtras {
     failures: u8,
     refused: bool,
     unlaunched_since: Option<Instant>,
+    /// Its last whole answer: it has no items, not even outside the menu bar.
+    hosts_nothing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -529,6 +531,7 @@ impl AppExtras {
         }
         self.confirming_removal = false;
         if complete {
+            self.hosts_nothing = hosts_nothing;
             self.boundary = observed.map_or(StatusBoundary::Empty, StatusBoundary::Located);
             // An existing but offscreen item can reappear as soon as the menus
             // change. Only a host without extras uses the slower discovery cadence.
@@ -540,6 +543,10 @@ impl AppExtras {
                 }
                 StatusBoundary::Partial(left) => {
                     StatusBoundary::Partial(observed.map_or(left, |x| left.min(x)))
+                }
+                // Items outside the bar can come back, but this one has none.
+                StatusBoundary::Empty if self.hosts_nothing && observed.is_none() => {
+                    StatusBoundary::Empty
                 }
                 _ => observed.map_or(StatusBoundary::Unread, StatusBoundary::Partial),
             };
@@ -1396,6 +1403,49 @@ mod tests {
         );
         app.update(ExtrasRead::Complete(Some(820.0)), now);
         assert_eq!(status_boundary([neighbor, app.boundary]), Ok(Some(820.0)));
+    }
+
+    #[test]
+    fn an_app_without_items_can_be_slow_to_say_so_again() {
+        let now = Instant::now();
+        let unread = ExtrasRead::Incomplete(None);
+        let mut neighbor = AppExtras::default();
+        neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
+        let mut app = AppExtras::default();
+        app.update(ExtrasRead::Absent, now);
+        for _ in 0..2 {
+            app.update(unread, now);
+            assert_eq!(app.retry_after, None, "it is asked again at once");
+            assert_eq!(
+                checked_status_boundary([&neighbor, &app], None, |_| panic!()),
+                Ok(Some(1250.0))
+            );
+        }
+        // Once it stalls, that takes a confirmed gap, as for any other host.
+        app.update(unread, now);
+        assert_eq!(
+            checked_status_boundary([&neighbor, &app], None, |_| false),
+            Err(UnreadStatusItems::Taken)
+        );
+        assert_eq!(
+            checked_status_boundary([&neighbor, &app], None, |x| x == 1250.0),
+            Ok(Some(1190.0))
+        );
+        // It says nothing of a bar that changed since, nor of an item it shows.
+        app.update(ExtrasRead::Absent, now);
+        app.forget_place();
+        app.update(unread, now);
+        assert_eq!(app.boundary, StatusBoundary::Unread);
+        app.update(ExtrasRead::Absent, now);
+        app.update(ExtrasRead::Incomplete(Some(900.0)), now);
+        assert_eq!(app.boundary, StatusBoundary::Partial(900.0));
+        // One that had items outside the bar gets no such credit.
+        app.update(ExtrasRead::Complete(Some(900.0)), now);
+        app.update(ExtrasRead::Complete(None), now);
+        app.update(ExtrasRead::Complete(None), now);
+        assert_eq!(app.boundary, StatusBoundary::Empty);
+        app.update(unread, now);
+        assert_eq!(app.boundary, StatusBoundary::Unread);
     }
 
     #[test]

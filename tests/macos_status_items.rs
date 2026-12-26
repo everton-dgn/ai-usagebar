@@ -1529,6 +1529,24 @@ fn main() {
     wait_for("the strip returns once the item rests", || {
         before(Some(end + 140.0), end + 40.0)
     });
+    // A host has three readings to answer in. Until then the strip stays put.
+    settle(Some(end + 100.0), end + 40.0);
+    let placed = panel.frame();
+    menu_space::EXTRAS_READABLE.set(false);
+    let mut release = park("worker found an app that does not answer");
+    for _ in 0..2 {
+        release = read_again(release);
+        assert!(panel.isVisible(), "a slow host flashed the strip");
+        assert_eq!(panel.frame(), placed, "a slow host moved the strip");
+    }
+    release.send(()).unwrap();
+    wait_for("the third unread sample in a row hides the strip", || {
+        !panel.isVisible()
+    });
+    menu_space::EXTRAS_READABLE.set(true);
+    wait_for("the strip returns once the host answers", || {
+        panel.frame() == placed && panel.isVisible()
+    });
     // For a few milliseconds after a move, the others still report the place
     // they left. Not even a refresh in between has the bar read that soon.
     let read_at_rest = |items: &mut status_items::ProviderItems, own, since| {

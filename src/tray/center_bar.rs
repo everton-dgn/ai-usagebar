@@ -48,12 +48,55 @@ struct Edges {
 
 enum EdgeReading {
     Measured(f64, Option<f64>),
-    ExtrasUnread {
-        left: f64,
-        known_start: Option<f64>,
-        clear: bool,
-    },
+    ExtrasUnread { left: f64, known_start: Option<f64> },
     Unavailable,
+}
+
+/// A strip that stays while some app does not say where its items are.
+#[derive(Clone, Copy)]
+struct Wait {
+    until: Instant,
+    /// Where the known items start, this app's own icon included.
+    start: Option<f64>,
+    /// The bar was seen free right before `start`, where the items of that app
+    /// would be.
+    clear: bool,
+}
+
+impl Wait {
+    /// The strip may stay for as long after the bar was seen free as after the
+    /// first missing answer. One that only stays because of an earlier probe
+    /// leaves once a later one fails.
+    fn after_probe(self, gap: &Gap) -> Self {
+        let until = gap.seen + SAMPLE_INTERVAL;
+        // One from before this wait began says nothing about it.
+        if self.start != Some(gap.start) || until < self.until {
+            return self;
+        }
+        Self {
+            until: match (gap.clear, self.clear) {
+                (true, _) => until,
+                (false, true) => gap.seen,
+                (false, false) => self.until,
+            },
+            clear: gap.clear,
+            ..self
+        }
+    }
+}
+
+struct Probe {
+    generation: u64,
+    owner: i32,
+    start: f64,
+    height: f64,
+}
+
+struct Gap {
+    generation: u64,
+    start: f64,
+    clear: bool,
+    seen: Instant,
 }
 
 struct Measurement {
@@ -81,9 +124,11 @@ struct Placement {
     icon: Cell<Option<f64>>,
     bar_changed: Cell<Option<Instant>>,
     edges: Cell<Option<(f64, Option<f64>)>>,
-    extras_retry_until: Cell<Option<Instant>>,
+    wait: Cell<Option<Wait>>,
     requests: Sender<Measurement>,
     replies: Receiver<Edges>,
+    probes: Sender<Probe>,
+    gaps: Receiver<Gap>,
     pending: Cell<bool>,
     last_request: Cell<Option<Instant>>,
     available: Cell<bool>,
@@ -157,18 +202,7 @@ impl CenterBar {
                     let reading = match (left, right) {
                         (Some(left), Some(Ok(right))) => EdgeReading::Measured(left, right),
                         (Some(left), Some(Err(UnreadStatusItems::Partial(known_start)))) => {
-                            EdgeReading::ExtrasUnread {
-                                left,
-                                known_start,
-                                clear: false,
-                            }
-                        }
-                        (Some(left), Some(Err(UnreadStatusItems::Clear(known_start)))) => {
-                            EdgeReading::ExtrasUnread {
-                                left,
-                                known_start: Some(known_start),
-                                clear: true,
-                            }
+                            EdgeReading::ExtrasUnread { left, known_start }
                         }
                         _ => EdgeReading::Unavailable,
                     };
@@ -178,6 +212,28 @@ impl CenterBar {
                     }
                 });
                 if results.send(edges).is_err() {
+                    break;
+                }
+            }
+        });
+        let (probes, wanted) = mpsc::channel::<Probe>();
+        let (seen_gaps, gaps) = mpsc::channel();
+        // WHY: a thread of its own. An app that hangs also holds up a probe over
+        // its item, and the answer that takes the strip away must not wait.
+        std::thread::spawn(move || {
+            while let Ok(probe) = wanted.recv() {
+                let probe = wanted.try_iter().last().unwrap_or(probe);
+                let seen = Instant::now();
+                let clear = objc2::rc::autoreleasepool(|_| {
+                    menu_space::clear_menu_gap(probe.owner, probe.start, probe.height)
+                });
+                let gap = Gap {
+                    generation: probe.generation,
+                    start: probe.start,
+                    clear,
+                    seen,
+                };
+                if seen_gaps.send(gap).is_err() {
                     break;
                 }
             }
@@ -195,9 +251,11 @@ impl CenterBar {
             icon: Cell::new(None),
             bar_changed: Cell::new(None),
             edges: Cell::new(None),
-            extras_retry_until: Cell::new(None),
+            wait: Cell::new(None),
             requests,
             replies,
+            probes,
+            gaps,
             pending: Cell::new(false),
             last_request: Cell::new(None),
             available: Cell::new(false),
@@ -353,7 +411,7 @@ impl Placement {
     fn invalidate(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.edges.set(None);
-        self.extras_retry_until.set(None);
+        self.wait.set(None);
         self.last_request.set(None);
         self.quick_retries.set(2);
     }
@@ -361,6 +419,13 @@ impl Placement {
     fn hide(&self) {
         if self.panel.isVisible() {
             self.panel.orderOut(None);
+        }
+    }
+
+    fn accept_gap(&self, gap: Gap) {
+        if gap.generation == self.generation.get() {
+            self.wait
+                .set(self.wait.get().map(|wait| wait.after_probe(&gap)));
         }
     }
 
@@ -372,24 +437,31 @@ impl Placement {
         match sample.reading {
             EdgeReading::Measured(left, right) => {
                 self.edges.set(Some((left, right)));
-                self.extras_retry_until.set(None);
+                self.wait.set(None);
                 self.quick_retries.set(0);
                 return;
             }
-            EdgeReading::ExtrasUnread {
-                left,
-                known_start,
-                clear,
-            } if self.panel.isVisible() && (clear || self.extras_retry_until.get().is_none()) => {
-                if let Some((previous_left, right)) = self.edges.get() {
-                    // Keep only the visible, still-fitting frame, during one prompt retry
-                    // or for as long as the bar is seen to be free next to it.
+            EdgeReading::ExtrasUnread { left, known_start } if self.panel.isVisible() => {
+                // Keep only the visible, still-fitting frame, during one prompt retry
+                // or for as long as the bar is seen to be free next to it.
+                let start = known_start.map(|x| self.icon.get().map_or(x, |own| own.min(x)));
+                let wait = match self.wait.get() {
+                    None => Some(Wait {
+                        until: now + SAMPLE_INTERVAL,
+                        start,
+                        clear: false,
+                    }),
+                    waiting => waiting.filter(|wait| wait.clear && wait.start == start),
+                };
+                if let Some(wait) = wait
+                    && let Some((previous_left, right)) = self.edges.get()
+                {
                     // A slow host cannot move the strip into unmeasured space.
                     let left = left.max(previous_left);
                     let right = right.into_iter().chain(known_start).reduce(f64::min);
                     if self.fits(left, right.unwrap_or(f64::INFINITY)) {
                         self.edges.set(Some((left, right)));
-                        self.extras_retry_until.set(Some(now + SAMPLE_INTERVAL));
+                        self.wait.set(Some(wait));
                         self.last_request.set(None);
                         return;
                     }
@@ -398,7 +470,7 @@ impl Placement {
             _ => {}
         }
         self.edges.set(None);
-        self.extras_retry_until.set(None);
+        self.wait.set(None);
         if self.panel.isVisible() {
             // The strip can be all that a probe of the gap found.
             self.hide();
@@ -526,16 +598,16 @@ impl Placement {
         }
         let sample = self.replies.try_recv().ok();
         let received = sample.is_some();
+        while let Ok(gap) = self.gaps.try_recv() {
+            self.accept_gap(gap);
+        }
         if let Some(sample) = sample {
             self.accept_sample(sample, now);
         }
-        let retry_expired = self
-            .extras_retry_until
-            .get()
-            .is_some_and(|until| now >= until);
+        let retry_expired = self.wait.get().is_some_and(|wait| now >= wait.until);
         if retry_expired {
             self.edges.set(None);
-            self.extras_retry_until.set(None);
+            self.wait.set(None);
             self.held.set(false);
         }
         let due = !self.pending.get()
@@ -577,6 +649,14 @@ impl Placement {
                     .is_ok(),
             );
             self.last_request.set(Some(Instant::now()));
+            if let Some(start) = self.wait.get().and_then(|wait| wait.start) {
+                let _ = self.probes.send(Probe {
+                    generation: self.generation.get(),
+                    owner,
+                    start,
+                    height: bar,
+                });
+            }
         }
         let Some((left, extras)) = self.edges.get() else {
             self.hide();
@@ -595,7 +675,7 @@ impl Placement {
         let right = right.min(frame.max().x);
         let housing = menu_space::camera_housing(&screen);
         let old = self.panel.frame();
-        let waiting_for_extras = self.extras_retry_until.get().is_some();
+        let waiting_for_extras = self.wait.get().is_some();
         let anchored = (self.held.get() || waiting_for_extras)
             && self.fits(left, right)
             && housing.is_none_or(|(from, to)| {
@@ -655,5 +735,47 @@ fn quits_another_app(notification: &NSNotification) -> bool {
     match (app_of(notification), menu_space::menu_owner()) {
         (Some(app), Some(owner)) => app.processIdentifier() != owner,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_strip_stays_as_long_as_the_last_probe_that_found_the_bar_free() {
+        let began = Instant::now();
+        let at = |ms| began + Duration::from_millis(ms);
+        let gap = |start, clear, ms| Gap {
+            generation: 0,
+            start,
+            clear,
+            seen: at(ms),
+        };
+        let first = Wait {
+            until: at(750),
+            start: Some(1200.0),
+            clear: false,
+        };
+        let state = |wait: Wait| (wait.until, wait.clear);
+
+        // The time counts from when the bar was seen, not from the answer.
+        let clear = first.after_probe(&gap(1200.0, true, 105));
+        assert_eq!(state(clear), (at(855), true));
+        // A strip that leaves with the next missing answer still waits for it.
+        let taken = first.after_probe(&gap(1200.0, false, 105));
+        assert_eq!(state(taken), (at(750), false));
+        let filled = clear.after_probe(&gap(1200.0, false, 300));
+        assert_eq!(state(filled), (at(300), false));
+        let again = clear.after_probe(&gap(1200.0, true, 300));
+        assert_eq!(state(again), (at(1050), true));
+
+        let later = Wait {
+            until: at(1750),
+            ..first
+        };
+        for stranger in [gap(1190.0, true, 1100), gap(1200.0, true, 900)] {
+            assert_eq!(state(later.after_probe(&stranger)), (at(1750), false));
+        }
     }
 }

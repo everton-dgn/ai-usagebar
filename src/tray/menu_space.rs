@@ -370,9 +370,6 @@ enum StatusBoundary {
 pub enum UnreadStatusItems {
     /// Some app did not say where its items are. The others start here.
     Partial(Option<f64>),
-    /// The same, but the bar is free right before the others, where the items
-    /// of that app would be.
-    Clear(f64),
     /// The bar does not look free right before the first known item, where the
     /// items of an app that went silent can be.
     Taken,
@@ -446,9 +443,10 @@ fn checked_status_boundary<'a>(
     }
 }
 
-/// The system-wide hit test sees status items in front of the owner's
-/// menu bar. Only the menu bar itself counts as unused background.
-fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
+/// Whether the bar is free right before `right`. The system-wide hit test sees
+/// status items in front of the owner's menu bar. Only the menu bar itself
+/// counts as unused background.
+pub fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
     // SAFETY: any pid is accepted; a gone process fails the attribute read.
     let app = unsafe { AXUIElement::new_application(owner) };
     // SAFETY: a plain setter on a live element.
@@ -701,15 +699,7 @@ impl StatusItems {
         self.apps.retain(|&pid, extras| {
             (extras.failures == 0 && !extras.refused) || bar.born(pid) == Some(extras.born)
         });
-        let clear_gap = |right| bar.clear_gap(right);
-        match checked_status_boundary(self.apps.values(), own_start, clear_gap) {
-            Err(UnreadStatusItems::Partial(Some(x)))
-                if clear_gap(own_start.map_or(x, |own| own.min(x))) =>
-            {
-                Err(UnreadStatusItems::Clear(x))
-            }
-            start => start,
-        }
+        checked_status_boundary(self.apps.values(), own_start, |right| bar.clear_gap(right))
     }
 }
 
@@ -1203,6 +1193,7 @@ mod tests {
         asked: RefCell<Vec<i32>>,
         listings: Cell<u8>,
         probed: Cell<Option<f64>>,
+        probes: Cell<u8>,
         taken: Cell<bool>,
     }
 
@@ -1252,6 +1243,7 @@ mod tests {
 
         fn clear_gap(&self, right: f64) -> bool {
             self.probed.set(Some(right));
+            self.probes.set(self.probes.get() + 1);
             !self.taken.get()
         }
     }
@@ -1381,38 +1373,24 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_that_misses_an_answer_looks_at_the_bar_itself() {
-        let neighbor = (1, ExtrasRead::Complete(Some(1250.0)));
-        // Whether it had no items before or some outside the bar, an app that
-        // does not answer now can show one, right before the others.
-        for before in [ExtrasRead::Absent, ExtrasRead::Complete(None)] {
-            let bar = FakeBar::default();
-            let mut items = StatusItems::default();
-            bar.apps.replace(vec![neighbor, (2, before)]);
-            assert_eq!(items.scan(&bar, 9, None), Ok(Some(1250.0)));
-            assert_eq!(bar.probed.get(), None);
-            bar.apps.borrow_mut()[1].1 = ExtrasRead::Incomplete(None);
-            bar.taken.set(true);
-            assert_eq!(
-                items.scan(&bar, 2, None),
-                Err(UnreadStatusItems::Partial(Some(1250.0)))
-            );
-            assert_eq!(bar.probed.get(), Some(1250.0));
-            bar.taken.set(false);
-            assert_eq!(
-                items.scan(&bar, 2, Some(1200.0)),
-                Err(UnreadStatusItems::Clear(1250.0))
-            );
-            assert_eq!(bar.probed.get(), Some(1200.0));
-        }
-        // Nothing tells where to look without an item that is known.
+    fn a_scan_probes_the_gap_once_and_only_for_an_app_that_went_silent() {
         let bar = FakeBar::default();
-        bar.apps.replace(vec![(2, ExtrasRead::Incomplete(None))]);
+        let mut items = StatusItems::default();
+        let late = ExtrasRead::Incomplete(None);
+        bar.apps
+            .replace(vec![(1, ExtrasRead::Complete(Some(1250.0))), (2, late)]);
+        let unread = Err(UnreadStatusItems::Partial(Some(1250.0)));
+        assert_eq!(items.scan(&bar, 9, Some(1200.0)), unread);
+        assert_eq!(bar.probes.get(), 0, "a probe can keep the scan waiting");
+        bar.apps.borrow_mut().push((3, ExtrasRead::Refused));
+        assert_eq!(items.scan(&bar, 9, Some(1200.0)), unread);
+        assert_eq!((bar.probes.get(), bar.probed.get()), (1, Some(1200.0)));
+        bar.taken.set(true);
         assert_eq!(
             StatusItems::default().scan(&bar, 9, Some(1200.0)),
-            Err(UnreadStatusItems::Partial(None))
+            Err(UnreadStatusItems::Taken)
         );
-        assert_eq!(bar.probed.get(), None);
+        assert_eq!(bar.probes.get(), 2);
     }
 
     #[test]
@@ -1509,7 +1487,7 @@ mod tests {
         items.select_display(1);
         assert_eq!(
             items.scan(&bar, 9, None),
-            Err(UnreadStatusItems::Clear(960.0))
+            Err(UnreadStatusItems::Partial(Some(960.0)))
         );
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(900.0)));
         assert_eq!(bar.probed.get(), Some(960.0));
@@ -1529,7 +1507,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(
                 items.scan(&bar, 9, None),
-                Err(UnreadStatusItems::Clear(940.0))
+                Err(UnreadStatusItems::Partial(Some(940.0)))
             );
         }
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(880.0)));

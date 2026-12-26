@@ -25,7 +25,7 @@ mod menu_bar {
     }
 }
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/tray/center_bar.rs"]
 mod center_bar;
 #[cfg(target_os = "macos")]
@@ -67,7 +67,7 @@ mod menu_space {
     pub static EXTRAS_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static OWN_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static EXTRAS_READABLE: Fixture<bool> = Fixture::new(true);
-    /// Whether the bar is free before the items of the apps that did answer.
+    /// Whether a probe finds the bar free.
     pub static GAP_CLEAR: Fixture<bool> = Fixture::new(false);
     pub static GAP_TAKEN: Fixture<bool> = Fixture::new(false);
     /// A camera housing in place of the one that the display may have.
@@ -139,22 +139,43 @@ mod menu_space {
     }
 
     use std::sync::mpsc::{self, Receiver, Sender};
-    static NEXT_READ: Mutex<Option<(Sender<()>, Receiver<()>)>> = Mutex::new(None);
+    struct Gate(Mutex<Option<(Sender<()>, Receiver<()>)>>);
+    impl Gate {
+        fn delay_one(&self) -> (Receiver<()>, Sender<()>) {
+            let (started, observed) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            *self.0.lock().unwrap() = Some((started, wait));
+            (observed, release)
+        }
+        fn pass(&self) {
+            let next = self.0.lock().unwrap().take();
+            if let Some((started, wait)) = next {
+                started.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap();
+            }
+        }
+    }
+    static NEXT_READ: Gate = Gate(Mutex::new(None));
+    static NEXT_PROBE: Gate = Gate(Mutex::new(None));
     pub fn delay_one_read() -> (Receiver<()>, Sender<()>) {
-        let (started, observed) = mpsc::channel();
-        let (release, wait) = mpsc::channel();
-        *NEXT_READ.lock().unwrap() = Some((started, wait));
-        (observed, release)
+        NEXT_READ.delay_one()
+    }
+    pub fn delay_one_probe() -> (Receiver<()>, Sender<()>) {
+        NEXT_PROBE.delay_one()
     }
     pub fn app_menu_end(_owner: i32, _bar_width: f64) -> Option<MenuEnd> {
         let end = MENU_END.get().filter(|_| trusted());
-        let next_read = NEXT_READ.lock().unwrap().take();
-        if let Some((started, wait)) = next_read {
-            started.send(()).unwrap();
-            wait.recv_timeout(std::time::Duration::from_secs(3))
-                .unwrap();
-        }
+        NEXT_READ.pass();
         end
+    }
+    /// When the last probe of the bar began, and where.
+    pub static LAST_PROBE: Fixture<Option<(Instant, f64)>> = Fixture::new(None);
+    pub fn clear_menu_gap(_owner: i32, right: f64, _height: f64) -> bool {
+        LAST_PROBE.set(Some((Instant::now(), right)));
+        let clear = GAP_CLEAR.get();
+        NEXT_PROBE.pass();
+        clear
     }
 
     #[derive(Default)]
@@ -177,10 +198,7 @@ mod menu_space {
             if EXTRAS_READABLE.get() {
                 return Ok(start);
             }
-            Err(match start.filter(|_| GAP_CLEAR.get()) {
-                Some(x) => UnreadStatusItems::Clear(x),
-                None => UnreadStatusItems::Partial(start),
-            })
+            Err(UnreadStatusItems::Partial(start))
         }
     }
 }
@@ -1539,29 +1557,85 @@ fn main() {
     // and past that only as long as the bar is seen to be free next to it.
     settle(Some(end + 100.0), end + 40.0);
     let placed = panel.frame();
-    for clear in [true, false] {
-        menu_space::GAP_CLEAR.set(clear);
-        menu_space::EXTRAS_READABLE.set(false);
-        let mut release = park("worker found an app that does not answer");
-        for _ in 0..if clear { 4 } else { 1 } {
-            release = read_again(release);
-            assert!(panel.isVisible(), "a slow host flashed the strip");
-            assert_eq!(panel.frame(), placed, "a slow host moved the strip");
-        }
-        menu_space::GAP_CLEAR.set(false);
-        if clear {
-            // This one was read before the bar filled up.
-            release = read_again(release);
-            assert!(panel.isVisible());
-        }
-        release = read_again(release);
-        assert!(!panel.isVisible(), "the strip can cover an item");
+    let answers_again = |release: std::sync::mpsc::Sender<()>| {
         menu_space::EXTRAS_READABLE.set(true);
+        menu_space::EXTRAS_START.set(Some(end + 40.0));
         release.send(()).unwrap();
         wait_for("the strip returns once the host answers", || {
             panel.frame() == placed && panel.isVisible()
         });
+    };
+    let probed_after = |since: std::time::Instant| {
+        wait_for("the bar is probed next to the first item", || {
+            menu_space::LAST_PROBE
+                .get()
+                .is_some_and(|(at, start)| at >= since && start == end + 40.0)
+        });
+        // By then the strip has heard what the probe found.
+        ticked();
+        ticked();
+    };
+    // A probe that says no, or nothing at all, does not keep the strip a moment
+    // longer than the second missing answer.
+    for hangs in [false, true] {
+        menu_space::EXTRAS_READABLE.set(false);
+        menu_space::GAP_CLEAR.set(hangs);
+        let probe = hangs.then(menu_space::delay_one_probe);
+        let began = std::time::Instant::now();
+        let release = park("worker found an app that does not answer");
+        let release = read_again(release);
+        probed_after(began);
+        assert!(panel.isVisible(), "a slow host flashed the strip");
+        assert_eq!(panel.frame(), placed, "a slow host moved the strip");
+        let release = read_again(release);
+        assert!(!panel.isVisible(), "the strip can cover an item");
+        if let Some((_, answer)) = probe {
+            answer.send(()).unwrap();
+        }
+        answers_again(release);
     }
+    // One that finds the bar free does, until a later one finds it taken, the
+    // known items move, or the last one is too old while a reading hangs.
+    for ends in ["taken", "moved", "old"] {
+        menu_space::EXTRAS_READABLE.set(false);
+        menu_space::GAP_CLEAR.set(true);
+        let mut release = park("worker found an app that does not answer");
+        for _ in 0..4 {
+            let asked = std::time::Instant::now();
+            release = read_again(release);
+            probed_after(asked);
+            assert!(panel.isVisible(), "a slow host flashed the strip");
+            assert_eq!(panel.frame(), placed, "a slow host moved the strip");
+        }
+        let (seen, _) = menu_space::LAST_PROBE.get().unwrap();
+        match ends {
+            "taken" => {
+                menu_space::GAP_CLEAR.set(false);
+                release = read_again(release);
+                let asked = std::time::Instant::now();
+                wait_for("the strip leaves once the bar fills up", || {
+                    !panel.isVisible()
+                });
+                assert!(asked.elapsed() < std::time::Duration::from_millis(500));
+            }
+            "moved" => {
+                menu_space::EXTRAS_START.set(Some(end + 30.0));
+                release = read_again(release);
+                assert!(panel.isVisible(), "this one was read before the move");
+                release = read_again(release);
+                assert!(!panel.isVisible(), "another gap was seen free");
+            }
+            _ => {
+                wait_for("the strip leaves with a reading that hangs", || {
+                    !panel.isVisible()
+                });
+                let stayed = seen.elapsed().as_secs_f64();
+                assert!((0.75..1.2).contains(&stayed), "it stayed {stayed} s");
+            }
+        }
+        answers_again(release);
+    }
+    menu_space::GAP_CLEAR.set(false);
     // For a few milliseconds after a move, the others still report the place
     // they left. Not even a refresh in between has the bar read that soon.
     let read_at_rest = |items: &mut status_items::ProviderItems, own, since| {
@@ -1744,7 +1818,9 @@ fn main() {
     // also be in already, for the rebuild to take it.
     let mut rebuilt = crowd.clone();
     rebuilt[3].id = "cursor".into();
-    for (open, unread) in [(true, false), (false, false), (true, true), (false, true)] {
+    let mut pause = std::time::Duration::from_millis(50);
+    let mut cases = vec![(false, true), (true, true), (false, false), (true, false)];
+    while let Some(&(open, unread)) = cases.last() {
         items.sync(&crowd, &crowd_tips, true, Some(chart_item.clone()));
         menu_space::EXTRAS_START.set(Some(left + widths[2]));
         wait_for("the first three fit", || shows(&items, 3));
@@ -1761,9 +1837,23 @@ fn main() {
             let release_unread = park("worker found an app that does not answer");
             menu_space::EXTRAS_READABLE.set(true);
             release_unread.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(pause);
         }
+        let retry = unread.then(menu_space::delay_one_read);
         items.sync(&rebuilt, &crowd_tips, true, Some(chart_item.clone()));
+        if let Some((asked, release)) = retry {
+            // Only the rebuild itself can have asked again: nothing else ran.
+            let taken = asked.recv_timeout(pause).is_ok();
+            release.send(()).unwrap();
+            if !taken {
+                wait_for_read("the answer came after the rebuild", asked);
+                pause *= 2;
+                assert!(pause.as_secs() < 2, "no rebuild took the answer");
+                items.highlight(None);
+                continue;
+            }
+        }
+        cases.pop();
         assert!(panel.isVisible(), "a rebuild hid the strip");
         NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.3));
         assert!(shows(&items, 3), "a rebuild brought back what did not fit");

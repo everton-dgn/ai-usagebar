@@ -70,6 +70,8 @@ mod menu_space {
     /// Whether a probe finds the bar free.
     pub static GAP_CLEAR: Fixture<bool> = Fixture::new(false);
     pub static GAP_TAKEN: Fixture<bool> = Fixture::new(false);
+    /// Whether a whole answer rests on the scan's own look at a free bar.
+    pub static RESTS_ON_GAP: Fixture<bool> = Fixture::new(false);
     /// A camera housing in place of the one that the display may have.
     pub static HOUSING: Fixture<Option<(f64, f64)>> = Fixture::new(None);
     /// The strip looks at the state of the bar once per tick, and nowhere else.
@@ -179,8 +181,11 @@ mod menu_space {
     }
 
     #[derive(Default)]
-    pub struct StatusItems {}
+    pub struct StatusItems(Option<Instant>);
     impl StatusItems {
+        pub fn seen_free(&self) -> Option<Instant> {
+            self.0
+        }
         pub fn start(
             &mut self,
             display_epoch: u64,
@@ -190,6 +195,7 @@ mod menu_space {
             own_start: Option<f64>,
         ) -> Result<Option<f64>, UnreadStatusItems> {
             LAST_SCAN.set(Some((Instant::now(), display_epoch)));
+            self.0 = RESTS_ON_GAP.get().then(Instant::now);
             OWN_START.set(own_start);
             if GAP_TAKEN.get() {
                 return Err(UnreadStatusItems::Taken);
@@ -1634,6 +1640,56 @@ fn main() {
             }
         }
         answers_again(release);
+    }
+    // A probe that found the bar taken ends a reading that rests on an earlier
+    // look at it, however the two answers arrive. One where every app said
+    // where its items are stands.
+    for (rests, first) in [
+        (true, "probe"),
+        (true, "both"),
+        (true, "reading"),
+        (false, "probe"),
+        (false, "reading"),
+    ] {
+        let case = format!("rests on the gap: {rests}, first: {first}");
+        menu_space::EXTRAS_READABLE.set(false);
+        menu_space::GAP_CLEAR.set(true);
+        let mut release = park("worker found an app that does not answer");
+        let asked = std::time::Instant::now();
+        release = read_again(release);
+        probed_after(asked);
+        menu_space::EXTRAS_READABLE.set(true);
+        menu_space::RESTS_ON_GAP.set(rests);
+        menu_space::GAP_CLEAR.set(false);
+        let (probing, answer) = menu_space::delay_one_probe();
+        release = read_again(release);
+        wait_for_read("the bar is probed once more", probing);
+        assert!(panel.isVisible(), "{case}");
+        let arrive = || std::thread::sleep(std::time::Duration::from_millis(30));
+        if first == "reading" {
+            release.send(()).unwrap();
+            arrive();
+            ticked();
+            assert!(panel.isVisible(), "{case}");
+            answer.send(()).unwrap();
+            arrive();
+            ticked();
+        } else {
+            answer.send(()).unwrap();
+            arrive();
+            if first == "probe" {
+                ticked();
+                assert!(!panel.isVisible(), "{case}");
+            }
+            release.send(()).unwrap();
+            arrive();
+            ticked();
+        }
+        assert_eq!(panel.isVisible(), !rests, "{case}");
+        wait_for("the strip returns with a later look at the bar", || {
+            panel.frame() == placed && panel.isVisible()
+        });
+        menu_space::RESTS_ON_GAP.set(false);
     }
     menu_space::GAP_CLEAR.set(false);
     // For a few milliseconds after a move, the others still report the place

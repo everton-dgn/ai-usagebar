@@ -451,18 +451,18 @@ pub struct SeenFree {
 }
 
 impl SeenFree {
-    /// Whether this look stands once a probe right before `start` found the bar
-    /// taken at the moment `at`. It does after a probe that reached the item
-    /// that this look already knew.
-    pub fn outlasts(&self, start: f64, at: Instant) -> bool {
-        self.at >= at || start - PROBE_STEP >= self.start
+    /// Whether this look stands once a probe found the bar taken from `x` on at
+    /// the moment `at`. It does when that is no more than it already knew.
+    pub fn outlasts(&self, x: f64, at: Instant) -> bool {
+        self.at >= at || x >= self.start
     }
 }
 
-/// Whether the bar is free right before `right`. The system-wide hit test sees
-/// status items in front of the owner's menu bar. Only the menu bar itself
-/// counts as unused background.
-pub fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
+/// Where the bar is taken right before `right`: the leftmost point that shows an
+/// item, or infinitely far left when the bar says nothing. `None` when it is
+/// free. The system-wide hit test sees status items in front of the owner's menu
+/// bar. Only the menu bar itself counts as unused background.
+pub fn taken_before(owner: i32, right: f64, height: f64) -> Option<f64> {
     // SAFETY: any pid is accepted; a gone process fails the attribute read.
     let app = unsafe { AXUIElement::new_application(owner) };
     // SAFETY: a plain setter on a live element.
@@ -471,7 +471,7 @@ pub fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
         .ok()
         .and_then(|value| value.downcast::<AXUIElement>().ok())
     else {
-        return false;
+        return Some(f64::NEG_INFINITY);
     };
     // SAFETY: the system-wide element takes no arguments.
     let system = unsafe { AXUIElement::new_system_wide() };
@@ -480,7 +480,8 @@ pub fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
     // elements this module reads all carry their own.
     // SAFETY: a plain setter on a live element.
     unsafe { system.set_messaging_timeout(MENUS_TIMEOUT) };
-    (1..=PROBE_COUNT).all(|i| {
+    let mut taken = None;
+    for i in 1..=PROBE_COUNT {
         let x = right - PROBE_STEP * f64::from(i);
         let mut hit: *const AXUIElement = std::ptr::null();
         // SAFETY: hit is a valid out-pointer for a +1 reference.
@@ -492,14 +493,20 @@ pub fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
             )
         };
         if error != AXError::Success {
-            return false;
+            // An app that hangs has its item here, and would hold up every other
+            // point of that item too.
+            return Some(x);
         }
-        NonNull::new(hit.cast_mut()).is_some_and(|ptr| {
+        let free = NonNull::new(hit.cast_mut()).is_some_and(|ptr| {
             // SAFETY: on success we own the returned reference.
             let hit = unsafe { CFRetained::from_raw(ptr) };
             hit == bar
-        })
-    })
+        });
+        if !free {
+            taken = Some(x);
+        }
+    }
+    taken
 }
 
 impl AppExtras {
@@ -634,7 +641,7 @@ impl Bar for MenuBar {
     }
 
     fn clear_gap(&self, right: f64) -> bool {
-        clear_menu_gap(self.owner, right, self.height)
+        taken_before(self.owner, right, self.height).is_none()
     }
 }
 
@@ -1223,6 +1230,8 @@ mod tests {
         asked: RefCell<Vec<i32>>,
         listings: Cell<u8>,
         probed: Cell<Option<f64>>,
+        /// When the last look at the bar began.
+        looked: Cell<Option<Instant>>,
         probes: Cell<u8>,
         taken: Cell<bool>,
     }
@@ -1272,6 +1281,7 @@ mod tests {
         }
 
         fn clear_gap(&self, right: f64) -> bool {
+            self.looked.set(Some(Instant::now()));
             self.probed.set(Some(right));
             self.probes.set(self.probes.get() + 1);
             !self.taken.get()
@@ -1400,7 +1410,9 @@ mod tests {
         assert_eq!(items.scan(&bar, 9, Some(1656.0)), Ok(Some(1596.0)));
         assert_eq!(bar.probed.get(), Some(1656.0));
         let first = items.seen_free().expect("the answer rests on a probe");
-        assert!(first.start == 1656.0 && (began..=Instant::now()).contains(&first.at));
+        // From before the look: the bar can fill up while it goes on.
+        let looked = bar.looked.get().unwrap();
+        assert!(first.start == 1656.0 && (began..=looked).contains(&first.at));
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(1630.0)));
         assert_eq!(bar.probed.get(), Some(1690.0));
         let second = items.seen_free().expect("so does the next one");
@@ -1423,26 +1435,22 @@ mod tests {
     }
 
     #[test]
-    fn a_free_bar_outlasts_a_probe_that_reached_the_item_it_was_seen_next_to() {
+    fn a_free_bar_outlasts_a_probe_that_found_the_item_it_was_seen_next_to() {
         let began = Instant::now();
         let at = |ms| began + Duration::from_millis(ms);
         let look = SeenFree {
             start: 1180.0,
             at: at(10),
         };
-        for start in [1170.0, 1180.0, 1191.0, 1192.0, 1250.0] {
-            assert!(look.outlasts(start, at(10)), "an earlier probe at {start}");
-        }
-        // The same gap, others that overlap it, and one past the item.
-        for (start, outlasts) in [
-            (1100.0, false),
-            (1150.0, false),
-            (1180.0, false),
-            (1191.0, false),
-            (1192.0, true),
-            (1250.0, true),
+        for (x, outlasts) in [
+            (f64::NEG_INFINITY, false),
+            (1168.0, false),
+            (1179.0, false),
+            (1180.0, true),
+            (1238.0, true),
         ] {
-            assert_eq!(look.outlasts(start, at(50)), outlasts, "{start}");
+            assert!(look.outlasts(x, at(10)), "an earlier probe at {x}");
+            assert_eq!(look.outlasts(x, at(50)), outlasts, "{x}");
         }
     }
 

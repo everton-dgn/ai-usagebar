@@ -24,7 +24,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use super::menu_space::{self, UnreadStatusItems};
+use super::menu_space::{self, SeenFree, UnreadStatusItems};
 
 /// The centered row's gap between two accounts, and around a rule.
 pub(super) const CENTER_ACCOUNT_GAP: f64 = 20.0;
@@ -51,18 +51,9 @@ struct Edges {
 struct Bounds {
     left: f64,
     right: Option<f64>,
-    /// When the bar was seen free, if `right` rests on that because some app
-    /// did not say where its items are.
-    seen_free: Option<Instant>,
-}
-
-impl Bounds {
-    /// Whether these still count after a probe that found the bar taken.
-    fn outlast(&self, taken: Option<Instant>) -> bool {
-        self.seen_free
-            .zip(taken)
-            .is_none_or(|(free, taken)| free >= taken)
-    }
+    /// The look at a free bar that `right` rests on, if some app did not say
+    /// where its items are.
+    seen_free: Option<SeenFree>,
 }
 
 enum EdgeReading {
@@ -145,8 +136,9 @@ struct Placement {
     icon: Cell<Option<f64>>,
     bar_changed: Cell<Option<Instant>>,
     edges: Cell<Option<Bounds>>,
-    /// When a probe last found the bar taken.
-    taken: Cell<Option<Instant>>,
+    /// Where and when probes found the bar taken since the last reading arrived.
+    /// The next one can rest on a look from before any of them.
+    taken: RefCell<Vec<(f64, Instant)>>,
     wait: Cell<Option<Wait>>,
     requests: Sender<Measurement>,
     replies: Receiver<Edges>,
@@ -279,7 +271,7 @@ impl CenterBar {
             icon: Cell::new(None),
             bar_changed: Cell::new(None),
             edges: Cell::new(None),
-            taken: Cell::new(None),
+            taken: RefCell::default(),
             wait: Cell::new(None),
             requests,
             replies,
@@ -441,7 +433,7 @@ impl Placement {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.edges.set(None);
         self.wait.set(None);
-        self.taken.set(None);
+        self.taken.borrow_mut().clear();
         self.last_request.set(None);
         self.quick_retries.set(2);
     }
@@ -456,28 +448,32 @@ impl Placement {
     fn lose_edges(&self, now: Instant) {
         self.edges.set(None);
         self.wait.set(None);
+        self.last_request.set(None);
         if self.panel.isVisible() {
             // The strip can be all that a probe of the gap found.
             self.hide();
-            self.held.set(false);
             self.bar_changed.set(Some(now));
-            self.last_request.set(None);
         }
     }
 
-    fn accept_gap(&self, gap: Gap, now: Instant) {
+    fn accept_gap(&self, gap: Gap) {
         if gap.generation != self.generation.get() {
             return;
         }
         self.wait
             .set(self.wait.get().map(|wait| wait.after_probe(&gap)));
         if !gap.clear {
-            self.taken.set(Some(gap.seen));
-            let edges = self.edges.get();
-            if edges.is_some_and(|edges| !edges.outlast(self.taken.get())) {
-                self.lose_edges(now);
-            }
+            self.taken.borrow_mut().push((gap.start, gap.seen));
         }
+    }
+
+    /// Whether a probe found the bar taken since `edges` saw it free there.
+    fn are_taken(&self, edges: Bounds) -> bool {
+        let taken = self.taken.borrow();
+        edges.seen_free.is_some_and(|free| {
+            let mut looks = taken.iter();
+            looks.any(|&(start, at)| !free.outlasts(start, at))
+        })
     }
 
     fn accept_sample(&self, sample: Edges, now: Instant) {
@@ -486,7 +482,7 @@ impl Placement {
             return;
         }
         match sample.reading {
-            EdgeReading::Measured(edges) if edges.outlast(self.taken.get()) => {
+            EdgeReading::Measured(edges) => {
                 self.edges.set(Some(edges));
                 self.wait.set(None);
                 self.quick_retries.set(0);
@@ -521,6 +517,7 @@ impl Placement {
             _ => {}
         }
         if self.panel.isVisible() {
+            self.held.set(false);
             self.lose_edges(now);
             return;
         }
@@ -648,20 +645,29 @@ impl Placement {
         let sample = self.replies.try_recv().ok();
         let received = sample.is_some();
         while let Ok(gap) = self.gaps.try_recv() {
-            self.accept_gap(gap, now);
+            self.accept_gap(gap);
         }
         if let Some(sample) = sample {
             self.accept_sample(sample, now);
         }
+        // Only now: a sample can replace the edges that a probe ended.
+        if self.edges.get().is_some_and(|edges| self.are_taken(edges)) {
+            self.lose_edges(now);
+        }
         // Later than `now`: a probe can have ended in between.
-        let retry_expired = self
-            .wait
-            .get()
-            .is_some_and(|wait| Instant::now() >= wait.until);
-        if retry_expired {
+        let expired = self.wait.get().filter(|wait| Instant::now() >= wait.until);
+        if let Some(wait) = expired {
             self.edges.set(None);
             self.wait.set(None);
-            self.held.set(false);
+            // Under an open provider, a strip that a probe took away returns to
+            // its place if it still fits. Laid out anew, it could cover the item
+            // that the probe found and the next reading does not know yet.
+            if self.taken.borrow().iter().all(|&(_, at)| at < wait.until) {
+                self.held.set(false);
+            }
+        }
+        if received {
+            self.taken.borrow_mut().clear();
         }
         let due = !self.pending.get()
             && self
@@ -672,7 +678,7 @@ impl Placement {
                 .last_request
                 .get()
                 .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL);
-        let changed = force_layout || layout_changed || icon_moved || received || retry_expired;
+        let changed = force_layout || layout_changed || icon_moved || received || expired.is_some();
         if !changed && (!available || !due) {
             return;
         }
@@ -835,24 +841,5 @@ mod tests {
         for stranger in [gap(1190.0, true, 1100), gap(1200.0, true, 900)] {
             assert_eq!(state(later.after_probe(&stranger)), (at(1750), false));
         }
-    }
-
-    #[test]
-    fn a_taken_bar_ends_what_rests_on_an_earlier_look_at_it() {
-        let began = Instant::now();
-        let at = |ms| began + Duration::from_millis(ms);
-        let outlast = |seen_free, taken| {
-            let bounds = Bounds {
-                left: 100.0,
-                right: Some(1190.0),
-                seen_free,
-            };
-            bounds.outlast(taken)
-        };
-        assert!(outlast(Some(at(10)), None));
-        assert!(!outlast(Some(at(10)), Some(at(50))));
-        assert!(outlast(Some(at(60)), Some(at(50))));
-        // Every app said where its items are.
-        assert!(outlast(None, Some(at(50))));
     }
 }

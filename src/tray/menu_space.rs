@@ -443,6 +443,22 @@ fn checked_status_boundary<'a>(
     }
 }
 
+/// A look at the bar that found it free right before the item at `start`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeenFree {
+    pub start: f64,
+    pub at: Instant,
+}
+
+impl SeenFree {
+    /// Whether this look stands once a probe right before `start` found the bar
+    /// taken at the moment `at`. It does after a probe that reached the item
+    /// that this look already knew.
+    pub fn outlasts(&self, start: f64, at: Instant) -> bool {
+        self.at >= at || start - PROBE_STEP >= self.start
+    }
+}
+
 /// Whether the bar is free right before `right`. The system-wide hit test sees
 /// status items in front of the owner's menu bar. Only the menu bar itself
 /// counts as unused background.
@@ -627,13 +643,13 @@ pub struct StatusItems {
     apps: HashMap<i32, AppExtras>,
     display_epoch: u64,
     menu_owner: Option<i32>,
-    seen_free: Option<Instant>,
+    seen_free: Option<SeenFree>,
 }
 
 impl StatusItems {
-    /// When the last scan began to look for a free bar, if it had to because
-    /// some app did not say where its items are.
-    pub fn seen_free(&self) -> Option<Instant> {
+    /// The look at a free bar that the last scan rests on, if some app did not
+    /// say where its items are.
+    pub fn seen_free(&self) -> Option<SeenFree> {
         self.seen_free
     }
 
@@ -707,9 +723,12 @@ impl StatusItems {
             (extras.failures == 0 && !extras.refused) || bar.born(pid) == Some(extras.born)
         });
         self.seen_free = None;
-        checked_status_boundary(self.apps.values(), own_start, |right| {
-            self.seen_free = Some(Instant::now());
-            bar.clear_gap(right)
+        checked_status_boundary(self.apps.values(), own_start, |start| {
+            // From before the look: the bar can fill up while it goes on.
+            let at = Instant::now();
+            let clear = bar.clear_gap(start);
+            self.seen_free = clear.then_some(SeenFree { start, at });
+            clear
         })
     }
 }
@@ -1377,10 +1396,54 @@ mod tests {
             (2, ExtrasRead::Refused),
         ]);
         let mut items = StatusItems::default();
+        let began = Instant::now();
         assert_eq!(items.scan(&bar, 9, Some(1656.0)), Ok(Some(1596.0)));
         assert_eq!(bar.probed.get(), Some(1656.0));
+        let first = items.seen_free().expect("the answer rests on a probe");
+        assert!(first.start == 1656.0 && (began..=Instant::now()).contains(&first.at));
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(1630.0)));
         assert_eq!(bar.probed.get(), Some(1690.0));
+        let second = items.seen_free().expect("so does the next one");
+        assert!(second.start == 1690.0 && second.at >= first.at);
+
+        // Neither a taken bar nor an answer from every app rests on one.
+        bar.taken.set(true);
+        assert_eq!(items.scan(&bar, 9, None), Err(UnreadStatusItems::Taken));
+        assert_eq!(items.seen_free(), None);
+        bar.taken.set(false);
+        items.scan(&bar, 9, None).unwrap();
+        assert!(items.seen_free().is_some());
+        bar.apps.borrow_mut()[1].1 = ExtrasRead::Absent;
+        items
+            .apps
+            .values_mut()
+            .for_each(|app| app.retry_after = None);
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(1690.0)));
+        assert_eq!(items.seen_free(), None);
+    }
+
+    #[test]
+    fn a_free_bar_outlasts_a_probe_that_reached_the_item_it_was_seen_next_to() {
+        let began = Instant::now();
+        let at = |ms| began + Duration::from_millis(ms);
+        let look = SeenFree {
+            start: 1180.0,
+            at: at(10),
+        };
+        for start in [1170.0, 1180.0, 1191.0, 1192.0, 1250.0] {
+            assert!(look.outlasts(start, at(10)), "an earlier probe at {start}");
+        }
+        // The same gap, others that overlap it, and one past the item.
+        for (start, outlasts) in [
+            (1100.0, false),
+            (1150.0, false),
+            (1180.0, false),
+            (1191.0, false),
+            (1192.0, true),
+            (1250.0, true),
+        ] {
+            assert_eq!(look.outlasts(start, at(50)), outlasts, "{start}");
+        }
     }
 
     #[test]

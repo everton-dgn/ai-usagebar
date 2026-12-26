@@ -38,7 +38,8 @@ mod native_menu_space;
 #[cfg(target_os = "macos")]
 mod menu_space {
     pub(crate) use super::native_menu_space::{
-        MenuEnd, UnreadStatusItems, accessibility_prompt, centered_x, free_span, stable_menu_end,
+        MenuEnd, SeenFree, UnreadStatusItems, accessibility_prompt, centered_x, free_span,
+        stable_menu_end,
     };
     use objc2_foundation::MainThreadMarker;
     use std::{
@@ -70,8 +71,9 @@ mod menu_space {
     /// Whether a probe finds the bar free.
     pub static GAP_CLEAR: Fixture<bool> = Fixture::new(false);
     pub static GAP_TAKEN: Fixture<bool> = Fixture::new(false);
-    /// Whether a whole answer rests on the scan's own look at a free bar.
-    pub static RESTS_ON_GAP: Fixture<bool> = Fixture::new(false);
+    /// The item next to which the scan's own look found a free bar, if a whole
+    /// answer rests on one.
+    pub static RESTS_ON_GAP: Fixture<Option<f64>> = Fixture::new(None);
     /// A camera housing in place of the one that the display may have.
     pub static HOUSING: Fixture<Option<(f64, f64)>> = Fixture::new(None);
     /// The strip looks at the state of the bar once per tick, and nowhere else.
@@ -141,25 +143,70 @@ mod menu_space {
     }
 
     use std::sync::mpsc::{self, Receiver, Sender};
-    struct Gate(Mutex<Option<(Sender<()>, Receiver<()>)>>);
+    struct Gate {
+        next: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+        /// The worker that was let go last.
+        passed: Fixture<Option<libc::mach_port_t>>,
+    }
     impl Gate {
+        const fn new() -> Self {
+            Self {
+                next: Mutex::new(None),
+                passed: Fixture::new(None),
+            }
+        }
         fn delay_one(&self) -> (Receiver<()>, Sender<()>) {
             let (started, observed) = mpsc::channel();
             let (release, wait) = mpsc::channel();
-            *self.0.lock().unwrap() = Some((started, wait));
+            *self.next.lock().unwrap() = Some((started, wait));
             (observed, release)
         }
         fn pass(&self) {
-            let next = self.0.lock().unwrap().take();
+            let next = self.next.lock().unwrap().take();
             if let Some((started, wait)) = next {
+                self.passed.set(None);
                 started.send(()).unwrap();
                 wait.recv_timeout(std::time::Duration::from_secs(3))
                     .unwrap();
+                // SAFETY: both only name the calling thread.
+                let worker = unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) };
+                self.passed.set(Some(worker));
+            }
+        }
+        /// Blocks this thread, and with it every tick, until the worker that was
+        /// let go has sent its answer: it sleeps again only to wait for a job.
+        fn wait_for_answer(&self) {
+            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            while !self.passed.get().is_some_and(asleep) {
+                assert!(Instant::now() < deadline, "the worker did not answer");
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
     }
-    static NEXT_READ: Gate = Gate(Mutex::new(None));
-    static NEXT_PROBE: Gate = Gate(Mutex::new(None));
+    fn asleep(thread: libc::mach_port_t) -> bool {
+        let mut info = std::mem::MaybeUninit::<libc::thread_basic_info>::zeroed();
+        let mut count = libc::THREAD_BASIC_INFO_COUNT;
+        // SAFETY: `info` has room for the `count` words of this flavor.
+        let result = unsafe {
+            libc::thread_info(
+                thread,
+                libc::THREAD_BASIC_INFO as _,
+                info.as_mut_ptr().cast(),
+                &mut count,
+            )
+        };
+        assert_eq!(result, libc::KERN_SUCCESS);
+        // SAFETY: the call succeeded, and zeroes are a valid value too.
+        unsafe { info.assume_init() }.run_state == libc::TH_STATE_WAITING
+    }
+    static NEXT_READ: Gate = Gate::new();
+    static NEXT_PROBE: Gate = Gate::new();
+    pub fn wait_for_the_reading() {
+        NEXT_READ.wait_for_answer();
+    }
+    pub fn wait_for_the_probe() {
+        NEXT_PROBE.wait_for_answer();
+    }
     pub fn delay_one_read() -> (Receiver<()>, Sender<()>) {
         NEXT_READ.delay_one()
     }
@@ -181,9 +228,9 @@ mod menu_space {
     }
 
     #[derive(Default)]
-    pub struct StatusItems(Option<Instant>);
+    pub struct StatusItems(Option<SeenFree>);
     impl StatusItems {
-        pub fn seen_free(&self) -> Option<Instant> {
+        pub fn seen_free(&self) -> Option<SeenFree> {
             self.0
         }
         pub fn start(
@@ -195,7 +242,8 @@ mod menu_space {
             own_start: Option<f64>,
         ) -> Result<Option<f64>, UnreadStatusItems> {
             LAST_SCAN.set(Some((Instant::now(), display_epoch)));
-            self.0 = RESTS_ON_GAP.get().then(Instant::now);
+            let at = Instant::now();
+            self.0 = RESTS_ON_GAP.get().map(|start| SeenFree { start, at });
             OWN_START.set(own_start);
             if GAP_TAKEN.get() {
                 return Err(UnreadStatusItems::Taken);
@@ -1642,55 +1690,101 @@ fn main() {
         answers_again(release);
     }
     // A probe that found the bar taken ends a reading that rests on an earlier
-    // look at it, however the two answers arrive. One where every app said
-    // where its items are stands.
-    for (rests, first) in [
-        (true, "probe"),
-        (true, "both"),
-        (true, "reading"),
-        (false, "probe"),
-        (false, "reading"),
+    // look at the same gap, however the two answers arrive. A reading stands
+    // when that look was next to an item that the probe reached, or when every
+    // app said where its items are. Under an open provider the strip stays in
+    // its place, or returns to it, also when the reading left room to move and
+    // to show more.
+    let (same, reached, whole_answer) = (Some(40.0), Some(28.0), None);
+    for (rests, open, room, orders) in [
+        (same, false, 40.0, &["probe", "both", "reading"][..]),
+        (same, true, 40.0, &["both", "reading"]),
+        (reached, false, 40.0, &["both", "reading"]),
+        (reached, true, 40.0, &["probe", "both"]),
+        (whole_answer, false, 40.0, &["probe", "reading"]),
+        (whole_answer, true, 40.0, &["probe", "both", "reading"]),
+        (whole_answer, true, -20.0, &["probe", "both", "reading"]),
     ] {
-        let case = format!("rests on the gap: {rests}, first: {first}");
-        menu_space::EXTRAS_READABLE.set(false);
-        menu_space::GAP_CLEAR.set(true);
-        let mut release = park("worker found an app that does not answer");
-        let asked = std::time::Instant::now();
-        release = read_again(release);
-        probed_after(asked);
-        menu_space::EXTRAS_READABLE.set(true);
-        menu_space::RESTS_ON_GAP.set(rests);
-        menu_space::GAP_CLEAR.set(false);
-        let (probing, answer) = menu_space::delay_one_probe();
-        release = read_again(release);
-        wait_for_read("the bar is probed once more", probing);
-        assert!(panel.isVisible(), "{case}");
-        let arrive = || std::thread::sleep(std::time::Duration::from_millis(30));
-        if first == "reading" {
-            release.send(()).unwrap();
-            arrive();
-            ticked();
-            assert!(panel.isVisible(), "{case}");
-            answer.send(()).unwrap();
-            arrive();
-            ticked();
-        } else {
-            answer.send(()).unwrap();
-            arrive();
-            if first == "probe" {
-                ticked();
-                assert!(!panel.isVisible(), "{case}");
-            }
-            release.send(()).unwrap();
-            arrive();
-            ticked();
+        let stands = rests != same;
+        let mut placed = placed;
+        if room < 0.0 {
+            menu_space::EXTRAS_START.set(Some(end + room));
+            wait_for("the strip shows what fits", || {
+                panel.isVisible() && !whole() && between(left, end + room)
+            });
+            placed = panel.frame();
         }
-        assert_eq!(panel.isVisible(), !rests, "{case}");
-        wait_for("the strip returns with a later look at the bar", || {
-            panel.frame() == placed && panel.isVisible()
-        });
-        menu_space::RESTS_ON_GAP.set(false);
+        for &first in orders {
+            let case = format!("{rests:?}, open: {open}, room: {room}, first: {first}");
+            let in_place = || panel.isVisible() && panel.frame() == placed;
+            wait_for(&format!("the strip rests: {case}"), in_place);
+            items.highlight(open.then_some(0));
+            menu_space::EXTRAS_READABLE.set(false);
+            menu_space::GAP_CLEAR.set(true);
+            let release = park("worker found an app that does not answer");
+            let asked = std::time::Instant::now();
+            let release = read_again(release);
+            wait_for("the bar is probed next to the first item", || {
+                let probe = menu_space::LAST_PROBE.get();
+                probe.is_some_and(|(at, start)| at >= asked && start == end + room)
+            });
+            ticked();
+            ticked();
+            menu_space::EXTRAS_READABLE.set(true);
+            menu_space::RESTS_ON_GAP.set(rests.map(|x| end + x));
+            if open {
+                menu_space::EXTRAS_START.set(Some(end + 80.0));
+            }
+            menu_space::GAP_CLEAR.set(false);
+            let (probing, answer) = menu_space::delay_one_probe();
+            let release = read_again(release);
+            wait_for_read("the bar is probed once more", probing);
+            assert!(in_place(), "{case}");
+            // The next reading only begins once this one was taken in, and
+            // changes nothing until it is let go.
+            let (taken_in, next) = menu_space::delay_one_read();
+            match first {
+                "probe" => {
+                    answer.send(()).unwrap();
+                    wait_for(&format!("the strip leaves: {case}"), || !panel.isVisible());
+                    release.send(()).unwrap();
+                    wait_for_read("the reading is taken in", taken_in);
+                }
+                "both" => {
+                    answer.send(()).unwrap();
+                    menu_space::wait_for_the_probe();
+                    release.send(()).unwrap();
+                    menu_space::wait_for_the_reading();
+                    ticked();
+                    assert_eq!(in_place(), stands, "{case}");
+                    wait_for_read("the reading is taken in", taken_in);
+                }
+                _ => {
+                    release.send(()).unwrap();
+                    wait_for_read("the reading is taken in", taken_in);
+                    assert!(in_place(), "{case}");
+                    answer.send(()).unwrap();
+                    if stands {
+                        menu_space::wait_for_the_probe();
+                        ticked();
+                    } else {
+                        wait_for(&format!("the strip leaves: {case}"), || !panel.isVisible());
+                    }
+                }
+            }
+            assert_eq!(panel.isVisible(), stands, "{case}");
+            assert_eq!(in_place(), stands, "{case}");
+            menu_space::RESTS_ON_GAP.set(None);
+            next.send(()).unwrap();
+            wait_for(&format!("the strip returns to its place: {case}"), in_place);
+            menu_space::EXTRAS_START.set(Some(end + room));
+            items.highlight(None);
+        }
     }
+    menu_space::EXTRAS_START.set(Some(end + 40.0));
+    wait_for("the strip has its room again", || {
+        panel.isVisible() && panel.frame() == placed
+    });
     menu_space::GAP_CLEAR.set(false);
     // For a few milliseconds after a move, the others still report the place
     // they left. Not even a refresh in between has the bar read that soon.

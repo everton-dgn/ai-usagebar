@@ -6,11 +6,11 @@ use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
-    NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSColor,
-    NSLayoutAttribute, NSPanel, NSRunningApplication, NSScreen, NSStackView, NSStatusBar,
-    NSStatusItem, NSStatusWindowLevel, NSUserInterfaceLayoutOrientation,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
-    NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
+    NSApplicationDidChangeScreenParametersNotification, NSBackingStoreType, NSButton, NSColor,
+    NSLayoutAttribute, NSPanel, NSRunningApplication, NSScreen, NSStackView,
+    NSStackViewSpacingUseDefault, NSStatusBar, NSStatusItem, NSStatusWindowLevel,
+    NSUserInterfaceLayoutOrientation, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification, NSWorkspaceApplicationKey,
     NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidTerminateApplicationNotification,
     NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
 };
@@ -66,6 +66,8 @@ struct Placement {
     stack: Retained<NSStackView>,
     chart: RefCell<Option<Retained<NSStatusItem>>>,
     held: Cell<bool>,
+    /// How many providers the panel was last laid out for, first to last.
+    shown: Cell<usize>,
     generation: Cell<u64>,
     display_epoch: Cell<u64>,
     menu_owner: Cell<Option<i32>>,
@@ -168,6 +170,7 @@ impl CenterBar {
             stack,
             chart: RefCell::default(),
             held: Cell::new(false),
+            shown: Cell::new(0),
             generation: Cell::new(0),
             display_epoch: Cell::new(0),
             menu_owner: Cell::new(None),
@@ -373,6 +376,54 @@ impl Placement {
         }
     }
 
+    /// Shows the first `count` providers, and the rules between them.
+    fn show_first(&self, count: usize) {
+        self.shown.set(count);
+        let mut seen = 0;
+        for view in self.stack.arrangedSubviews() {
+            // A rule belongs to the provider it leads to.
+            let place = seen;
+            seen += usize::from(is_provider(&view));
+            let hidden = place >= count;
+            if view.isHidden() != hidden {
+                view.setHidden(hidden);
+            }
+        }
+    }
+
+    /// How many providers `room` has space for, first to last.
+    fn count_within(&self, room: f64) -> usize {
+        let mut width = 0.0;
+        let mut count = 0;
+        for view in self.stack.arrangedSubviews() {
+            width += view.intrinsicContentSize().width;
+            if width.ceil() > room {
+                break;
+            }
+            count += usize::from(is_provider(&view));
+            let gap = self.stack.customSpacingAfterView(&view);
+            width += if gap == NSStackViewSpacingUseDefault {
+                self.stack.spacing()
+            } else {
+                gap
+            };
+        }
+        count
+    }
+
+    /// Shows as many providers as fit between these edges, and returns where
+    /// the strip starts and its width. The first ones stay: they follow the
+    /// order of the popover's cards.
+    fn fill(&self, left: f64, right: f64) -> Option<(f64, f64)> {
+        (1..=self.count_within(right.floor() - left.ceil()))
+            .rev()
+            .find_map(|count| {
+                self.show_first(count);
+                let width = self.stack.fittingSize().width.ceil();
+                menu_space::centered_x(width, left, right).map(|x| (x, width))
+            })
+    }
+
     /// Whether the strip can stay where it is between these edges.
     fn fits(&self, left: f64, right: f64) -> bool {
         let frame = self.panel.frame();
@@ -499,22 +550,24 @@ impl Placement {
             && housing.is_none_or(|(start, end)| old.max().x <= start || old.origin.x >= end)
             && (old.max().y - top).abs() <= 1.0
             && old.size.height == bar;
+        if anchored {
+            // The host may have rebuilt the providers since.
+            self.show_first(self.shown.get());
+        }
         if waiting_for_extras {
             if !anchored {
                 self.hide();
             }
             return;
         }
-        let (span_left, span_right) = menu_space::free_span(left, right, housing);
-        let width = self.stack.fittingSize().width.ceil();
-        let Some(x) = menu_space::centered_x(width, span_left, span_right) else {
-            self.held.set(false);
-            self.hide();
-            return;
-        };
-        let target = NSRect::new(NSPoint::new(x, top - bar), NSSize::new(width, bar));
         if !anchored {
             self.held.set(false);
+            let (span_left, span_right) = menu_space::free_span(left, right, housing);
+            let Some((x, width)) = self.fill(span_left, span_right) else {
+                self.hide();
+                return;
+            };
+            let target = NSRect::new(NSPoint::new(x, top - bar), NSSize::new(width, bar));
             if old != target {
                 self.panel.setFrame_display(target, true);
             }
@@ -523,6 +576,11 @@ impl Placement {
             self.panel.orderFrontRegardless();
         }
     }
+}
+
+/// Whether `view` is a provider of the strip, rather than a rule.
+fn is_provider(view: &NSView) -> bool {
+    view.downcast_ref::<NSButton>().is_some()
 }
 
 /// The app `notification` reports on.

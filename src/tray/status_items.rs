@@ -399,7 +399,7 @@ impl ProviderItems {
         )
     }
 
-    /// Each item's frame in AppKit screen coordinates.
+    /// The frame of each item that shows, in AppKit screen coordinates.
     pub fn frames(&self) -> Vec<(String, NSRect)> {
         let Some(mtm) = MainThreadMarker::new() else {
             return Vec::new();
@@ -409,7 +409,7 @@ impl ProviderItems {
             .filter_map(|(id, slot)| {
                 let button = slot.button(mtm)?;
                 let window = button.window()?;
-                if matches!(slot, Slot::Center(_)) && !window.isVisible() {
+                if matches!(slot, Slot::Center(_)) && (!window.isVisible() || button.isHidden()) {
                     return None;
                 }
                 let rect = button.convertRect_toView(button.bounds(), None);

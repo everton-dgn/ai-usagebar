@@ -39,12 +39,14 @@ para os provedores sem escolha própria.
 **Só a conta em uso** reduz os itens mostrados quando há várias contas de
 um provedor. Esse filtro não troca a sessão ativa. A centralização depende de
 Acessibilidade. Use a orientação nativa se o aplicativo indicar falta de acesso.
-Em tela cheia ou quando a faixa de provedores não cabe entre os menus e os
-ícones do macOS, ela se oculta. A faixa reaparece no centro do espaço livre
-quando volta a caber. Ela também some por um instante quando o ícone principal
-muda de lugar, até medir a barra de novo. Enquanto o macOS não permite medir os
-menus, use o ícone principal do AI Usage. A faixa fica no monitor principal e
-acompanha o modo de apresentação do aplicativo em primeiro plano.
+Quando a faixa de provedores não cabe inteira entre os menus e os ícones do
+macOS, ela mostra os primeiros, na ordem dos cartões do painel, até onde houver
+espaço. Os que ficam de fora continuam no painel e na dica do ícone principal, e
+voltam para a faixa assim que couberem. Ela se oculta em tela cheia e quando não
+há espaço nem para o primeiro. Também some por um instante quando o ícone
+principal muda de lugar, até medir a barra de novo. Enquanto o macOS não permite
+medir os menus, use o ícone principal do AI Usage. A faixa fica no monitor
+principal e acompanha o modo de apresentação do aplicativo em primeiro plano.
 
 ## Atualização e alertas
 

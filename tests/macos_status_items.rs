@@ -927,11 +927,17 @@ fn main() {
     menu_space::MENU_END.set(menu_end(Some(left), true));
     let screen = objc2_app_kit::NSScreen::screens(mtm).firstObject().unwrap();
     let housing = menu_space::camera_housing(&screen);
-    let centered = |left, right| {
+    let stack = panel
+        .contentView()
+        .and_then(|view| view.downcast::<objc2_app_kit::NSStackView>().ok())
+        .expect("centered providers' stack");
+    let whole = || stack.arrangedSubviews().iter().all(|view| !view.isHidden());
+    let between = |left, right| {
         let (left, right) = menu_space::free_span(left, right, housing);
         let expected = menu_space::centered_x(panel.frame().size.width, left, right);
         panel.isVisible() && Some(panel.frame().origin.x) == expected
     };
+    let centered = |left, right| whole() && between(left, right);
     wait_for(
         "shorter menus restore the strip without another activation",
         || centered(left, right),
@@ -1296,9 +1302,9 @@ fn main() {
     let release_fresh = read_again(release_stale);
     assert!(!panel.isVisible(), "the strip came back over an item");
     release_fresh.send(()).unwrap();
-    ticked();
-    ticked();
-    assert!(!panel.isVisible(), "there is no room before the first item");
+    wait_for("the strip returns with what fits before the item", || {
+        !whole() && between(left, end - 20.0)
+    });
     // An item that does not rest keeps the strip away, but not for longer.
     for step in 0..6 {
         let dx = f64::from(step % 2) * 20.0;
@@ -1333,15 +1339,18 @@ fn main() {
     for moved in [false, true] {
         settle(Some(end + 15.0), end + 49.0);
         items.sync(&wide, &more_tips, true, Some(chart_item.clone()));
-        assert!(!panel.isVisible(), "longer titles do not fit");
+        assert!(
+            panel.isVisible() && !whole(),
+            "longer titles leave no room for them all"
+        );
         let release = park("worker parked before the titles shrink");
         if moved {
             place(Some(end + 10.0));
         }
         items.sync(&more, &more_tips, true, Some(chart_item.clone()));
         assert_eq!(
-            panel.isVisible(),
-            !moved,
+            (panel.isVisible(), whole()),
+            (!moved, !moved),
             "shorter titles take the last room only while the item stays put"
         );
         release.send(()).unwrap();
@@ -1413,6 +1422,101 @@ fn main() {
         wait_for("a clear gap brings the strip back", || {
             before(Some(end + 220.0), end + 80.0)
         });
+    }
+    // Where there is no room for all the providers, the first ones stay, laid
+    // out as if there were no others.
+    let crowd: Vec<_> = ["anthropic@home", "anthropic@work", "openai", "zai"]
+        .into_iter()
+        .map(|id| menu_bar::Chip {
+            id: id.into(),
+            value: Some("42%".into()),
+            ..more[0].clone()
+        })
+        .collect();
+    let crowd_tips: Vec<_> = crowd.iter().map(status_items::tooltip_line).collect();
+    place(None);
+    menu_space::EXTRAS_START.set(Some(right));
+    let widths: Vec<f64> = (1..=crowd.len())
+        .map(|count| {
+            items.sync(
+                &crowd[..count],
+                &crowd_tips[..count],
+                true,
+                Some(chart_item.clone()),
+            );
+            wait_for("the first providers fit", || {
+                stack.arrangedSubviews().len() >= count && centered(left, right)
+            });
+            panel.frame().size.width
+        })
+        .collect();
+    // Each of those that show takes clicks over the whole height of the bar.
+    let shows = |items: &status_items::ProviderItems, count: usize| {
+        let frames = items.frames();
+        let height = panel.frame().size.height;
+        frames.iter().all(|(_, frame)| frame.size.height == height)
+            && frames
+                .iter()
+                .map(|(id, _)| id)
+                .eq(crowd[..count].iter().map(|chip| &chip.id))
+    };
+    for count in (0..crowd.len()).rev() {
+        for room in [
+            widths[count] - 1.0,
+            count.checked_sub(1).map_or(1.0, |last| widths[last]),
+        ] {
+            menu_space::EXTRAS_START.set(Some(left + room));
+            wait_for("the strip keeps the providers that fit", || {
+                shows(&items, count) && (count == 0 || between(left, left + room))
+            });
+            let Some(last) = count.checked_sub(1) else {
+                assert!(!panel.isVisible(), "an empty strip stayed on screen");
+                continue;
+            };
+            assert_eq!(
+                panel.frame().size.width,
+                widths[last],
+                "a provider left out must leave neither its rule nor its gap"
+            );
+            let (_, frame) = items.frames().pop().unwrap();
+            let hit = stack
+                .hitTest(NSPoint::new(
+                    frame.mid().x - panel.frame().origin.x,
+                    frame.size.height / 2.0,
+                ))
+                .and_then(|view| view.downcast::<NSButton>().ok())
+                .expect("the last provider that fits takes clicks");
+            assert_eq!(hit.tag(), last as isize);
+        }
+    }
+    menu_space::EXTRAS_START.set(Some(right));
+    wait_for("every provider returns with the room", || {
+        shows(&items, crowd.len()) && centered(left, right)
+    });
+    // A rebuild meanwhile changes neither the strip an open popover hangs from,
+    // nor one that waits for an app to say where its items are.
+    let mut rebuilt = crowd.clone();
+    rebuilt[3].id = "cursor".into();
+    for open in [true, false] {
+        items.sync(&crowd, &crowd_tips, true, Some(chart_item.clone()));
+        menu_space::EXTRAS_START.set(Some(left + widths[2]));
+        wait_for("the first three fit", || shows(&items, 3));
+        let placed = panel.frame();
+        items.highlight(open.then_some(0));
+        let release_retry = (!open).then(|| {
+            menu_space::EXTRAS_READABLE.set(false);
+            let release_unread = park("worker found an app that does not answer");
+            menu_space::EXTRAS_READABLE.set(true);
+            read_again(release_unread)
+        });
+        items.sync(&rebuilt, &crowd_tips, true, Some(chart_item.clone()));
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.3));
+        assert!(shows(&items, 3), "a rebuild brought back what did not fit");
+        assert_eq!(panel.frame(), placed, "a rebuild widened the strip");
+        if let Some(release) = release_retry {
+            release.send(()).unwrap();
+        }
+        items.highlight(None);
     }
     chart_window.setFrame_display(original_chart, true);
     items.clear();

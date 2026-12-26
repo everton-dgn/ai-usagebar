@@ -14,6 +14,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Alterado
 
+- Quando a faixa central não cabe inteira na barra, ela mostra os primeiros
+  provedores, na ordem dos cartões do painel, até onde houver espaço. Antes
+  sumia toda, mesmo que faltassem poucos pontos.
 - README com captura da barra de menus em uso, preferências visuais e lista
   completa dos 24 provedores, sem identificação pessoal nas imagens.
 - Produto concentrado no aplicativo visual do macOS, com a interface existente.
@@ -50,8 +53,8 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 - Fechar o painel ao voltar para o mesmo aplicativo mantém visível a faixa
   central dos provedores na barra de menus.
 - A faixa central dos provedores se oculta em tela cheia e quando os menus
-  do aplicativo deixam pouco espaço. Ela volta ao centro do espaço livre
-  quando os indicadores cabem novamente.
+  do aplicativo não deixam espaço nem para o primeiro. Ela volta ao centro do
+  espaço livre quando os indicadores cabem novamente.
 - Na opção **Semanal**, a barra de menus mostra o consumo semanal geral do
   Claude. Em **Maior uso**, compara as cotas da conta. Limites por modelo,
   como Fable e Sonnet, continuam visíveis no painel.

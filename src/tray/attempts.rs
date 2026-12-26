@@ -18,7 +18,12 @@ const CLAUDE: &str = "anthropic";
 const CODEX: &str = "openai";
 
 #[derive(Default)]
-pub(crate) struct Attempts(HashMap<String, (Attempt, Option<JoinHandle<()>>)>);
+pub(crate) struct Attempts {
+    latest: HashMap<String, (Attempt, Option<JoinHandle<()>>)>,
+    /// Every thread holds a copy until it ends, also one that another thread
+    /// waits for.
+    running: Arc<()>,
+}
 
 impl Attempts {
     /// Run `sign_in` for the entry `id`, once the ones it replaces are over.
@@ -33,23 +38,25 @@ impl Attempts {
         let replaced = self.give_up(|other| other == id || (codex && vendor_of(other) == CODEX));
         let attempt = Attempt::default();
         let own = attempt.clone();
+        let running = self.running.clone();
         let spawned = std::thread::Builder::new()
             .name("ai-usagebar-tray-sign-in".into())
             .spawn(move || {
                 join(replaced);
                 sign_in(own);
+                drop(running);
             });
         let Ok(thread) = spawned else {
             return false;
         };
-        self.0.insert(id.to_owned(), (attempt, Some(thread)));
+        self.latest.insert(id.to_owned(), (attempt, Some(thread)));
         true
     }
 
     /// Give up on the sign-ins of the entries that `which` picks. Their CLIs are
     /// gone when the threads are, unless an earlier call has those.
     pub(crate) fn give_up(&mut self, which: impl Fn(&str) -> bool) -> Vec<JoinHandle<()>> {
-        let picked = self.0.iter_mut().filter(|(id, _)| which(id));
+        let picked = self.latest.iter_mut().filter(|(id, _)| which(id));
         picked
             .filter_map(|(_, (attempt, thread))| {
                 attempt.store(true, Ordering::Relaxed);
@@ -68,13 +75,27 @@ impl Attempts {
     /// Forget `attempt`, which ended. `false` when a later one took its place.
     pub(crate) fn end(&mut self, id: &str, attempt: &Attempt) -> bool {
         let current = self
-            .0
+            .latest
             .get(id)
             .is_some_and(|(current, _)| Arc::ptr_eq(current, attempt));
         if current {
-            self.0.remove(id);
+            self.latest.remove(id);
         }
         current
+    }
+
+    /// Give up on every sign-in, for a caller that cannot wait for longer than
+    /// `patience`. Whether all of them ended, with their CLIs.
+    pub(crate) fn end_all_within(&mut self, patience: Duration) -> bool {
+        self.give_up(|_| true);
+        let limit = Instant::now() + patience;
+        while Arc::strong_count(&self.running) > 1 {
+            if Instant::now() >= limit {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        true
     }
 }
 
@@ -82,19 +103,6 @@ pub(crate) fn join(threads: Vec<JoinHandle<()>>) {
     for thread in threads {
         let _ = thread.join();
     }
-}
-
-/// Like [`join`], for a caller that cannot wait for longer than `patience`.
-/// Whether all of them ended.
-pub(crate) fn join_within(threads: Vec<JoinHandle<()>>, patience: Duration) -> bool {
-    let limit = Instant::now() + patience;
-    while !threads.iter().all(JoinHandle::is_finished) {
-        if Instant::now() >= limit {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    true
 }
 
 #[cfg(test)]
@@ -138,9 +146,26 @@ mod tests {
         assert!(attempts.start("openai", waiting("other codex", &said)));
         assert_eq!([next(), next()], ["codex ends", "other codex begins"]);
 
-        let rest = attempts.give_up(|_| true);
-        assert_eq!(rest.len(), 3);
-        assert!(join_within(rest, SOON));
+        assert!(attempts.end_all_within(SOON));
+        let mut ends = [next(), next(), next()];
+        ends.sort();
+        assert_eq!(
+            ends,
+            ["another account ends", "other codex ends", "second ends"]
+        );
+    }
+
+    #[test]
+    fn quitting_waits_for_a_sign_in_that_a_switch_waits_for() {
+        let (said, says) = mpsc::channel();
+        let mut attempts = Attempts::default();
+        attempts.start("anthropic@a", waiting("claude", &said));
+        assert_eq!(says.recv_timeout(SOON).unwrap(), "claude begins");
+        let for_the_switch = attempts.give_up_for_switch("anthropic");
+        assert_eq!(for_the_switch.len(), 1);
+        assert!(!attempts.end_all_within(Duration::ZERO));
+        assert!(attempts.end_all_within(SOON));
+        assert_eq!(says.try_recv().unwrap(), "claude ends");
     }
 
     #[test]
@@ -158,8 +183,7 @@ mod tests {
         assert!(says.try_recv().is_err(), "the other one goes on");
         assert!(attempts.give_up(|id| id == "anthropic@a").is_empty());
 
-        let codex = attempts.give_up(|_| true);
-        assert!(!join_within(codex, Duration::ZERO));
+        assert!(!attempts.end_all_within(Duration::ZERO));
         assert_eq!(says.recv_timeout(SOON).unwrap(), "codex ends");
     }
 

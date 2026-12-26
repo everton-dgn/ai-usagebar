@@ -78,8 +78,9 @@ autorizar outra conta, o cartão avisa e o próximo clique pergunta o perfil.
 A espera termina em dez minutos, ou quando o aplicativo é fechado. Clicar de
 novo abre outra página e abandona a anterior. O Codex aceita um login por vez.
 Trocar a conta ativa do Claude Code no painel também abandona o login dela que
-estiver em andamento. Uma troca feita fora do aplicativo não faz isso: termine o
-login antes.
+estiver em andamento. Durante uma troca, e até a leitura seguinte, o aplicativo
+não começa outro login daquele provedor: o cartão pede para tentar de novo. Uma
+troca feita fora do aplicativo não faz nada disso: termine o login antes.
 
 O login renova contas já cadastradas. Cadastrar uma conta nova continua fora da
 interface.

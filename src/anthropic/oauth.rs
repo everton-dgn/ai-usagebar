@@ -122,9 +122,7 @@ pub async fn refresh(
     let body = String::from_utf8_lossy(&body).into_owned();
 
     if !status.is_success() {
-        // claudebar tolerates three error-body shapes (claudebar:464-476):
-        //   {error_description: "..."}, {error: {message: "..."}}, {error: "..."}.
-        let msg = parse_error_body(&body).unwrap_or_else(|| {
+        let msg = error_code(&body).unwrap_or_else(|| {
             if status.as_u16() < 500 {
                 "Refresh failed".into()
             } else {
@@ -156,7 +154,39 @@ fn refuses_grant(status: u16, body: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// Extract a human-readable error message from a non-2xx refresh body.
+/// The code in a token endpoint's refusal, such as `invalid_grant`.
+///
+/// WHY: the rest of the answer is prose of the server's choosing. It can name
+/// the account or carry an authorization address, and what a refresh reports
+/// reaches the popover.
+pub fn error_code(body: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let error = body.get("error")?;
+    let named = |key| error.get(key).and_then(serde_json::Value::as_str);
+    let code = error
+        .as_str()
+        .or_else(|| named("code"))
+        .or_else(|| named("type"))?;
+    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    (1..=64)
+        .contains(&code.len())
+        .then_some(code)
+        .filter(|code| code.bytes().all(plain))
+        .map(str::to_owned)
+}
+
+/// Whether a token endpoint that answered `status` with `code` refused the
+/// login itself, so that only a new sign-in helps. Any other failure says
+/// nothing about it.
+pub fn ends_the_session(status: u16, code: &str) -> bool {
+    match status {
+        401 | 403 => true,
+        400 => code == "invalid_grant" || code.starts_with("refresh_token_"),
+        _ => false,
+    }
+}
+
+/// Extract a human-readable error message from a non-2xx usage body.
 ///
 /// Tolerates three shapes claudebar handles at lines 467-472.
 pub fn parse_error_body(body: &str) -> Option<String> {
@@ -340,12 +370,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_400_with_oauth_error_returns_http_with_description() {
+    async fn a_refusal_carries_the_code_and_none_of_the_prose() {
         let mut server = mockito::Server::new_async().await;
         server
             .mock("POST", "/v1/oauth/token")
             .with_status(400)
-            .with_body(r#"{"error":"invalid_grant","error_description":"Refresh token expired"}"#)
+            .with_body(
+                r#"{"error":"invalid_grant","error_description":"Go to https://auth.test/x"}"#,
+            )
             .create_async()
             .await;
         let client = reqwest::Client::new();
@@ -356,9 +388,32 @@ mod tests {
         match err.into_app_error() {
             AppError::Http { status, body } => {
                 assert_eq!(status, 400);
-                assert_eq!(body, "Refresh token expired");
+                assert_eq!(body, "invalid_grant");
             }
             other => panic!("expected Http error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_known_by_its_code() {
+        let long = format!(r#"{{"error":"{}"}}"#, "a".repeat(65));
+        for (body, code) in [
+            (r#"{"error":"invalid_grant"}"#, Some("invalid_grant")),
+            (
+                r#"{"error":{"type":"invalid_request_error","code":"refresh_token_reused"}}"#,
+                Some("refresh_token_reused"),
+            ),
+            (
+                r#"{"error":{"type":"authentication_error","code":null}}"#,
+                Some("authentication_error"),
+            ),
+            (r#"{"error":{"message":"me@home.test"}}"#, None),
+            (r#"{"error":"Something went wrong"}"#, None),
+            (r#"{"error":""}"#, None),
+            (&long, None),
+            ("<html>", None),
+        ] {
+            assert_eq!(error_code(body).as_deref(), code, "{body}");
         }
     }
 

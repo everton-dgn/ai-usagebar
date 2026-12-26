@@ -5,7 +5,6 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,7 +40,7 @@ use wry::{
 };
 
 use super::assets;
-use super::attempts::{self, Attempt, Attempts, vendor_of};
+use super::attempts::{self, Attempt, Attempts};
 use super::browse;
 use super::chrome::{Profile, Profiles};
 use super::hotkey::{self, HotkeyBinding};
@@ -462,8 +461,7 @@ fn run_loop() -> Result<(), String> {
                 save_panel_size(&mut state);
                 let _ = state.worker.send(WorkerCmd::Shutdown);
                 // Nothing else ends a CLI that still waits for the browser.
-                let given_up = state.sign_ins.give_up(|_| true);
-                attempts::join_within(given_up, SIGN_INS_PATIENCE);
+                state.sign_ins.end_all_within(SIGN_INS_PATIENCE);
             }
             _ => {}
         }
@@ -529,7 +527,7 @@ fn host_facts(config: &Config) -> HostFacts {
     // would hang the launch behind a macOS access prompt. The refresh worker
     // fills in the active accounts with its first report.
     facts.accounts = account_facts(config, false);
-    facts.account_emails = account_emails(config);
+    (facts.account_emails, facts.desktop_emails) = account_emails(config);
     facts
 }
 
@@ -568,10 +566,13 @@ fn account_facts(config: &Config, live: bool) -> Vec<AccountSwitchFact> {
     out
 }
 
-/// Local account identity for the dropdown, never written to the usage cache.
-fn account_emails(config: &Config) -> std::collections::BTreeMap<String, String> {
+type Emails = std::collections::BTreeMap<String, String>;
+
+/// Local account identity for the dropdown, never written to the usage cache:
+/// of the CLIs' own logins, then of the Claude Desktop app's.
+fn account_emails(config: &Config) -> (Emails, Emails) {
     use crate::anthropic::cli_account;
-    let mut emails = std::collections::BTreeMap::new();
+    let (mut emails, mut desktop) = (Emails::new(), Emails::new());
     if config.openai.enabled {
         let labels = std::iter::once(None).chain(
             config
@@ -619,12 +620,12 @@ fn account_emails(config: &Config) -> std::collections::BTreeMap<String, String>
                     .filter(|email| !email.trim().is_empty())
                     .or_else(|| by_uuid.get(&profile.account_uuid).cloned())
                 {
-                    emails.insert(format!("anthropic@{}", profile.label), email);
+                    desktop.insert(format!("anthropic@{}", profile.label), email);
                 }
             }
         }
     }
-    emails
+    (emails, desktop)
 }
 
 /// Give the default login's card the e-mail of the account its credential
@@ -653,7 +654,9 @@ fn refresh_account_facts(facts: &SharedFacts) {
         crate::anthropic::cli_account::record_identities(&config.anthropic.all_accounts());
     }
     let fresh = account_facts(&config, true);
-    let mut emails = account_emails(&config);
+    let (mut emails, desktop_emails) = account_emails(&config);
+    // Finding the accounts reads directories, and the menus wait for the facts.
+    let sign_in_ids = sign_in::entry_ids(&config);
     let active = fresh
         .iter()
         .find(|fact| fact.vendor == "anthropic")
@@ -661,7 +664,8 @@ fn refresh_account_facts(facts: &SharedFacts) {
     default_card_follows_the_live_login(&mut emails, active);
     with_facts(facts, |f| {
         f.account_emails = emails;
-        f.sign_in_ids = sign_in::entry_ids(&config);
+        f.desktop_emails = desktop_emails;
+        f.sign_in_ids = sign_in_ids;
         f.accounts = fresh
             .into_iter()
             .map(|mut fact| {
@@ -669,6 +673,7 @@ fn refresh_account_facts(facts: &SharedFacts) {
                     fact.target.clone_from(&old.target);
                     fact.switching = old.switching;
                     fact.error.clone_from(&old.error);
+                    fact.turns = old.turns;
                 }
                 fact
             })
@@ -687,8 +692,7 @@ fn run_account_switch(facts: &SharedFacts, vendor: &str, label: &str) {
         .map_or_else(String::new, |error| error.message().to_owned());
     with_facts(facts, |f| {
         for fact in f.accounts.iter_mut().filter(|fact| fact.vendor == vendor) {
-            fact.switching = false;
-            fact.error.clone_from(&error);
+            fact.end(&error);
         }
     });
 }
@@ -1503,7 +1507,11 @@ fn entry_title(state: &TrayState, id: &str) -> String {
 /// What a provider's menu offers while its account needs a new sign-in: the
 /// Chrome profile it uses, then any other.
 fn sign_in_lines(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
-    if entry(&state.payload, id).is_none_or(|entry| entry["sign_in_needed"] != true) {
+    let facts = facts_snapshot(&state.facts);
+    let offered = entry(&state.payload, id).is_some_and(|entry| {
+        entry["sign_in_needed"] == true && super::payload::shows_the_login_in_place(entry, &facts)
+    });
+    if !offered {
         return Vec::new();
     }
     let pt = state.language == "pt-BR";
@@ -1767,9 +1775,7 @@ fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
     }
     with_facts(&state.facts, |f| {
         for fact in f.accounts.iter_mut().filter(|fact| fact.vendor == vendor) {
-            fact.target = label.to_string();
-            fact.switching = true;
-            fact.error.clear();
+            fact.begin(label);
         }
     });
     apply_facts(state);
@@ -1794,11 +1800,11 @@ fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
                 .iter_mut()
                 .filter(|fact| fact.vendor == failed_vendor)
             {
-                fact.switching = false;
-                fact.error = "could not start the account switch".into();
+                fact.end("could not start the account switch");
             }
         });
         apply_facts(state);
+        let _ = state.worker.send(WorkerCmd::Refresh);
     }
 }
 
@@ -1807,28 +1813,26 @@ fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
 /// one may be long closed.
 fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page>) {
     let facts = facts_snapshot(&state.facts);
-    let needed = entry(&state.payload, id).is_some_and(|entry| entry["sign_in_needed"] == true);
-    if !needed || !facts.sign_in_ids.contains(id) {
+    let Some(entry) = entry(&state.payload, id)
+        .filter(|entry| entry["sign_in_needed"] == true && facts.sign_in_ids.contains(id))
+    else {
         return;
-    }
+    };
     let other_account = SignInFact::Failed(sign_in::Failure::WrongAccount.message());
     let page = match picked {
         Some(page) => page,
         None if facts.sign_ins.get(id) == Some(&other_account)
-            || entry(&state.payload, id).is_some_and(super::payload::holds_another_account) =>
+            || super::payload::holds_another_account(entry) =>
         {
             sign_in::Page::Ask
         }
         None => sign_in::Page::Known,
     };
-    let started = {
+    let begins = super::payload::shows_the_login_in_place(entry, &facts);
+    let started = begins && {
         let id = id.to_owned();
         let (facts, proxy) = (state.facts.clone(), state.proxy.clone());
         state.sign_ins.start(&id.clone(), move |attempt| {
-            // The switch under way may move the login of this account.
-            while is_switching(&facts, vendor_of(&id)) && !attempt.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
             let email = facts_snapshot(&facts).account_emails.get(&id).cloned();
             let result = match sign_in::run(&id, &page, email.as_deref(), &attempt) {
                 Ok(sign_in::Outcome::PickProfile(profiles)) => {
@@ -1854,19 +1858,15 @@ fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page
     };
     let fact = if started {
         SignInFact::Waiting
-    } else {
+    } else if begins {
         SignInFact::Failed(sign_in::Failure::NotStarted.message())
+    } else {
+        SignInFact::Failed(sign_in::Failure::Switching.message())
     };
     with_facts(&state.facts, |f| {
         f.sign_ins.insert(id.to_owned(), fact);
     });
     apply_facts(state);
-}
-
-fn is_switching(facts: &SharedFacts, vendor: &str) -> bool {
-    let facts = facts_snapshot(facts);
-    let mut switches = facts.accounts.iter();
-    switches.any(|fact| fact.vendor == vendor && fact.switching)
 }
 
 /// Leave an entry's sign-in in `fact`, unless a later one took its place.

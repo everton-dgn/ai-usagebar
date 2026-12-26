@@ -389,8 +389,12 @@ pub fn state_note(stale: bool, sign_in: bool, portuguese: bool) -> &'static str 
     }
 }
 
+/// Whether one of the person's own accounts waits for a sign-in. A provider
+/// that nobody signed in to is not theirs just because it is on by default.
 fn needs_sign_in(entry: &Value) -> bool {
-    entry.get("sign_in_needed").and_then(Value::as_bool) == Some(true)
+    let own =
+        entry["id"].as_str().is_some_and(|id| id.contains('@')) || entry["signed_out"] != true;
+    own && entry["sign_in_needed"] == true
 }
 
 fn displayed_entries<'a>(payload: &'a Value, view: &View) -> Vec<&'a Value> {
@@ -407,13 +411,9 @@ fn displayed_entries<'a>(payload: &'a Value, view: &View) -> Vec<&'a Value> {
             .iter()
             .copied()
             .filter(|entry| {
-                // One of the person's own accounts shows that it needs them,
-                // also without a last reading. A provider that nobody signed in
-                // to is not theirs just because it is on by default.
-                let own = entry["id"].as_str().is_some_and(|id| id.contains('@'))
-                    || entry["signed_out"] != true;
-                entry.get("status").and_then(Value::as_str) != Some("error")
-                    || (own && needs_sign_in(entry))
+                // An account shows that it needs the person also without a last
+                // reading.
+                entry.get("status").and_then(Value::as_str) != Some("error") || needs_sign_in(entry)
             })
             .collect();
         if !ready.is_empty() {
@@ -1227,5 +1227,13 @@ mod tests {
         );
         assert_eq!(state_note(true, false, false), " · cached");
         assert_eq!(state_note(false, false, false), "");
+
+        // With nothing else to show, one that nobody signed in to stands in,
+        // and asks for nothing.
+        let unused = json!({"entries":[
+            {"id":"anthropic", "display_name":"Claude", "status":"error", "sign_in_needed":true, "signed_out":true}
+        ]});
+        assert!(chips(&unused, &view).iter().all(|chip| !chip.sign_in));
+        assert!(!tooltip(&unused, &view, true).contains("sessão expirada"));
     }
 }

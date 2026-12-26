@@ -29,7 +29,11 @@ pub struct HostFacts {
     /// fills this; an empty list hides the control everywhere else.
     pub accounts: Vec<AccountSwitchFact>,
     /// Local display identity, kept out of the public report and usage cache.
+    /// Of the CLIs' own logins, which are the ones that the host can renew.
     pub account_emails: std::collections::BTreeMap<String, String>,
+    /// The same for the entries that show a login of the Claude Desktop app. An
+    /// account of Claude Code may go by the same label.
+    pub desktop_emails: std::collections::BTreeMap<String, String>,
     /// The report entries that the host can sign in again.
     pub sign_in_ids: std::collections::BTreeSet<String>,
     /// The sign-ins asked for, by report entry. One that ended well leaves with
@@ -65,6 +69,25 @@ pub struct AccountSwitchFact {
     pub switching: bool,
     /// Why that switch failed, or empty.
     pub error: String,
+    /// How often a switch began or ended. A report from before the last time
+    /// may ask for a sign-in to an account that is no longer in that place.
+    pub turns: u64,
+}
+
+impl AccountSwitchFact {
+    pub(crate) fn begin(&mut self, label: &str) {
+        self.target = label.to_owned();
+        self.switching = true;
+        self.error.clear();
+        self.turns += 1;
+    }
+
+    /// `error` is empty when it went well.
+    pub(crate) fn end(&mut self, error: &str) {
+        self.switching = false;
+        self.error = error.to_owned();
+        self.turns += 1;
+    }
 }
 
 impl HostFacts {
@@ -80,6 +103,19 @@ impl HostFacts {
     pub(crate) fn retain_stable_emails(&mut self, current: &Self) {
         self.account_emails
             .retain(|id, email| current.account_emails.get(id) == Some(email));
+        self.desktop_emails
+            .retain(|id, email| current.desktop_emails.get(id) == Some(email));
+    }
+
+    /// The turns of the switches that move the login of the entry `id`, or
+    /// `None` while one goes on.
+    fn turns(&self, id: &str) -> Option<u64> {
+        let vendor = id.split('@').next();
+        let mut switches = self.accounts.iter();
+        match switches.find(|fact| Some(fact.vendor.as_str()) == vendor) {
+            Some(fact) => (!fact.switching).then_some(fact.turns),
+            None => Some(0),
+        }
     }
 }
 
@@ -93,6 +129,7 @@ impl Default for HostFacts {
             version: String::new(),
             accounts: Vec::new(),
             account_emails: Default::default(),
+            desktop_emails: Default::default(),
             sign_in_ids: Default::default(),
             sign_ins: Default::default(),
         }
@@ -199,16 +236,25 @@ pub(crate) fn attach_host_facts(entry: &mut Value, facts: &HostFacts) {
     attach_sign_in_hint(entry);
     attach_account_email(entry, facts);
     // A sign-in to Claude Code does nothing for the Desktop app's login.
-    let can_sign_in = entry["desktop"] != true
-        && entry["id"]
-            .as_str()
-            .is_some_and(|id| facts.sign_in_ids.contains(id));
-    if can_sign_in && session_ended(entry) {
+    let id = entry["id"].as_str().filter(|_| entry["desktop"] != true);
+    if let Some(id) = id.filter(|id| facts.sign_in_ids.contains(*id))
+        && session_ended(entry)
+    {
+        let turns = facts.turns(id);
         entry["sign_in_needed"] = json!(true);
+        entry["account_turns"] = json!(turns);
         if entry["error"].as_str().is_some_and(lacks_login) {
             entry["signed_out"] = json!(true);
         }
     }
+}
+
+/// Whether the login that `entry` was read from is still in its place. From the
+/// begin of a switch to the report after it, the browser would sign the account
+/// of the entry in over the one that took its place.
+pub(crate) fn shows_the_login_in_place(entry: &Value, facts: &HostFacts) -> bool {
+    let turns = entry["id"].as_str().and_then(|id| facts.turns(id));
+    turns.is_some_and(|turns| entry["account_turns"] == turns)
 }
 
 /// What the Claude and Codex fetches, and the servers behind them, say when
@@ -287,10 +333,15 @@ fn attach_account_email(entry: &mut Value, facts: &HostFacts) {
     {
         return;
     }
+    let emails = if entry["desktop"] == true {
+        &facts.desktop_emails
+    } else {
+        &facts.account_emails
+    };
     let email = entry
         .get("id")
         .and_then(Value::as_str)
-        .and_then(|id| facts.account_emails.get(id));
+        .and_then(|id| emails.get(id));
     if let Some(email) = email
         .map(|email| sanitize_untrusted_field(email))
         .and_then(|email| crate::identity::AccountEmail::parse(&email))
@@ -590,6 +641,7 @@ mod tests {
             target: "work".into(),
             switching: false,
             error: "no stored Codex login".into(),
+            turns: 0,
         }];
         let payload = wrap_report(&sample_report(), &host, 0, None);
         let openai = &payload["accounts"]["openai"];
@@ -632,6 +684,55 @@ mod tests {
         let mut other = json!({"id": "openai@home", "status": "ready"});
         attach_account_email(&mut other, &host);
         assert!(other.get("email").is_none());
+    }
+
+    #[test]
+    fn an_account_and_a_desktop_profile_of_the_same_label_keep_their_own_email() {
+        let mut host = facts("1", false);
+        let id = || "anthropic@work".to_owned();
+        host.account_emails.insert(id(), "cli@home.test".into());
+        host.desktop_emails.insert(id(), "app@home.test".into());
+        let shown = |entry: Value, host: &HostFacts| {
+            let report = json!({ "entries": [entry] }).to_string();
+            wrap_report(&report, host, 0, None)["entries"][0]["email"].clone()
+        };
+        assert_eq!(shown(json!({"id": id()}), &host), "cli@home.test");
+        let desktop = json!({"id": id(), "desktop": true});
+        assert_eq!(shown(desktop.clone(), &host), "app@home.test");
+        host.retain_stable_emails(&facts("1", false));
+        assert_eq!(shown(desktop, &host), Value::Null);
+    }
+
+    #[test]
+    fn no_sign_in_begins_between_a_switch_and_the_report_after_it() {
+        let mut host = facts("1", false);
+        host.accounts = vec![AccountSwitchFact {
+            vendor: "anthropic".into(),
+            ..Default::default()
+        }];
+        host.sign_in_ids = ["anthropic".into(), "openai".into()].into();
+        let read = |host: &HostFacts| {
+            let ended = |id: &str| json!({"id": id, "error": "HTTP 401: x"});
+            let entries = json!({ "entries": [ended("anthropic"), ended("openai")] });
+            wrap_report(&entries.to_string(), host, 0, None)
+        };
+        let begins = |payload: &Value, host: &HostFacts| {
+            [0, 1].map(|entry| {
+                let entry = &payload["entries"][entry];
+                assert_eq!(entry["sign_in_needed"], true);
+                shows_the_login_in_place(entry, host)
+            })
+        };
+        let before = read(&host);
+        assert_eq!(begins(&before, &host), [true, true]);
+        host.accounts[0].begin("work");
+        let during = read(&host);
+        assert_eq!(begins(&before, &host), [false, true]);
+        assert_eq!(begins(&during, &host), [false, true]);
+        host.accounts[0].end("");
+        assert_eq!(begins(&before, &host), [false, true]);
+        assert_eq!(begins(&during, &host), [false, true]);
+        assert_eq!(begins(&read(&host), &host), [true, true]);
     }
 
     #[test]
@@ -714,9 +815,17 @@ mod tests {
         }
     }
 
-    /// Whether the entry of a vendor asks for a sign-in after its server gave
-    /// this answer to the refresh of an expired session.
-    async fn asks_after(vendor: &str, status: usize, answer: &str, cached: bool) -> bool {
+    /// What this app has of a vendor when an expired session is refreshed.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Cached {
+        Nothing,
+        Reading,
+        /// With no way to note beside it why a refresh failed.
+        ReadingOnly,
+    }
+
+    /// The entry of a vendor whose server gave this answer to the refresh.
+    async fn entry_after(vendor: &str, status: usize, answer: &str, cached: Cached) -> Value {
         use crate::core::entries::TabId;
         use crate::vendor::VendorId;
         let mut server = mockito::Server::new_async().await;
@@ -726,6 +835,10 @@ mod tests {
         let login = dir.path().join("login.json");
         let cache = crate::cache::Cache::at(dir.path().join("cache"));
         cache.ensure_dir().unwrap();
+        if cached == Cached::ReadingOnly {
+            std::fs::create_dir(cache.last_error_path()).unwrap();
+        }
+        let cached = cached != Cached::Nothing;
         let client = reqwest::Client::new();
         let (usage, endpoint) = (server.url() + "/usage", server.url() + "/token");
         let (id, result) = if vendor == "openai" {
@@ -781,7 +894,7 @@ mod tests {
         let mut host = facts("1", false);
         host.sign_in_ids = ["anthropic".into(), "openai".into()].into();
         let report = json!({ "entries": [entry] }).to_string();
-        wrap_report(&report, &host, 0, None)["entries"][0]["sign_in_needed"] == true
+        wrap_report(&report, &host, 0, None)["entries"][0].clone()
     }
 
     #[tokio::test]
@@ -789,21 +902,48 @@ mod tests {
         let revoked = r#"{"error":"invalid_grant","error_description":"Token revoked"}"#;
         let reused = r#"{"error":{"message":"Your refresh token was already used."}}"#;
         let please = r#"{"error":{"message":"Busy. Please sign in later."}}"#;
+        let busy = r#"{"error":"invalid_grant","error_description":"too many requests"}"#;
+        let format = r#"{"error":"invalid_request","error_description":"sign in: bad format"}"#;
         for (status, answer, asks) in [
             (400, revoked, true),
+            (400, busy, true),
+            (400, format, false),
             (401, reused, true),
+            (404, please, false),
             (408, please, false),
             (429, please, false),
             (500, "<html>sign in</html>", false),
             (503, please, false),
         ] {
             for vendor in ["anthropic", "openai"] {
-                for cached in [false, true] {
+                for cached in [Cached::Nothing, Cached::Reading, Cached::ReadingOnly] {
+                    let entry = entry_after(vendor, status, answer, cached).await;
                     assert_eq!(
-                        asks_after(vendor, status, answer, cached).await,
+                        entry["sign_in_needed"] == true,
                         asks,
-                        "{vendor} {status} {answer}, cached: {cached}"
+                        "{vendor} {status} {answer}, {cached:?}: {entry}"
                     );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_prose_of_a_login_server_stays_out_of_the_popover() {
+        let prose = "me@home.test, go to https://auth.test/authorize?state=x";
+        for error in [
+            json!({"error": "invalid_grant", "error_description": prose}),
+            json!({"error": {"code": "refresh_token_reused", "message": prose}}),
+            json!({"error": {"message": prose}}),
+            json!({"error": prose}),
+        ] {
+            for status in [400, 401, 404, 429, 503] {
+                for vendor in ["anthropic", "openai"] {
+                    for cached in [Cached::Nothing, Cached::Reading] {
+                        let entry = entry_after(vendor, status, &error.to_string(), cached).await;
+                        let entry = entry.to_string();
+                        assert!(!entry.contains(".test"), "{vendor} {status}: {entry}");
+                    }
                 }
             }
         }

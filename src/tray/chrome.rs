@@ -7,7 +7,7 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::browse;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Profile {
@@ -150,7 +150,18 @@ fn is_gone(path: &Path) -> bool {
     std::fs::metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
+/// Replaces only what [`profile_for`] could have read: an account may keep its
+/// login under the very name of `file`.
 pub(crate) fn remember(file: &Path, profile: &Profile) -> Result<()> {
+    match std::fs::read_to_string(file) {
+        Ok(text) if text.trim().lines().count() > 1 || text.contains(['{', '"']) => {
+            return Err(AppError::Other("not the name of a Chrome profile".into()));
+        }
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            return Err(AppError::io_at(file, error));
+        }
+        _ => {}
+    }
     crate::cache::atomic_write(file, format!("{}\n", profile.dir).as_bytes())
 }
 
@@ -240,6 +251,13 @@ mod tests {
         // One that Chrome no longer has would come back as a new profile.
         std::fs::write(&remembered, "Profile 99\n").unwrap();
         assert_eq!(pick(Some("me@home.test")), some("Default"));
+        remember(&remembered, &listed[0]).unwrap();
+        assert_eq!(pick(None), some("Profile 6"));
+
+        let login = r#"{"tokens":{}}"#;
+        std::fs::write(&remembered, login).unwrap();
+        remember(&remembered, &listed[0]).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&remembered).unwrap(), login);
     }
 
     #[test]

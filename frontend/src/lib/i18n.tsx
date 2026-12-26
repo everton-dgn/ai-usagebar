@@ -153,6 +153,7 @@ const portuguese: Record<string, string> = {
   "Finish the sign-in in the browser. This account then updates by itself.": "Termine o login no navegador. Depois a conta se atualiza sozinha.",
   "Claude Code wasn't found on this Mac.": "O Claude Code não foi encontrado neste Mac.",
   "Codex wasn't found on this Mac.": "O Codex não foi encontrado neste Mac.",
+  "The account in use is changing. Try again in a moment.": "A conta em uso está sendo trocada. Tente de novo daqui a pouco.",
   "Couldn't start the sign-in.": "Não foi possível iniciar o login.",
   "Couldn't open the browser.": "Não foi possível abrir o navegador.",
   "The sign-in didn't finish.": "O login não foi concluído.",

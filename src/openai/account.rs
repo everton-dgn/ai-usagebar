@@ -435,6 +435,12 @@ pub fn store_sign_in(
     let own_path = config.resolve_auth_path(label)?;
     let _locks = lock_dirs([default_path.as_path(), own_path.as_path()].into_iter())
         .map_err(|error| error.for_account(AccountFailure::LockUnavailable))?;
+    // A login that cannot be read may be the only one of its account. To the
+    // look at the identities below, it would be nobody's.
+    for path in [&default_path, &own_path] {
+        read_optional(path)
+            .map_err(|error| error.for_account(AccountFailure::StorageUnavailable))?;
+    }
     let known = match label {
         Some(label) => identity(find(&config.accounts, label)?),
         None => account_id_in(&default_path),
@@ -1024,6 +1030,31 @@ mod tests {
             files.into_iter().filter(login).collect()
         };
         assert_eq!(logins(after), logins(before));
+    }
+
+    #[test]
+    fn a_login_that_cannot_be_read_is_never_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new();
+        fx.adopt_main();
+        let config = config(&fx);
+        let work = fx.accounts[1].codex_auth_path.clone();
+        for (label, file) in [
+            (None, &fx.default),
+            (Some("main"), &fx.default),
+            (Some("work"), &work),
+        ] {
+            let before = std::fs::read(file).unwrap();
+            let allow = |mode| {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            allow(0o000);
+            let blob = auth("acct-free", "rt");
+            let error = store_sign_in(&config, label, blob.as_bytes()).unwrap_err();
+            allow(0o600);
+            assert_eq!(failure(error), AccountFailure::StorageUnavailable);
+            assert_eq!(std::fs::read(file).unwrap(), before, "{label:?}");
+        }
     }
 
     #[test]

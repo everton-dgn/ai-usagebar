@@ -44,6 +44,7 @@ pub(crate) enum Failure {
     Canceled,
     MissingClaudeCode,
     MissingCodex,
+    Switching,
     NotStarted,
     NoBrowser,
     NotFinished,
@@ -58,6 +59,7 @@ impl Failure {
             Self::Canceled => "",
             Self::MissingClaudeCode => "Claude Code wasn't found on this Mac.",
             Self::MissingCodex => "Codex wasn't found on this Mac.",
+            Self::Switching => "The account in use is changing. Try again in a moment.",
             Self::NotStarted => "Couldn't start the sign-in.",
             Self::NoBrowser => "Couldn't open the browser.",
             Self::NotFinished => "The sign-in didn't finish.",
@@ -103,6 +105,15 @@ struct Account {
 
 /// The account behind the report entry `id`, when its CLI can sign it in.
 fn account(config: &Config, id: &str) -> Option<Account> {
+    account_with(config, id, || crate::anthropic::creds::default_path().ok())
+}
+
+/// `default_login` is where Claude Code keeps the login of its default slot.
+fn account_with(
+    config: &Config,
+    id: &str,
+    default_login: impl FnOnce() -> Option<PathBuf>,
+) -> Option<Account> {
     let (vendor, label) = match id.split_once('@') {
         Some((vendor, label)) => (vendor, Some(label)),
         None => (id, None),
@@ -115,10 +126,7 @@ fn account(config: &Config, id: &str) -> Option<Account> {
         }
         // Claude Code never writes to a file chosen in the configuration.
         (Provider::ClaudeCli, None) if config.anthropic.credentials_path.is_some() => return None,
-        (Provider::ClaudeCli, None) => {
-            let login = crate::anthropic::creds::default_path().ok()?;
-            login.with_file_name(REMEMBERED)
-        }
+        (Provider::ClaudeCli, None) => default_login()?.with_file_name(REMEMBERED),
         (Provider::Codex, label) => {
             let login = config.openai.resolve_auth_path(label).ok()?;
             // Two accounts may keep their logins in the same directory.
@@ -135,6 +143,13 @@ fn account(config: &Config, id: &str) -> Option<Account> {
 
 /// The report entries that this app can sign in.
 pub(crate) fn entry_ids(config: &Config) -> std::collections::BTreeSet<String> {
+    entry_ids_with(config, || crate::anthropic::creds::default_path().ok())
+}
+
+fn entry_ids_with(
+    config: &Config,
+    default_login: impl Fn() -> Option<PathBuf>,
+) -> std::collections::BTreeSet<String> {
     let claude = config.anthropic.all_accounts();
     let claude = claude.iter().map(|account| account.label.as_str());
     let codex = config.openai.accounts.iter();
@@ -145,7 +160,7 @@ pub(crate) fn entry_ids(config: &Config) -> std::collections::BTreeSet<String> {
     ["anthropic".to_owned(), "openai".to_owned()]
         .into_iter()
         .chain(named)
-        .filter(|id| account(config, id).is_some())
+        .filter(|id| account_with(config, id, &default_login).is_some())
         .collect()
 }
 
@@ -260,9 +275,11 @@ fn sign_in(
         }
         Provider::Codex => {
             let cli = find("codex", &path).ok_or(Failure::MissingCodex)?;
-            let open = |url: &str| {
-                let page = |profile: Option<&str>| chrome::open_command(url, profile);
-                open_page(page, profile, canceled, BROWSER_PATIENCE)
+            let open = |url: &str, deadline| {
+                let page = |profile: Option<&str>| {
+                    ProcessGroup::spawn(&mut chrome::open_command(url, profile)?)
+                };
+                open_page(page, profile, canceled, BROWSER_PATIENCE, deadline)
             };
             let login = codex(&cli, &path, open, canceled, PATIENCE)?;
             crate::openai::account::store_sign_in(&config.openai, account.label.as_deref(), &login)
@@ -278,23 +295,31 @@ fn sign_in(
 }
 
 /// Open the sign-in page in `profile`, or in the default browser without one
-/// or when Chrome cannot. `command` makes what opens it.
+/// or when Chrome cannot. `start` starts what opens it, which gets `patience`
+/// in each place, and never more than what is left until `deadline`.
 fn open_page(
-    command: impl Fn(Option<&str>) -> Option<Command>,
+    start: impl Fn(Option<&str>) -> Option<ProcessGroup>,
     profile: Option<&str>,
     canceled: &AtomicBool,
     patience: Duration,
+    deadline: Instant,
 ) -> Result<(), Failure> {
     let places = [profile, None];
     for place in &places[usize::from(profile.is_none())..] {
-        let Some(opener) = command(*place).and_then(|mut it| ProcessGroup::spawn(&mut it)) else {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Some(opener) = start(*place) else {
             continue;
         };
-        match opener.wait(canceled, Instant::now() + patience) {
+        match opener.wait(canceled, deadline.min(Instant::now() + patience)) {
             Ok(true) => return Ok(()),
             Err(GaveUp::Canceled) => return Err(Failure::Canceled),
             Ok(false) | Err(GaveUp::TimedOut) => {}
         }
+    }
+    if Instant::now() >= deadline {
+        return Err(Failure::TimedOut);
     }
     Err(Failure::NoBrowser)
 }
@@ -346,7 +371,7 @@ fn claude_command(
 fn codex(
     cli: &Path,
     path: &OsStr,
-    open: impl Fn(&str) -> Result<(), Failure>,
+    open: impl Fn(&str, Instant) -> Result<(), Failure>,
     canceled: &AtomicBool,
     patience: Duration,
 ) -> Result<Vec<u8>, Failure> {
@@ -405,7 +430,7 @@ fn codex(
     let page = started["result"]["authUrl"]
         .as_str()
         .ok_or(Failure::NotStarted)?;
-    open(page)?;
+    open(page, deadline)?;
     let ended = next(
         &|message| message["method"] == "account/login/completed",
         Failure::NotFinished,
@@ -426,8 +451,12 @@ pub fn open_page_if_requested() -> Option<i32> {
         return Some(2);
     };
     let profile = Some(profile.as_str()).filter(|profile| !profile.is_empty());
-    let page = |profile: Option<&str>| chrome::open_command(url, profile);
-    let opened = open_page(page, profile, &AtomicBool::new(false), BROWSER_PATIENCE);
+    // Nobody tells this copy that the person gave up: it ends with the CLI.
+    let page = |profile: Option<&str>| {
+        ProcessGroup::spawn_in_ours(&mut chrome::open_command(url, profile)?)
+    };
+    let (going, limit) = (AtomicBool::new(false), Instant::now() + PATIENCE);
+    let opened = open_page(page, profile, &going, BROWSER_PATIENCE, limit);
     Some(i32::from(opened.is_err()))
 }
 
@@ -522,16 +551,22 @@ mod tests {
             "#,
         )
         .unwrap();
-        // Claude Code's own place is under the home directory of the person.
-        let elsewhere = |ids: std::collections::BTreeSet<String>| -> Vec<String> {
-            ids.into_iter().filter(|id| id != "anthropic").collect()
-        };
-        let ids = ["anthropic@work", "openai", "openai@home", "openai@work"];
-        assert_eq!(elsewhere(entry_ids(&config)), ids);
+        let default_login = || Some(PathBuf::from("/claude/.credentials.json"));
+        let account = |config: &Config, id: &str| account_with(config, id, default_login);
+        let ids = [
+            "anthropic",
+            "anthropic@work",
+            "openai",
+            "openai@home",
+            "openai@work",
+        ];
+        let entries = entry_ids_with(&config, default_login);
+        assert_eq!(entries.iter().collect::<Vec<_>>(), ids);
         let files = ids.map(|id| account(&config, id).unwrap().profile_file);
         assert_eq!(
             files.each_ref().map(|file| file.to_str().unwrap()),
             [
+                "/claude/.chrome-profile",
                 "/accounts/work/.chrome-profile",
                 "/codex/.auth.json.chrome-profile",
                 "/codex/.home.json.chrome-profile",
@@ -543,24 +578,27 @@ mod tests {
         }
         config.anthropic.credentials_path = Some("/chosen/credentials.json".into());
         assert_eq!(account(&config, "anthropic"), None);
-        assert!(!entry_ids(&config).contains("anthropic"));
+        assert!(!entry_ids_with(&config, default_login).contains("anthropic"));
     }
 
     #[test]
     fn a_page_that_chrome_does_not_take_opens_in_the_default_browser() {
         let dir = tempfile::tempdir().unwrap();
-        let open = |name: &str, chrome: &str, profile, canceled: &AtomicBool, patience| {
+        let open_until = |name: &str, chrome: &str, profile, canceled: &_, patience, left| {
             let seen = dir.path().join(name);
-            let command = |profile: Option<&str>| {
+            let start = |profile: Option<&str>| {
                 let mut command = Command::new("/bin/sh");
                 let place = profile.unwrap_or("default");
                 let ending = if profile.is_some() { chrome } else { "exit 0" };
                 command.args(["-c", &format!("echo {place} >> \"$0\"; {ending}")]);
-                command.arg(&seen);
-                Some(command)
+                ProcessGroup::spawn(command.arg(&seen))
             };
-            let ended = open_page(command, profile, canceled, patience);
+            let deadline = Instant::now() + left;
+            let ended = open_page(start, profile, canceled, patience, deadline);
             (ended, std::fs::read_to_string(&seen).unwrap_or_default())
+        };
+        let open = |name, chrome, profile, canceled: &_, patience| {
+            open_until(name, chrome, profile, canceled, patience, SOON * 2)
         };
         let short = Duration::from_secs(1);
         for (name, chrome, profile, patience, places) in [
@@ -589,7 +627,12 @@ mod tests {
         let (ended, _) = open("given up", "sleep 60", Some("Chrome"), &given_up, SOON);
         assert_eq!(ended, Err(Failure::Canceled));
         assert!(begun.elapsed() < SOON);
-        let nowhere = open_page(|_| None, Some("Chrome"), &going(), SOON);
+        // The sign-in itself is over: there is no page to open anymore.
+        let late = open_until("late", "sleep 60", Some("Chrome"), &going(), SOON, short);
+        assert_eq!(late, (Err(Failure::TimedOut), "Chrome\n".into()));
+        assert!(begun.elapsed() < SOON);
+        let deadline = Instant::now() + SOON;
+        let nowhere = open_page(|_| None, Some("Chrome"), &going(), SOON, deadline);
         assert_eq!(nowhere, Err(Failure::NoBrowser));
     }
 
@@ -598,7 +641,7 @@ mod tests {
         assert_eq!(within(SOON, || 7), Some(7));
         let (_silent, answer) = mpsc::channel::<u8>();
         let begun = Instant::now();
-        let waited = within(Duration::from_millis(20), move || answer.recv());
+        let waited = within(MENU_PATIENCE, move || answer.recv());
         assert_eq!(waited, None);
         assert!(begun.elapsed() < Duration::from_secs(5));
     }
@@ -691,7 +734,7 @@ mod tests {
             ),
         );
         let pages = std::cell::RefCell::new(Vec::new());
-        let open = |url: &str| {
+        let open = |url: &str, _| {
             pages.borrow_mut().push(url.to_owned());
             Ok(())
         };
@@ -707,7 +750,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ends = |name: &str, body: String, opened: Result<(), Failure>| {
             let cli = script(dir.path(), name, &body);
-            codex(&cli, system_path(), |_| opened, &going(), SOON).unwrap_err()
+            codex(&cli, system_path(), |_, _| opened, &going(), SOON).unwrap_err()
         };
         let completed = |success: bool| {
             format!(
@@ -780,14 +823,14 @@ mod tests {
         let shell = script(
             dir.path(),
             "shell",
-            "[ \"$1\" = -ilc ] || exit 1\necho welcome\nPATH=/own/bin:/usr/bin:/bin\nexport PATH\neval \"$2\"\n",
+            "[ \"$1\" = -ilc ] || exit 1\necho welcome\nPATH=/shell/bin:/usr/bin:/bin\nexport PATH\neval \"$2\"\n",
         );
         let path = shell_path(&shell, &going(), SOON).unwrap();
-        assert_eq!(path, "/own/bin:/usr/bin:/bin");
+        assert_eq!(path, "/shell/bin:/usr/bin:/bin");
         let silent = script(dir.path(), "silent", "exit 0\n");
         assert_eq!(shell_path(&silent, &going(), SOON), None);
 
-        let path = std::env::join_paths([Path::new("/own/bin"), dir.path()]).unwrap();
+        let path = std::env::join_paths([&dir.path().join("none"), dir.path()]).unwrap();
         assert_eq!(find("shell", &path), Some(shell));
         std::fs::write(dir.path().join("notes"), "").unwrap();
         assert_eq!(find("notes", &path), None);
@@ -804,6 +847,7 @@ mod tests {
         for failure in [
             Failure::MissingClaudeCode,
             Failure::MissingCodex,
+            Failure::Switching,
             Failure::NotStarted,
             Failure::NoBrowser,
             Failure::NotFinished,

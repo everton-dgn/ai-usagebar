@@ -16,22 +16,34 @@ pub(crate) enum GaveUp {
     TimedOut,
 }
 
-pub(crate) struct ProcessGroup(Child);
+pub(crate) struct ProcessGroup {
+    leader: Child,
+    /// Whether the group is only this process's, or the one of this app.
+    own: bool,
+}
 
 impl ProcessGroup {
     pub(crate) fn spawn(command: &mut Command) -> Option<Self> {
         use std::os::unix::process::CommandExt;
-        command
+        Self::begin(command.process_group(0), true)
+    }
+
+    /// In the group of this process, for the copy of this app that runs inside
+    /// the one of a CLI: whoever ends that one ends all of it.
+    pub(crate) fn spawn_in_ours(command: &mut Command) -> Option<Self> {
+        Self::begin(command, false)
+    }
+
+    fn begin(command: &mut Command, own: bool) -> Option<Self> {
+        let command = command
             .stderr(Stdio::null())
-            .current_dir(std::env::temp_dir())
-            .process_group(0)
-            .spawn()
-            .ok()
-            .map(Self)
+            .current_dir(std::env::temp_dir());
+        let leader = command.spawn().ok()?;
+        Some(Self { leader, own })
     }
 
     pub(crate) fn child(&mut self) -> &mut Child {
-        &mut self.0
+        &mut self.leader
     }
 
     /// Whether the process succeeded, once it ends by itself.
@@ -59,17 +71,22 @@ impl ProcessGroup {
     }
 
     fn id(&self) -> Option<Pid> {
-        Pid::from_raw(self.0.id().cast_signed())
+        Pid::from_raw(self.leader.id().cast_signed())
     }
 }
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         // Also after the process ended: what it started may still run.
-        if let Some(id) = self.id() {
-            let _ = kill_process_group(id, Signal::KILL);
+        match self.id() {
+            Some(id) if self.own => {
+                let _ = kill_process_group(id, Signal::KILL);
+            }
+            _ => {
+                let _ = self.leader.kill();
+            }
         }
-        let _ = self.0.wait();
+        let _ = self.leader.wait();
     }
 }
 
@@ -98,6 +115,19 @@ mod tests {
         let canceled = AtomicBool::new(true);
         let late = Instant::now() + SOON;
         assert_eq!(slow.wait(&canceled, late), Err(GaveUp::Canceled));
+    }
+
+    #[test]
+    fn a_process_in_the_group_of_this_one_ends_with_whoever_ends_that() {
+        let group = |of| rustix::process::getpgid(of).unwrap();
+        let mut command = Command::new("/bin/sleep");
+        let ours = ProcessGroup::spawn_in_ours(command.arg("60")).unwrap();
+        let id = ours.id().unwrap();
+        assert_eq!(group(Some(id)), group(None));
+        // By itself it leaves the rest of the group, this test, alone.
+        drop(ours);
+        assert!(rustix::process::test_kill_process(id).is_err());
+        assert_ne!(group(shell("sleep 60").id()), group(None));
     }
 
     #[test]

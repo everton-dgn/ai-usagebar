@@ -149,6 +149,7 @@ fn main() {
     let mut cog_state = None;
     let mut refocus_measured = false;
     let mut clock_started = false;
+    let mut clock_reopened = false;
     let mut clock_state = None;
     let mut failures = Vec::new();
     let snapshots = event_loop.create_proxy();
@@ -193,6 +194,29 @@ fn main() {
                     && measurement.revision == 9
                     && measurement.provider() == "openai@fixture"
                     && measurement.screen.as_str() == "dashboard";
+                if measurement.revision == 10 && measurement.provider() == "zai" && !clock_reopened
+                {
+                    // Only now does the host show the window. The page has to
+                    // follow the time from there: another hour goes by.
+                    clock_reopened = true;
+                    if let Err(error) = webview.evaluate_script(
+                        "(async () => {\
+                            const settle = () => new Promise(done => setTimeout(done, 100));\
+                            const clock = window.__testClock;\
+                            clock.text = document.body.innerText;\
+                            window.__AIUB_VISIBLE__(true, 'zai', 'dashboard');\
+                            await settle();\
+                            clock.reopened = window.__testClocks.size;\
+                            const now = Date.now;\
+                            Date.now = () => now() + 3600000;\
+                            const until = performance.now() + 5000;\
+                            while (performance.now() < until && !document.body.innerText.includes('1h 2')) await settle();\
+                            clock.ticked = document.body.innerText;\
+                         })();",
+                    ) {
+                        failures.push(error.to_string());
+                    }
+                }
             }
             Event::UserEvent(Signal::Message(Ok(ipc::Command::RefreshEntry { id }))) => {
                 refreshed |= id.as_str() == "openai@fixture";
@@ -272,7 +296,7 @@ fn main() {
             Event::UserEvent(Signal::ClockState(result)) => {
                 let encoded: String = serde_json::from_str(&result).unwrap();
                 let state: Value = serde_json::from_str(&encoded).unwrap();
-                if state["reopened"].is_null() {
+                if state["ticked"].is_null() {
                     let probe = snapshots.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(200));
@@ -286,7 +310,7 @@ fn main() {
         }
         if refocus_measured && !clock_started {
             // The host closes the popover. An hour later, a click on Z.AI asks
-            // for its panel and shows the window once it is rendered.
+            // for its panel, which the page has to render and measure.
             clock_started = true;
             if let Err(error) = webview.evaluate_script(
                 "(async () => {\
@@ -300,11 +324,6 @@ fn main() {
                     const now = Date.now;\
                     Date.now = () => now() + 3600000;\
                     window.__AIUB_FOCUS__('zai', 10, 'dashboard');\
-                    await settle();\
-                    clock.text = document.body.innerText;\
-                    window.__AIUB_VISIBLE__(true, 'zai', 'dashboard');\
-                    await settle();\
-                    clock.reopened = window.__testClocks.size;\
                  })();",
             ) {
                 failures.push(error.to_string());
@@ -404,6 +423,11 @@ fn main() {
     assert!(
         text.contains("2h 2") && !text.contains("3h 2"),
         "the panel opens on the present time: {text}"
+    );
+    let ticked = clock["ticked"].as_str().unwrap();
+    assert!(
+        ticked.contains("1h 2") && !ticked.contains("2h 2"),
+        "the open panel follows the time: {ticked}"
     );
     assert_eq!(webview.url().unwrap(), "aiub://localhost/index.html");
     println!(

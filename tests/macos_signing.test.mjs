@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+
+import { sandbox } from "./sandbox.mjs";
 
 const script = fileURLToPath(new URL("../scripts/sign-macos-tray.sh", import.meta.url));
 const bundleScript = fileURLToPath(new URL("../scripts/bundle-macos-app.sh", import.meta.url));
@@ -13,7 +14,7 @@ const identityListing = `  1) ${"0".repeat(40)} "${certificate}"\n     1 valid i
 
 // All commands and paths are fixtures. No real keychain, certificate, HOME or app.
 function fixture({ bundle = false, plist = true, identity = identityListing, explicit, verifyStatus = "0", signStatus = "0", securityStatus = "0" } = {}) {
-  const root = mkdtempSync(path.join(tmpdir(), "aiub-signing-"));
+  const root = sandbox("aiub-signing-");
   const bin = path.join(root, "bin");
   const home = path.join(root, "home");
   mkdirSync(bin);
@@ -111,7 +112,7 @@ nativeTest("verification failure remains a failed command", () => {
 // fixture bin, so a trash command installed on the machine is never found and
 // nothing reaches the real Trash, target/ or /tmp/claude-backups.
 function bundleFixture({ trashCommand = false } = {}) {
-  const root = mkdtempSync(path.join(tmpdir(), "aiub-bundle-"));
+  const root = sandbox("aiub-bundle-");
   const repo = path.join(root, "repo");
   const bin = path.join(root, "bin");
   const trashDir = path.join(root, "Trash");

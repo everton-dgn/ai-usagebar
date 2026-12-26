@@ -42,7 +42,7 @@ mod menu_space {
         stable_menu_end,
     };
     use objc2_foundation::MainThreadMarker;
-    use std::sync::Mutex;
+    use std::{sync::Mutex, time::Instant};
 
     pub struct Fixture<T>(Mutex<T>);
     impl<T: Copy> Fixture<T> {
@@ -63,10 +63,16 @@ mod menu_space {
     pub static EXTRAS_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static OWN_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static EXTRAS_READABLE: Fixture<bool> = Fixture::new(true);
+    pub static GAP_TAKEN: Fixture<bool> = Fixture::new(false);
+    /// The strip asks whether the bar shows once per tick, and nowhere else.
+    pub static TICKS: Fixture<u64> = Fixture::new(0);
+    /// When the last scan began, and for which layout of the bar.
+    pub static LAST_SCAN: Fixture<Option<(Instant, u64)>> = Fixture::new(None);
     pub fn trusted() -> bool {
         TRUSTED.get()
     }
     pub fn bar_available(_: MainThreadMarker) -> bool {
+        TICKS.set(TICKS.get() + 1);
         BAR_AVAILABLE.get()
     }
     pub fn menu_owner() -> Option<i32> {
@@ -97,19 +103,21 @@ mod menu_space {
     impl StatusItems {
         pub fn start(
             &mut self,
-            _display_epoch: u64,
+            display_epoch: u64,
             _owner: i32,
             _bar_width: f64,
             _bar_height: f64,
             own_start: Option<f64>,
         ) -> Result<Option<f64>, UnreadStatusItems> {
+            LAST_SCAN.set(Some((Instant::now(), display_epoch)));
             OWN_START.set(own_start);
+            if GAP_TAKEN.get() {
+                return Err(UnreadStatusItems::Taken);
+            }
             EXTRAS_READABLE
                 .get()
                 .then(|| EXTRAS_START.get())
-                .ok_or(UnreadStatusItems {
-                    known_start: EXTRAS_START.get(),
-                })
+                .ok_or(UnreadStatusItems::Partial(EXTRAS_START.get()))
         }
     }
 }
@@ -1137,7 +1145,10 @@ fn main() {
         .and_then(|button| button.window())
         .expect("native chart window");
     let original_chart = chart_window.frame();
-    items.sync(&more, &more_tips, true, Some(chart_item));
+    items.sync(&more, &more_tips, true, Some(chart_item.clone()));
+    wait_for("the strip settles next to the chart item", || {
+        panel.isVisible()
+    });
     menu_space::EXTRAS_READABLE.set(false);
     wait_for(
         "an unread extra hides the strip even with a chart anchor",
@@ -1176,6 +1187,233 @@ fn main() {
         "the status item scan receives the chart's live edge",
         || menu_space::OWN_START.get() == Some(shifted_chart.origin.x),
     );
+    // From here on the item moves with no notification, as it does when an app
+    // to its right gains or loses an item. Those before it may move along.
+    let end = left + panel.frame().size.width;
+    let place = |own: Option<f64>| {
+        let (x, y) = own.map_or((end + 100.0, -200.0), |x| (x, 0.0));
+        let origin = NSPoint::new(x, original_chart.origin.y + y);
+        chart_window.setFrame_display(
+            objc2_foundation::NSRect::new(origin, original_chart.size),
+            true,
+        );
+    };
+    let ticked = || {
+        let seen = menu_space::TICKS.get();
+        wait_for("the strip checks the bar", || {
+            menu_space::TICKS.get() > seen
+        });
+    };
+    let before =
+        |own: Option<f64>, others: f64| centered(left, own.map_or(others, |x| x.min(others)));
+    let settle = |own: Option<f64>, others: f64| {
+        place(own);
+        menu_space::EXTRAS_START.set(Some(others));
+        wait_for("the strip settles before the first item", || {
+            menu_space::OWN_START.get() == own && before(own, others)
+        });
+    };
+    let park = |label| {
+        let (parked, release) = menu_space::delay_one_read();
+        wait_for_read(label, parked);
+        release
+    };
+    // Ends the parked reading, and parks the one that follows. A regular one
+    // would only come 750 ms after the last was asked for.
+    let read_again = |release: std::sync::mpsc::Sender<()>| {
+        let (parked, release_next) = menu_space::delay_one_read();
+        let answered = std::time::Instant::now();
+        release.send(()).unwrap();
+        wait_for_read("the bar is read again", parked);
+        let waited = answered.elapsed();
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "the bar waited {waited:?} to be read again"
+        );
+        release_next
+    };
+    // However the item moves, the strip leaves. It returns by a reading asked
+    // for since, which takes nothing for granted from the ones before.
+    for (own, own_goes, others, others_go) in [
+        (Some(end + 100.0), Some(end + 60.0), end + 134.0, end + 94.0),
+        (
+            Some(end + 100.0),
+            Some(end + 140.0),
+            end + 134.0,
+            end + 174.0,
+        ),
+        // The first item is another app's.
+        (
+            Some(end + 240.0),
+            Some(end + 200.0),
+            end + 100.0,
+            end + 60.0,
+        ),
+        // They trade places.
+        (
+            Some(end + 100.0),
+            Some(end + 240.0),
+            end + 134.0,
+            end + 100.0,
+        ),
+        // The item leaves the bar, and comes back.
+        (Some(end + 100.0), None, end + 134.0, end + 134.0),
+        (None, Some(end + 100.0), end + 134.0, end + 134.0),
+    ] {
+        settle(own, others);
+        let release_stale = park("worker measured the items before the move");
+        let (_, layout) = menu_space::LAST_SCAN.get().unwrap();
+        menu_space::EXTRAS_START.set(Some(others_go));
+        place(own_goes);
+        ticked();
+        assert!(!panel.isVisible(), "the strip stayed as the item moved");
+        let release_fresh = read_again(release_stale);
+        assert!(
+            !panel.isVisible(),
+            "an answer from before the move opened the strip"
+        );
+        assert_ne!(
+            menu_space::LAST_SCAN.get().unwrap().1,
+            layout,
+            "the places known before the move outlived it"
+        );
+        release_fresh.send(()).unwrap();
+        wait_for("the strip returns for where the items are now", || {
+            before(own_goes, others_go)
+        });
+    }
+    // The item trades places with one that stays. Then another grows, and all
+    // of them come left: over the strip, though the item is right of where the
+    // reading found it.
+    settle(Some(end + 120.0), end + 20.0);
+    let release_stale = park("worker measured the items before both moves");
+    for (own_goes, others_go) in [(180.0, 20.0), (140.0, -20.0)] {
+        menu_space::EXTRAS_START.set(Some(end + others_go));
+        place(Some(end + own_goes));
+        ticked();
+        assert!(!panel.isVisible(), "the strip stayed as the item moved");
+    }
+    let release_fresh = read_again(release_stale);
+    assert!(!panel.isVisible(), "the strip came back over an item");
+    release_fresh.send(()).unwrap();
+    ticked();
+    ticked();
+    assert!(!panel.isVisible(), "there is no room before the first item");
+    // An item that does not rest keeps the strip away, but not for longer.
+    for step in 0..6 {
+        let dx = f64::from(step % 2) * 20.0;
+        menu_space::EXTRAS_START.set(Some(end + 60.0 - dx));
+        place(Some(end + 160.0 - dx));
+        ticked();
+        assert!(!panel.isVisible(), "the strip came back mid-move");
+    }
+    wait_for("the strip returns once the item rests", || {
+        before(Some(end + 140.0), end + 40.0)
+    });
+    // For a few milliseconds after a move, the others still report the place
+    // they left. Not even a refresh in between has the bar read that soon.
+    let read_at_rest = |items: &mut status_items::ProviderItems, own, since| {
+        wait_for("the bar is read again", || {
+            items.sync(&more, &more_tips, true, Some(chart_item.clone()));
+            menu_space::OWN_START.get() == Some(own)
+                && menu_space::LAST_SCAN.get().unwrap().0 > since
+        });
+        let waited = menu_space::LAST_SCAN.get().unwrap().0 - since;
+        assert!(
+            (0.1..0.5).contains(&waited.as_secs_f64()),
+            "the bar was read {waited:?} after it changed"
+        );
+    };
+    settle(Some(end + 100.0), end + 134.0);
+    let moving = std::time::Instant::now();
+    place(Some(end + 90.0));
+    read_at_rest(&mut items, end + 90.0, moving);
+    // New titles are laid out in the room of the last answer, with no reading
+    // in between. That room is gone once the item moved.
+    for moved in [false, true] {
+        settle(Some(end + 15.0), end + 49.0);
+        items.sync(&wide, &more_tips, true, Some(chart_item.clone()));
+        assert!(!panel.isVisible(), "longer titles do not fit");
+        let release = park("worker parked before the titles shrink");
+        if moved {
+            place(Some(end + 10.0));
+        }
+        items.sync(&more, &more_tips, true, Some(chart_item.clone()));
+        assert_eq!(
+            panel.isVisible(),
+            !moved,
+            "shorter titles take the last room only while the item stays put"
+        );
+        release.send(()).unwrap();
+    }
+    // An open popover stays open meanwhile, and refreshes. The strip returns
+    // to where the popover is, not to the center, even if some app does not
+    // answer at first.
+    for readable in [true, false] {
+        settle(Some(end + 240.0), end + 100.0);
+        items.highlight(Some(0));
+        let anchored = panel.frame();
+        menu_space::EXTRAS_READABLE.set(readable);
+        menu_space::EXTRAS_START.set(Some(end + 80.0));
+        place(Some(end + 220.0));
+        ticked();
+        assert!(!panel.isVisible(), "the strip stayed as the item moved");
+        items.highlight(Some(0));
+        if !readable {
+            wait_for("an app does not say where its items went", || {
+                menu_space::OWN_START.get() == Some(end + 220.0)
+            });
+            ticked();
+            ticked();
+            assert!(!panel.isVisible(), "the strip came back on half an answer");
+            menu_space::EXTRAS_READABLE.set(true);
+        }
+        wait_for("the strip returns under the open popover", || {
+            panel.isVisible()
+        });
+        assert_eq!(panel.frame(), anchored, "the strip left its popover");
+        items.highlight(None);
+        wait_for("the strip is centered once the popover closes", || {
+            before(Some(end + 220.0), end + 80.0)
+        });
+    }
+    // One of this app's own menus is open: AppKit runs the loop to track it.
+    settle(Some(end + 240.0), end + 100.0);
+    menu_space::EXTRAS_START.set(Some(end + 80.0));
+    place(Some(end + 220.0));
+    let tracked = std::time::Instant::now();
+    while panel.isVisible() && tracked.elapsed() < std::time::Duration::from_secs(1) {
+        NSRunLoop::mainRunLoop().runMode_beforeDate(
+            unsafe { objc2_app_kit::NSEventTrackingRunLoopMode },
+            &NSDate::dateWithTimeIntervalSinceNow(0.05),
+        );
+    }
+    assert!(!panel.isVisible(), "the strip stayed while a menu was open");
+    wait_for("the strip returns once the menu closes", || {
+        before(Some(end + 220.0), end + 80.0)
+    });
+    // What a probe of the gap finds can be the strip itself. It leaves at once,
+    // and the next probe comes when nothing can find it there anymore. So it
+    // does if some app shows an item where the strip is, but not all of them.
+    for taken in [true, false] {
+        menu_space::GAP_TAKEN.set(taken);
+        menu_space::EXTRAS_READABLE.set(taken);
+        menu_space::EXTRAS_START.set(Some(panel.frame().max().x - if taken { 0.0 } else { 20.0 }));
+        let release = park("worker found the gap taken");
+        menu_space::GAP_TAKEN.set(false);
+        menu_space::EXTRAS_READABLE.set(true);
+        menu_space::EXTRAS_START.set(Some(end + 80.0));
+        let answered = std::time::Instant::now();
+        release.send(()).unwrap();
+        wait_for("the strip leaves a taken gap", || {
+            items.sync(&more, &more_tips, true, Some(chart_item.clone()));
+            !panel.isVisible()
+        });
+        read_at_rest(&mut items, end + 220.0, answered);
+        wait_for("a clear gap brings the strip back", || {
+            before(Some(end + 220.0), end + 80.0)
+        });
+    }
     chart_window.setFrame_display(original_chart, true);
     items.clear();
     // Providers in their own status items: where the menu bar tracks their

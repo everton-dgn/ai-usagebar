@@ -15,8 +15,8 @@ use objc2_app_kit::{
     NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter, NSObjectProtocol,
-    NSOperationQueue, NSPoint, NSRect, NSRunLoop, NSSize, NSTimer,
+    MainThreadMarker, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue,
+    NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSTimer,
 };
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
@@ -24,7 +24,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use super::menu_space;
+use super::menu_space::{self, UnreadStatusItems};
 
 /// The centered row's gap between two accounts, and around a rule.
 pub(super) const CENTER_ACCOUNT_GAP: f64 = 20.0;
@@ -36,6 +36,10 @@ pub(super) const CENTER_ROOM: f64 = 6.0;
 /// can time out in other processes, so one worker samples the two edges.
 const TICK: f64 = 0.15;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(750);
+/// How long to wait before reading a bar that this app saw change. The items
+/// next to its icon take a few milliseconds to report where they went, and so
+/// does a probe to miss a strip that left.
+const SETTLE: Duration = Duration::from_millis(100);
 
 struct Edges {
     generation: u64,
@@ -54,7 +58,7 @@ struct Measurement {
     owner: i32,
     width: f64,
     height: f64,
-    chart: Option<f64>,
+    icon: Option<f64>,
 }
 
 struct Placement {
@@ -65,6 +69,10 @@ struct Placement {
     generation: Cell<u64>,
     display_epoch: Cell<u64>,
     menu_owner: Cell<Option<i32>>,
+    /// The left edge of this app's own icon on the last tick. Nothing announces
+    /// that it moved.
+    icon: Cell<Option<f64>>,
+    bar_changed: Cell<Option<Instant>>,
     edges: Cell<Option<(f64, Option<f64>)>>,
     extras_retry_until: Cell<Option<Instant>>,
     requests: Sender<Measurement>,
@@ -133,15 +141,15 @@ impl CenterBar {
                             job.owner,
                             job.width,
                             job.height,
-                            job.chart,
+                            job.icon,
                         )
                     });
                     let end = menu_space::app_menu_end(job.owner, job.width);
                     let left = menu_space::stable_menu_end(end, job.generation, &mut last_partial);
                     let reading = match (left, right) {
                         (Some(left), Some(Ok(right))) => EdgeReading::Measured(left, right),
-                        (Some(left), Some(Err(unread))) => {
-                            EdgeReading::ExtrasUnread(left, unread.known_start)
+                        (Some(left), Some(Err(UnreadStatusItems::Partial(known_start)))) => {
+                            EdgeReading::ExtrasUnread(left, known_start)
                         }
                         _ => EdgeReading::Unavailable,
                     };
@@ -163,6 +171,8 @@ impl CenterBar {
             generation: Cell::new(0),
             display_epoch: Cell::new(0),
             menu_owner: Cell::new(None),
+            icon: Cell::new(None),
+            bar_changed: Cell::new(None),
             edges: Cell::new(None),
             extras_retry_until: Cell::new(None),
             requests,
@@ -214,7 +224,8 @@ impl CenterBar {
         let timer = unsafe {
             let timer = NSTimer::timerWithTimeInterval_repeats_block(TICK, true, &on_tick);
             timer.setTolerance(TICK / 4.0);
-            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSDefaultRunLoopMode);
+            // Also while one of this app's own menus is open.
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
             timer
         };
         let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
@@ -280,12 +291,8 @@ impl CenterBar {
     }
 
     pub(super) fn hold(&self, held: bool) {
-        if self
-            .placement
-            .held
-            .replace(held && self.placement.panel.isVisible())
-            && !held
-        {
+        let holds = self.placement.held.get() || self.placement.panel.isVisible();
+        if self.placement.held.replace(held && holds) && !held {
             self.placement.tick(self.placement.panel.mtm(), true);
         }
     }
@@ -340,22 +347,53 @@ impl Placement {
                 if let Some((previous_left, right)) = self.edges.get() {
                     // Keep only the visible, still-fitting frame during one prompt retry.
                     // A slow host cannot move the strip into unmeasured space.
+                    let left = left.max(previous_left);
                     let right = right.into_iter().chain(known_start).reduce(f64::min);
-                    self.edges.set(Some((left.max(previous_left), right)));
-                    self.extras_retry_until.set(Some(now + SAMPLE_INTERVAL));
-                    self.last_request.set(None);
-                    return;
+                    if self.fits(left, right.unwrap_or(f64::INFINITY)) {
+                        self.edges.set(Some((left, right)));
+                        self.extras_retry_until.set(Some(now + SAMPLE_INTERVAL));
+                        self.last_request.set(None);
+                        return;
+                    }
                 }
             }
             _ => {}
         }
         self.edges.set(None);
         self.extras_retry_until.set(None);
-        self.held.set(false);
-        if self.quick_retries.get() > 0 {
+        if self.panel.isVisible() {
+            // The strip can be all that a probe of the gap found.
+            self.hide();
+            self.held.set(false);
+            self.bar_changed.set(Some(now));
+            self.last_request.set(None);
+        } else if self.quick_retries.get() > 0 {
             self.quick_retries.set(self.quick_retries.get() - 1);
             self.last_request.set(None);
         }
+    }
+
+    /// Whether the strip can stay where it is between these edges.
+    fn fits(&self, left: f64, right: f64) -> bool {
+        let frame = self.panel.frame();
+        frame.size.width > 0.0 && frame.origin.x >= left && frame.max().x <= right
+    }
+
+    /// The left edge of this app's own icon, while it shows in the menu bar.
+    fn icon_start(&self, screen: &NSScreen, mtm: MainThreadMarker) -> Option<f64> {
+        let frame = screen.frame();
+        self.chart
+            .borrow()
+            .as_ref()
+            .and_then(|item| item.button(mtm))
+            .and_then(|button| button.window())
+            .map(|window| window.frame())
+            .filter(|bounds| {
+                (bounds.max().y - frame.max().y).abs() <= 1.0
+                    && bounds.size.width > 0.0
+                    && (frame.origin.x..frame.max().x).contains(&bounds.origin.x)
+            })
+            .map(|bounds| bounds.origin.x)
     }
 
     fn tick(&self, mtm: MainThreadMarker, force_layout: bool) {
@@ -371,6 +409,19 @@ impl Placement {
             self.invalidate();
         }
         let now = Instant::now();
+        let screen = NSScreen::screens(mtm).firstObject();
+        let icon = screen
+            .as_ref()
+            .and_then(|screen| self.icon_start(screen, mtm));
+        let icon_moved = self.icon.replace(icon) != icon;
+        if icon_moved {
+            // The items before it may have moved too, and by any distance. A new
+            // epoch also has the worker forget where it last saw each of them.
+            self.bar_changed.set(Some(now));
+            self.display_epoch
+                .set(self.display_epoch.get().wrapping_add(1));
+            self.invalidate();
+        }
         let sample = self.replies.try_recv().ok();
         let received = sample.is_some();
         if let Some(sample) = sample {
@@ -387,17 +438,22 @@ impl Placement {
         }
         let due = !self.pending.get()
             && self
+                .bar_changed
+                .get()
+                .is_none_or(|changed| changed.elapsed() >= SETTLE)
+            && self
                 .last_request
                 .get()
                 .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL);
-        if !force_layout && !layout_changed && !received && !retry_expired && (!available || !due) {
+        let changed = force_layout || layout_changed || icon_moved || received || retry_expired;
+        if !changed && (!available || !due) {
             return;
         }
         let Some(owner) = owner.filter(|_| available) else {
             self.hide();
             return;
         };
-        let Some(screen) = NSScreen::screens(mtm).firstObject() else {
+        let Some(screen) = screen else {
             self.hide();
             return;
         };
@@ -405,19 +461,6 @@ impl Placement {
         let top = frame.max().y;
         let bar =
             (top - screen.visibleFrame().max().y).max(NSStatusBar::systemStatusBar().thickness());
-        let chart = self
-            .chart
-            .borrow()
-            .as_ref()
-            .and_then(|item| item.button(mtm))
-            .and_then(|button| button.window())
-            .map(|window| window.frame())
-            .filter(|bounds| {
-                (bounds.max().y - top).abs() <= 1.0
-                    && bounds.size.width > 0.0
-                    && (frame.origin.x..frame.max().x).contains(&bounds.origin.x)
-            })
-            .map(|bounds| bounds.origin.x);
         if due {
             self.pending.set(
                 self.requests
@@ -427,7 +470,7 @@ impl Placement {
                         owner,
                         width: frame.size.width,
                         height: bar,
-                        chart,
+                        icon,
                     })
                     .is_ok(),
             );
@@ -437,7 +480,7 @@ impl Placement {
             self.hide();
             return;
         };
-        let Some(right) = chart.into_iter().chain(extras).reduce(f64::min) else {
+        let Some(right) = icon.into_iter().chain(extras).reduce(f64::min) else {
             self.held.set(false);
             self.hide();
             return;
@@ -452,9 +495,7 @@ impl Placement {
         let old = self.panel.frame();
         let waiting_for_extras = self.extras_retry_until.get().is_some();
         let anchored = (self.held.get() || waiting_for_extras)
-            && old.size.width > 0.0
-            && old.origin.x >= left
-            && old.max().x <= right
+            && self.fits(left, right)
             && housing.is_none_or(|(start, end)| old.max().x <= start || old.origin.x >= end)
             && (old.max().y - top).abs() <= 1.0
             && old.size.height == bar;

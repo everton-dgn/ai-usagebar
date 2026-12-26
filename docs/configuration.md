@@ -41,9 +41,10 @@ um provedor. Esse filtro não troca a sessão ativa. A centralização depende d
 Acessibilidade. Use a orientação nativa se o aplicativo indicar falta de acesso.
 Em tela cheia ou quando a faixa de provedores não cabe entre os menus e os
 ícones do macOS, ela se oculta. A faixa reaparece no centro do espaço livre
-quando volta a caber. Enquanto o macOS não permite medir os menus, use o
-ícone principal do AI Usage. A faixa fica no monitor principal e acompanha
-o modo de apresentação do aplicativo em primeiro plano.
+quando volta a caber. Ela também some por um instante quando o ícone principal
+muda de lugar, até medir a barra de novo. Enquanto o macOS não permite medir os
+menus, use o ícone principal do AI Usage. A faixa fica no monitor principal e
+acompanha o modo de apresentação do aplicativo em primeiro plano.
 
 ## Atualização e alertas
 

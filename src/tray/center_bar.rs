@@ -15,8 +15,8 @@ use objc2_app_kit::{
     NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue,
-    NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSTimer,
+    MainThreadMarker, NSDate, NSNotification, NSNotificationCenter, NSObjectProtocol,
+    NSOperationQueue, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSTimer,
 };
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
@@ -203,7 +203,8 @@ impl CenterBar {
                     )
                 };
                 if name.isEqualToString(activation) {
-                    placement.bar_state_changed(mtm);
+                    placement.bar.expire();
+                    placement.tick(mtm, false);
                     return;
                 }
                 if quits_another_app(notification) {
@@ -222,10 +223,6 @@ impl CenterBar {
                 placement.tick(mtm, true);
             })
         };
-        let watch = {
-            let placement = placement.clone();
-            menu_space::BarWatch::new(mtm, move || placement.bar_state_changed(mtm))
-        };
         let on_tick = {
             let placement = placement.clone();
             RcBlock::new(move |_: NonNull<NSTimer>| placement.tick(mtm, false))
@@ -237,6 +234,16 @@ impl CenterBar {
             // Also while one of this app's own menus is open.
             NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
             timer
+        };
+        // A report can come in the middle of a tick, so it is the next one that
+        // acts on it, at once.
+        let watch = {
+            let placement = placement.clone();
+            let timer = timer.clone();
+            menu_space::BarWatch::new(mtm, move || {
+                placement.bar.expire();
+                timer.setFireDate(&NSDate::now());
+            })
         };
         let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
         let queue = NSOperationQueue::mainQueue();
@@ -467,14 +474,6 @@ impl Placement {
                     && (frame.origin.x..frame.max().x).contains(&bounds.origin.x)
             })
             .map(|bounds| bounds.origin.x)
-    }
-
-    /// The system reported that the bar hid or showed, that its menus are now
-    /// another app's, or that one came to the front. The last can come before
-    /// the menus change, which has a report of its own.
-    fn bar_state_changed(&self, mtm: MainThreadMarker) {
-        self.bar.expire();
-        self.tick(mtm, false);
     }
 
     fn tick(&self, mtm: MainThreadMarker, force_layout: bool) {

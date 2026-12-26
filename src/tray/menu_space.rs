@@ -56,24 +56,29 @@ pub fn bar_available(mtm: MainThreadMarker) -> bool {
 /// millisecond to tell each, so the answer holds until `BarWatch` reports a
 /// change. In case one goes unreported, it does not hold for long.
 #[derive(Default)]
-pub struct BarState(Cell<Option<(Instant, bool, Option<i32>)>>);
+pub struct BarState {
+    answer: Cell<Option<(Instant, bool, Option<i32>)>>,
+    expired: Cell<bool>,
+}
 
 const BAR_STATE_RECHECK: Duration = Duration::from_millis(750);
 
 impl BarState {
     pub fn get(&self, ask: impl FnOnce() -> (bool, Option<i32>)) -> (bool, Option<i32>) {
-        if let Some((asked, available, owner)) = self.0.get()
+        // Before asking: the answer can miss a change reported meanwhile.
+        if !self.expired.take()
+            && let Some((asked, available, owner)) = self.answer.get()
             && asked.elapsed() < BAR_STATE_RECHECK
         {
             return (available, owner);
         }
         let (available, owner) = ask();
-        self.0.set(Some((Instant::now(), available, owner)));
+        self.answer.set(Some((Instant::now(), available, owner)));
         (available, owner)
     }
 
     pub fn expire(&self) {
-        self.0.set(None);
+        self.expired.set(true);
     }
 }
 
@@ -95,7 +100,7 @@ define_class!(
             _change: Option<&AnyObject>,
             _context: *mut c_void,
         ) {
-            // AppKit reports from the main run loop, which the callback needs.
+            // AppKit reports on the main thread, where what this calls lives.
             if MainThreadMarker::new().is_some() {
                 (self.ivars())();
             }
@@ -107,14 +112,13 @@ define_class!(
 /// front hides or shows it.
 pub struct BarWatch {
     observer: Retained<BarObserver>,
-    observed: [(Retained<NSObject>, &'static NSString); 2],
+    observed: Observed,
 }
+
+type Observed = [(Retained<NSObject>, &'static NSString); 2];
 
 impl BarWatch {
     pub fn new(mtm: MainThreadMarker, changed: impl Fn() + 'static) -> Self {
-        let observer = BarObserver::alloc(mtm).set_ivars(Box::new(changed));
-        // SAFETY: NSObject's init takes no arguments and returns the object.
-        let observer: Retained<BarObserver> = unsafe { msg_send![super(observer), init] };
         let app = NSApplication::sharedApplication(mtm);
         let observed = [
             (
@@ -126,6 +130,13 @@ impl BarWatch {
                 ns_string!("menuBarOwningApplication"),
             ),
         ];
+        Self::over(mtm, observed, changed)
+    }
+
+    pub fn over(mtm: MainThreadMarker, observed: Observed, changed: impl Fn() + 'static) -> Self {
+        let observer = BarObserver::alloc(mtm).set_ivars(Box::new(changed));
+        // SAFETY: NSObject's init takes no arguments and returns the object.
+        let observer: Retained<BarObserver> = unsafe { msg_send![super(observer), init] };
         for (object, key) in &observed {
             // SAFETY: the observer handles any key, and outlives the observation
             // that `drop` ends.
@@ -145,7 +156,7 @@ impl BarWatch {
 impl Drop for BarWatch {
     fn drop(&mut self) {
         for (object, key) in &self.observed {
-            // SAFETY: `new` registered this observer for this key.
+            // SAFETY: `over` registered this observer for this key.
             unsafe { object.removeObserver_forKeyPath(&self.observer, key) };
         }
     }
@@ -795,15 +806,26 @@ mod tests {
     fn the_state_of_the_bar_holds_until_it_expires() {
         let state = BarState::default();
         let ask = |owner| state.get(|| (true, Some(owner)));
+        let age = |millis| {
+            let (asked, available, owner) = state.answer.get().unwrap();
+            let asked = asked - Duration::from_millis(millis);
+            state.answer.set(Some((asked, available, owner)));
+        };
         assert_eq!(ask(1), (true, Some(1)));
         assert_eq!(ask(2), (true, Some(1)), "nothing changed since");
         state.expire();
         assert_eq!(ask(2), (true, Some(2)), "a change was reported");
-        let (asked, available, owner) = state.0.get().unwrap();
-        state
-            .0
-            .set(Some((asked - BAR_STATE_RECHECK, available, owner)));
+        age(650);
+        assert_eq!(ask(3), (true, Some(2)), "it held for too short");
+        age(100);
         assert_eq!(ask(3), (true, Some(3)), "a change went unreported");
+        state.expire();
+        let meanwhile = state.get(|| {
+            state.expire();
+            (true, Some(4))
+        });
+        assert_eq!(meanwhile, (true, Some(4)));
+        assert_eq!(ask(5), (true, Some(5)), "the answer missed a change");
     }
 
     #[test]

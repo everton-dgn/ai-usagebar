@@ -41,7 +41,12 @@ mod menu_space {
         MenuEnd, UnreadStatusItems, accessibility_prompt, centered_x, free_span, stable_menu_end,
     };
     use objc2_foundation::MainThreadMarker;
-    use std::{cell::RefCell, rc::Rc, sync::Mutex, time::Instant};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        sync::Mutex,
+        time::Instant,
+    };
 
     pub struct Fixture<T>(Mutex<T>);
     impl<T: Copy> Fixture<T> {
@@ -67,8 +72,9 @@ mod menu_space {
     pub static HOUSING: Fixture<Option<(f64, f64)>> = Fixture::new(None);
     /// The strip looks at the state of the bar once per tick, and nowhere else.
     pub static TICKS: Fixture<u64> = Fixture::new(0);
-    /// How often that took asking the system.
+    /// How often that took asking the system whether it shows, and for whom.
     pub static ASKED: Fixture<u64> = Fixture::new(0);
+    pub static ASKED_OWNER: Fixture<u64> = Fixture::new(0);
     /// When the last scan began, and for which layout of the bar.
     pub static LAST_SCAN: Fixture<Option<(Instant, u64)>> = Fixture::new(None);
     pub fn trusted() -> bool {
@@ -84,6 +90,10 @@ mod menu_space {
         BAR_AVAILABLE.get()
     }
     pub fn menu_owner() -> Option<i32> {
+        ASKED_OWNER.set(ASKED_OWNER.get() + 1);
+        if let Some(meanwhile) = MEANWHILE.take() {
+            meanwhile();
+        }
         MENU_OWNER.get()
     }
 
@@ -101,6 +111,12 @@ mod menu_space {
 
     thread_local! {
         static WATCHING: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+        static MEANWHILE: Cell<Option<fn()>> = const { Cell::new(None) };
+    }
+    /// Runs `act` once the system has said whether the bar shows, and before it
+    /// says for whom.
+    pub fn during_the_next_answer(act: fn()) {
+        MEANWHILE.set(Some(act));
     }
     pub struct BarWatch;
     impl BarWatch {
@@ -255,36 +271,42 @@ fn main() {
     );
     drop(guide);
     // The watch hears of both properties, and stops observing them as it ends.
+    // AppKit observes them too, so only other objects can show the latter.
     {
+        use native_menu_space::BarWatch;
         use objc2_foundation::{
             NSObject, NSObjectNSKeyValueObserverNotification,
-            NSObjectNSKeyValueObservingCustomization, NSObjectProtocol, NSString, ns_string,
+            NSObjectNSKeyValueObservingCustomization, ns_string,
         };
-        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
-        let observed: [(&NSObject, _); 2] = [
-            (&app, ns_string!("currentSystemPresentationOptions")),
-            (&workspace, ns_string!("menuBarOwningApplication")),
+        let keys = [
+            ns_string!("currentSystemPresentationOptions"),
+            ns_string!("menuBarOwningApplication"),
         ];
-        let reports = Rc::new(Cell::new(0));
-        let heard = reports.clone();
-        let watch = native_menu_space::BarWatch::new(mtm, move || heard.set(heard.get() + 1));
-        for (object, key) in observed {
-            object.willChangeValueForKey(key);
-            object.didChangeValueForKey(key);
-        }
-        assert_eq!(reports.get(), 2, "the watch missed a change");
-        let watched = || {
-            observed.map(|(object, key)| {
-                let info = object.observationInfo().cast::<NSObject>();
-                // SAFETY: null, or an object that lists the observers of this one.
-                unsafe { info.as_ref() }
-                    .and_then(|info| info.description().downcast::<NSString>().ok())
-                    .is_some_and(|list| list.containsString(key))
-            })
+        let change = |objects: [&NSObject; 2]| {
+            for (object, key) in objects.into_iter().zip(keys) {
+                object.willChangeValueForKey(key);
+                object.didChangeValueForKey(key);
+            }
         };
-        assert_eq!(watched(), [true; 2]);
+        let reports = Rc::new(Cell::new(0));
+        let count = || {
+            let reports = reports.clone();
+            move || reports.set(reports.get() + 1)
+        };
+        let watch = BarWatch::new(mtm, count());
+        change([&app, &objc2_app_kit::NSWorkspace::sharedWorkspace()]);
+        assert_eq!(reports.take(), 2, "the watch missed a change");
         drop(watch);
-        assert_eq!(watched(), [false; 2], "the watch left an observer behind");
+        let objects = keys.map(|_| NSObject::new());
+        let observed = || objects.each_ref().map(|it| !it.observationInfo().is_null());
+        assert_eq!(observed(), [false; 2]);
+        let pairs = [(objects[0].clone(), keys[0]), (objects[1].clone(), keys[1])];
+        let watch = BarWatch::over(mtm, pairs, count());
+        assert_eq!(observed(), [true; 2]);
+        change(objects.each_ref().map(|it| &**it));
+        assert_eq!(reports.take(), 2);
+        drop(watch);
+        assert_eq!(observed(), [false; 2], "the watch left an observer behind");
     }
     let chart = tray_icon::TrayIconBuilder::new()
         .with_icon(tray_icon::Icon::from_rgba(vec![255; 16 * 16 * 4], 16, 16).unwrap())
@@ -1174,49 +1196,125 @@ fn main() {
     wait_for("leaving fullscreen restores the current placement", || {
         centered(shifted_left, right - 50.0)
     });
-    // The strip leaves as soon as it hears of either change, from the system or
-    // from an app coming to the front. It does not take long without either.
+    // The strip acts on either change at the first tick after the system reports
+    // it, and as an app comes to the front. It also asks by itself every 750 ms,
+    // which is five or six ticks.
+    let ticked = || {
+        let seen = menu_space::TICKS.get();
+        wait_for("the strip checks the bar", || {
+            menu_space::TICKS.get() > seen
+        });
+    };
     let activate = || unsafe {
         workspace.postNotificationName_object(
             objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
             None,
         );
     };
-    for hears in [
-        Some(&menu_space::report_change as &dyn Fn()),
-        Some(&activate),
-        None,
-    ] {
-        for change in [
-            || menu_space::BAR_AVAILABLE.set(false),
-            || menu_space::MENU_OWNER.set(Some(46)),
-        ] {
-            let since = std::time::Instant::now();
-            change();
-            if let Some(hears) = hears {
-                hears();
-                assert!(!panel.isVisible(), "the strip ignored what it heard");
-            }
-            wait_for("the strip notices by itself", || !panel.isVisible());
-            assert!(
-                since.elapsed() < std::time::Duration::from_millis(1500),
-                "the strip took {:?} to notice",
-                since.elapsed()
-            );
-            menu_space::BAR_AVAILABLE.set(true);
-            menu_space::MENU_OWNER.set(Some(44));
-            menu_space::report_change();
-            wait_for("the strip returns once the change is undone", || {
-                centered(shifted_left, right - 50.0)
-            });
+    let ask_again = || {
+        menu_space::report_change();
+        let asked = menu_space::ASKED.get();
+        wait_for("the strip asks the system again", || {
+            menu_space::ASKED.get() > asked
+        });
+    };
+    let leaves_within = |ticks: u64, label: &str| {
+        let seen = menu_space::TICKS.get();
+        wait_for(label, || !panel.isVisible());
+        let took = menu_space::TICKS.get() - seen;
+        assert!(took <= ticks, "{label}: only after {took} ticks");
+    };
+    let undo = || {
+        if !menu_space::BAR_AVAILABLE.get() {
+            ticked();
+            ticked();
+            assert!(!panel.isVisible(), "the strip returned to a hidden bar");
         }
+        menu_space::BAR_AVAILABLE.set(true);
+        menu_space::MENU_OWNER.set(Some(44));
+        menu_space::EXTRAS_START.set(Some(right - 50.0));
+        menu_space::report_change();
+        wait_for("the strip returns once the change is undone", || {
+            centered(shifted_left, right - 50.0)
+        });
+        ask_again();
+    };
+    ask_again();
+    for change in [
+        || menu_space::BAR_AVAILABLE.set(false),
+        || menu_space::MENU_OWNER.set(Some(46)),
+    ] {
+        change();
+        menu_space::report_change();
+        leaves_within(1, "a reported change hides the strip");
+        undo();
+        change();
+        activate();
+        assert!(!panel.isVisible(), "the strip ignored an activation");
+        undo();
+        change();
+        leaves_within(6, "an unreported change hides the strip");
+        undo();
     }
-    let (looked, asked) = (menu_space::TICKS.get(), menu_space::ASKED.get());
+    // That tick comes at once, instead of 150 ms after the last.
+    let soonest = (0..3).map(|_| {
+        ticked();
+        let reported = std::time::Instant::now();
+        menu_space::report_change();
+        ticked();
+        reported.elapsed()
+    });
+    let soonest = soonest.min().unwrap();
+    assert!(
+        soonest < std::time::Duration::from_millis(75),
+        "a report waited {soonest:?} for a tick"
+    );
+    // A report that comes in the middle of a tick is for the next one: while
+    // the system answers, after it said that the bar shows, or as the strip
+    // takes another size.
+    menu_space::during_the_next_answer(|| {
+        menu_space::BAR_AVAILABLE.set(false);
+        menu_space::report_change();
+    });
+    menu_space::report_change();
+    wait_for("the bar hides as the system answers", || {
+        !menu_space::BAR_AVAILABLE.get()
+    });
+    leaves_within(1, "a report while the system answers hides the strip");
+    undo();
+    let resized = block2::RcBlock::new(|_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+        menu_space::BAR_AVAILABLE.set(false);
+        menu_space::report_change();
+    });
+    let notifications = objc2_foundation::NSNotificationCenter::defaultCenter();
+    // SAFETY: without a queue the block runs here, on the main thread, where the
+    // panel resizes.
+    let observer = unsafe {
+        notifications.addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSWindowDidResizeNotification),
+            Some(&panel),
+            None,
+            &resized,
+        )
+    };
+    menu_space::EXTRAS_START.set(Some(shifted_left + panel.frame().size.width - 1.0));
+    wait_for("the bar hides as the strip takes another size", || {
+        !menu_space::BAR_AVAILABLE.get()
+    });
+    // SAFETY: the observer comes from this center.
+    unsafe { notifications.removeObserver(observer.as_ref()) };
+    leaves_within(1, "a report while the strip resizes hides it");
+    undo();
+    // With no change, 12 ticks are 1.8 s: the strip asks two or three times.
+    let asked = || [menu_space::ASKED.get(), menu_space::ASKED_OWNER.get()];
+    let (looked, before) = (menu_space::TICKS.get(), asked());
     wait_for("the strip keeps looking at the bar", || {
         menu_space::TICKS.get() >= looked + 12
     });
-    let asked = menu_space::ASKED.get() - asked;
-    assert!(asked <= 4, "12 ticks asked the system {asked} times");
+    for (now, before) in asked().into_iter().zip(before) {
+        let times = now - before;
+        assert!(times <= 4, "12 ticks asked the system {times} times");
+    }
     menu_space::MENU_END.set(menu_end(Some(left), false));
     menu_space::MENU_OWNER.set(Some(45));
     unsafe {
@@ -1324,12 +1422,6 @@ fn main() {
             objc2_foundation::NSRect::new(origin, original_chart.size),
             true,
         );
-    };
-    let ticked = || {
-        let seen = menu_space::TICKS.get();
-        wait_for("the strip checks the bar", || {
-            menu_space::TICKS.get() > seen
-        });
     };
     let before =
         |own: Option<f64>, others: f64| centered(left, own.map_or(others, |x| x.min(others)));

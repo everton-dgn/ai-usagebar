@@ -448,17 +448,16 @@ impl VendorId {
     /// One sentence telling the user where this provider's credential comes
     /// from, for a UI that has an error card and no room for a manual.
     ///
-    /// The app reads credentials other products already saved on this Mac; it
-    /// has no sign-in flow or API-key field of its own. So the sentence names a
+    /// The app reads credentials other products already saved on this Mac. It
+    /// has no API-key field, and only starts a sign-in for the Claude Code and
+    /// Codex accounts, whose cards say so instead. So the sentence names a
     /// graphical app to sign in to where one exists, and otherwise states the
     /// limitation. It never asks the user to run a command or edit a file. The
     /// match is exhaustive, so a new provider cannot be added without saying
     /// where its credential comes from.
     pub const fn sign_in_hint(self) -> &'static str {
         match self {
-            VendorId::Anthropic => {
-                "Needs a saved Claude Code sign-in on this Mac. Signing in is not available in this app."
-            }
+            VendorId::Anthropic => "Needs a saved Claude Code sign-in on this Mac.",
             VendorId::Openai => "Sign in to the Codex app on this Mac, then Refresh.",
             VendorId::Copilot => {
                 "Needs a saved GitHub CLI sign-in with Copilot access. Signing in is not available \

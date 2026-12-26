@@ -643,7 +643,8 @@ pub fn adopt_current(
         .read_default()?
         .ok_or_else(|| {
             AppError::Credentials(
-                "the default Claude Code credential slot is empty; a Claude Code sign-in is needed, which this app cannot do".into(),
+                "the default Claude Code credential slot is empty; a Claude Code sign-in is needed"
+                    .into(),
             )
         })
         .and_then(|blob| {

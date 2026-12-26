@@ -497,7 +497,7 @@ fn fallback_to_cache_silent(
 fn rotated_token_lost_message(err: &AppError) -> String {
     format!(
         "refreshed token could not be saved ({err}); the rotated refresh token is \
-         lost, so a new Claude Code sign-in is needed, which this app cannot do"
+         lost, so a new Claude Code sign-in is needed"
     )
 }
 
@@ -520,10 +520,7 @@ fn handle_auth_failure(cache: &Cache, plan_label: String, transient: bool) -> Re
     let original = if transient {
         AppError::Transport("no cache and refresh failed transiently".into())
     } else {
-        AppError::Credentials(
-            "token refresh failed; a new Claude Code sign-in is needed, which this app cannot do"
-                .into(),
-        )
+        AppError::Credentials("token refresh failed; a new Claude Code sign-in is needed".into())
     };
     crate::outcome::fallback(cache, None, original, |bytes| {
         parse_payload(bytes, plan_label)

@@ -42,7 +42,7 @@ mod menu_space {
         stable_menu_end,
     };
     use objc2_foundation::MainThreadMarker;
-    use std::{sync::Mutex, time::Instant};
+    use std::{cell::RefCell, rc::Rc, sync::Mutex, time::Instant};
 
     pub struct Fixture<T>(Mutex<T>);
     impl<T: Copy> Fixture<T> {
@@ -64,19 +64,54 @@ mod menu_space {
     pub static OWN_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static EXTRAS_READABLE: Fixture<bool> = Fixture::new(true);
     pub static GAP_TAKEN: Fixture<bool> = Fixture::new(false);
-    /// The strip asks whether the bar shows once per tick, and nowhere else.
+    /// The strip looks at the state of the bar once per tick, and nowhere else.
     pub static TICKS: Fixture<u64> = Fixture::new(0);
+    /// How often that took asking the system.
+    pub static ASKED: Fixture<u64> = Fixture::new(0);
     /// When the last scan began, and for which layout of the bar.
     pub static LAST_SCAN: Fixture<Option<(Instant, u64)>> = Fixture::new(None);
     pub fn trusted() -> bool {
         TRUSTED.get()
     }
     pub fn bar_available(_: MainThreadMarker) -> bool {
-        TICKS.set(TICKS.get() + 1);
+        ASKED.set(ASKED.get() + 1);
         BAR_AVAILABLE.get()
     }
     pub fn menu_owner() -> Option<i32> {
         MENU_OWNER.get()
+    }
+
+    #[derive(Default)]
+    pub struct BarState(super::native_menu_space::BarState);
+    impl BarState {
+        pub fn get(&self, ask: impl FnOnce() -> (bool, Option<i32>)) -> (bool, Option<i32>) {
+            TICKS.set(TICKS.get() + 1);
+            self.0.get(ask)
+        }
+        pub fn expire(&self) {
+            self.0.expire();
+        }
+    }
+
+    thread_local! {
+        static WATCHING: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    }
+    pub struct BarWatch;
+    impl BarWatch {
+        pub fn new(_: MainThreadMarker, changed: impl Fn() + 'static) -> Self {
+            WATCHING.set(Some(Rc::new(changed)));
+            Self
+        }
+    }
+    impl Drop for BarWatch {
+        fn drop(&mut self) {
+            WATCHING.take();
+        }
+    }
+    /// The system reports that the state of the bar changed.
+    pub fn report_change() {
+        let changed = WATCHING.with_borrow(Clone::clone);
+        changed.expect("the strip watches the bar")();
     }
 
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -213,6 +248,38 @@ fn main() {
         "closing the guide must stop its timer"
     );
     drop(guide);
+    // The watch hears of both properties, and stops observing them as it ends.
+    {
+        use objc2_foundation::{
+            NSObject, NSObjectNSKeyValueObserverNotification,
+            NSObjectNSKeyValueObservingCustomization, NSObjectProtocol, NSString, ns_string,
+        };
+        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let observed: [(&NSObject, _); 2] = [
+            (&app, ns_string!("currentSystemPresentationOptions")),
+            (&workspace, ns_string!("menuBarOwningApplication")),
+        ];
+        let reports = Rc::new(Cell::new(0));
+        let heard = reports.clone();
+        let watch = native_menu_space::BarWatch::new(mtm, move || heard.set(heard.get() + 1));
+        for (object, key) in observed {
+            object.willChangeValueForKey(key);
+            object.didChangeValueForKey(key);
+        }
+        assert_eq!(reports.get(), 2, "the watch missed a change");
+        let watched = || {
+            observed.map(|(object, key)| {
+                let info = object.observationInfo().cast::<NSObject>();
+                // SAFETY: null, or an object that lists the observers of this one.
+                unsafe { info.as_ref() }
+                    .and_then(|info| info.description().downcast::<NSString>().ok())
+                    .is_some_and(|list| list.containsString(key))
+            })
+        };
+        assert_eq!(watched(), [true; 2]);
+        drop(watch);
+        assert_eq!(watched(), [false; 2], "the watch left an observer behind");
+    }
     let chart = tray_icon::TrayIconBuilder::new()
         .with_icon(tray_icon::Icon::from_rgba(vec![255; 16 * 16 * 4], 16, 16).unwrap())
         .with_menu_on_left_click(false)
@@ -1079,6 +1146,7 @@ fn main() {
     wait_for("room returns before fullscreen", || {
         centered(shifted_left, right - 50.0)
     });
+    menu_space::report_change();
     menu_space::BAR_AVAILABLE.set(false);
     unsafe {
         workspace.postNotificationName_object(
@@ -1086,7 +1154,11 @@ fn main() {
             None,
         );
     }
-    wait_for("fullscreen hides the panel", || !panel.isVisible());
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    while std::time::Instant::now() < until {
+        assert!(!panel.isVisible(), "the strip showed in fullscreen");
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+    }
     items.sync(&more, &more_tips, true, None);
     assert!(
         !panel.isVisible(),
@@ -1096,6 +1168,49 @@ fn main() {
     wait_for("leaving fullscreen restores the current placement", || {
         centered(shifted_left, right - 50.0)
     });
+    // The strip leaves as soon as it hears of either change, from the system or
+    // from an app coming to the front. It does not take long without either.
+    let activate = || unsafe {
+        workspace.postNotificationName_object(
+            objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
+            None,
+        );
+    };
+    for hears in [
+        Some(&menu_space::report_change as &dyn Fn()),
+        Some(&activate),
+        None,
+    ] {
+        for change in [
+            || menu_space::BAR_AVAILABLE.set(false),
+            || menu_space::MENU_OWNER.set(Some(46)),
+        ] {
+            let since = std::time::Instant::now();
+            change();
+            if let Some(hears) = hears {
+                hears();
+                assert!(!panel.isVisible(), "the strip ignored what it heard");
+            }
+            wait_for("the strip notices by itself", || !panel.isVisible());
+            assert!(
+                since.elapsed() < std::time::Duration::from_millis(1500),
+                "the strip took {:?} to notice",
+                since.elapsed()
+            );
+            menu_space::BAR_AVAILABLE.set(true);
+            menu_space::MENU_OWNER.set(Some(44));
+            menu_space::report_change();
+            wait_for("the strip returns once the change is undone", || {
+                centered(shifted_left, right - 50.0)
+            });
+        }
+    }
+    let (looked, asked) = (menu_space::TICKS.get(), menu_space::ASKED.get());
+    wait_for("the strip keeps looking at the bar", || {
+        menu_space::TICKS.get() >= looked + 12
+    });
+    let asked = menu_space::ASKED.get() - asked;
+    assert!(asked <= 4, "12 ticks asked the system {asked} times");
     menu_space::MENU_END.set(menu_end(Some(left), false));
     menu_space::MENU_OWNER.set(Some(45));
     unsafe {

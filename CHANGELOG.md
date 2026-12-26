@@ -36,6 +36,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 - A leitura dos ícones da barra gasta cerca de um terço da CPU: a lista de
   aplicativos abertos não é mais refeita a cada vez, e os processos sem interface
   são consultados com menos frequência.
+- O macOS avisa quando a barra de menus se esconde ou passa a outro aplicativo.
+  A faixa central reage na hora, e a pergunta que o AI Usage fazia a cada 150 ms
+  passa a ser feita a cada 750 ms, só por garantia.
 - Com o painel fechado, a atualização dos dados não deixa mais o aplicativo
   acordando cerca de 180 vezes por segundo. Vale do macOS 14 em diante.
 - A faixa central volta a aparecer quando o ícone do AI Usage é o primeiro da

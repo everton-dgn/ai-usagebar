@@ -32,8 +32,8 @@ const CENTER_RULE_GAP: f64 = 28.0;
 /// Room a centered button keeps on each side of its content, where the
 /// highlight of an open item shows; taken back out of the row's spacing.
 pub(super) const CENTER_ROOM: f64 = 6.0;
-/// AppKit checks presentation changes cheaply on its own run loop. AX queries
-/// can time out in other processes, so one worker samples the two edges.
+/// Nothing announces that this app's own icon moved, and looking is cheap. AX
+/// queries can time out in other processes, so one worker samples the edges.
 const TICK: f64 = 0.15;
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(750);
 /// How long to wait before reading a bar that this app saw change. The items
@@ -70,6 +70,7 @@ struct Placement {
     shown: Cell<usize>,
     generation: Cell<u64>,
     display_epoch: Cell<u64>,
+    bar: menu_space::BarState,
     menu_owner: Cell<Option<i32>>,
     /// The left edge of this app's own icon on the last tick. Nothing announces
     /// that it moved.
@@ -89,6 +90,7 @@ pub(super) struct CenterBar {
     placement: Rc<Placement>,
     timer: Retained<NSTimer>,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    _watch: menu_space::BarWatch,
 }
 
 impl CenterBar {
@@ -173,6 +175,7 @@ impl CenterBar {
             shown: Cell::new(0),
             generation: Cell::new(0),
             display_epoch: Cell::new(0),
+            bar: menu_space::BarState::default(),
             menu_owner: Cell::new(None),
             icon: Cell::new(None),
             bar_changed: Cell::new(None),
@@ -200,7 +203,7 @@ impl CenterBar {
                     )
                 };
                 if name.isEqualToString(activation) {
-                    placement.tick(mtm, false);
+                    placement.bar_state_changed(mtm);
                     return;
                 }
                 if quits_another_app(notification) {
@@ -218,6 +221,10 @@ impl CenterBar {
                 placement.invalidate();
                 placement.tick(mtm, true);
             })
+        };
+        let watch = {
+            let placement = placement.clone();
+            menu_space::BarWatch::new(mtm, move || placement.bar_state_changed(mtm))
         };
         let on_tick = {
             let placement = placement.clone();
@@ -281,6 +288,7 @@ impl CenterBar {
             placement,
             timer,
             observers,
+            _watch: watch,
         }
     }
 
@@ -447,11 +455,21 @@ impl Placement {
             .map(|bounds| bounds.origin.x)
     }
 
+    /// The system reported that the bar hid or showed, that its menus are now
+    /// another app's, or that one came to the front. The last can come before
+    /// the menus change, which has a report of its own.
+    fn bar_state_changed(&self, mtm: MainThreadMarker) {
+        self.bar.expire();
+        self.tick(mtm, false);
+    }
+
     fn tick(&self, mtm: MainThreadMarker, force_layout: bool) {
-        let available = menu_space::bar_available(mtm);
-        // The workspace's activation event can precede its menu owner update.
-        // Check ownership on each tick before using a reply or cached edges.
-        let owner = menu_space::menu_owner();
+        if force_layout {
+            self.bar.expire();
+        }
+        let (available, owner) = self
+            .bar
+            .get(|| (menu_space::bar_available(mtm), menu_space::menu_owner()));
         let owner_changed = self.menu_owner.replace(owner) != owner;
         let presentation_changed = self.available.replace(available) != available;
         let layout_changed = presentation_changed || owner_changed;

@@ -6,14 +6,21 @@
 //! An unreadable edge cannot establish new space for the overlay.
 
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions,
     NSRunningApplication, NSWorkspace,
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGRect};
-use objc2_foundation::MainThreadMarker;
+use objc2_foundation::{
+    MainThreadMarker, NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration,
+    NSString, ns_string,
+};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
@@ -43,6 +50,105 @@ pub fn bar_available(mtm: MainThreadMarker) -> bool {
             | NSApplicationPresentationOptions::HideMenuBar
             | NSApplicationPresentationOptions::AutoHideMenuBar,
     )
+}
+
+/// Whether the menu bar shows, and whose menus. The system takes about a
+/// millisecond to tell each, so the answer holds until `BarWatch` reports a
+/// change. In case one goes unreported, it does not hold for long.
+#[derive(Default)]
+pub struct BarState(Cell<Option<(Instant, bool, Option<i32>)>>);
+
+const BAR_STATE_RECHECK: Duration = Duration::from_millis(750);
+
+impl BarState {
+    pub fn get(&self, ask: impl FnOnce() -> (bool, Option<i32>)) -> (bool, Option<i32>) {
+        if let Some((asked, available, owner)) = self.0.get()
+            && asked.elapsed() < BAR_STATE_RECHECK
+        {
+            return (available, owner);
+        }
+        let (available, owner) = ask();
+        self.0.set(Some((Instant::now(), available, owner)));
+        (available, owner)
+    }
+
+    pub fn expire(&self) {
+        self.0.set(None);
+    }
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and this class does not
+    // implement Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AiubBarObserver"]
+    #[ivars = Box<dyn Fn()>]
+    struct BarObserver;
+
+    impl BarObserver {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe(
+            &self,
+            _key: Option<&NSString>,
+            _object: Option<&AnyObject>,
+            _change: Option<&AnyObject>,
+            _context: *mut c_void,
+        ) {
+            // AppKit reports from the main run loop, which the callback needs.
+            if MainThreadMarker::new().is_some() {
+                (self.ivars())();
+            }
+        }
+    }
+);
+
+/// Calls back when another app takes the menu bar over, and when the one in
+/// front hides or shows it.
+pub struct BarWatch {
+    observer: Retained<BarObserver>,
+    observed: [(Retained<NSObject>, &'static NSString); 2],
+}
+
+impl BarWatch {
+    pub fn new(mtm: MainThreadMarker, changed: impl Fn() + 'static) -> Self {
+        let observer = BarObserver::alloc(mtm).set_ivars(Box::new(changed));
+        // SAFETY: NSObject's init takes no arguments and returns the object.
+        let observer: Retained<BarObserver> = unsafe { msg_send![super(observer), init] };
+        let app = NSApplication::sharedApplication(mtm);
+        let observed = [
+            (
+                Retained::into_super(Retained::into_super(app)),
+                ns_string!("currentSystemPresentationOptions"),
+            ),
+            (
+                Retained::into_super(NSWorkspace::sharedWorkspace()),
+                ns_string!("menuBarOwningApplication"),
+            ),
+        ];
+        for (object, key) in &observed {
+            // SAFETY: the observer handles any key, and outlives the observation
+            // that `drop` ends.
+            unsafe {
+                object.addObserver_forKeyPath_options_context(
+                    &observer,
+                    key,
+                    NSKeyValueObservingOptions::empty(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        Self { observer, observed }
+    }
+}
+
+impl Drop for BarWatch {
+    fn drop(&mut self) {
+        for (object, key) in &self.observed {
+            // SAFETY: `new` registered this observer for this key.
+            unsafe { object.removeObserver_forKeyPath(&self.observer, key) };
+        }
+    }
 }
 
 /// Where the menus shown in the menu bar end, as Accessibility reports them.
@@ -683,6 +789,21 @@ mod tests {
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+    }
+
+    #[test]
+    fn the_state_of_the_bar_holds_until_it_expires() {
+        let state = BarState::default();
+        let ask = |owner| state.get(|| (true, Some(owner)));
+        assert_eq!(ask(1), (true, Some(1)));
+        assert_eq!(ask(2), (true, Some(1)), "nothing changed since");
+        state.expire();
+        assert_eq!(ask(2), (true, Some(2)), "a change was reported");
+        let (asked, available, owner) = state.0.get().unwrap();
+        state
+            .0
+            .set(Some((asked - BAR_STATE_RECHECK, available, owner)));
+        assert_eq!(ask(3), (true, Some(3)), "a change went unreported");
     }
 
     #[test]

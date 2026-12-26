@@ -320,13 +320,20 @@ async fn fetch_locked(
                 }
             }
             Ok(Err(AppError::Http { status, body })) => {
-                cache.write_last_error(status, &body);
+                let outage = crate::error::is_outage(status);
+                if outage {
+                    cache.write_last_error(status, &body);
+                } else {
+                    // The server words this in many ways, and the popover reads
+                    // the note under a cached reading.
+                    cache.write_last_error(status, &format!("{NEW_SIGN_IN} ({body})"));
+                }
                 if grant_refused {
                     note_refused_snapshot(cache, &creds_source);
                 }
                 return with_oauth_plan(
                     &plan_label,
-                    handle_auth_failure(cache, plan_label.clone(), false),
+                    handle_auth_failure(cache, plan_label.clone(), outage),
                 );
             }
             Ok(Err(e)) if e.is_transient() => {
@@ -513,6 +520,8 @@ fn note_refused_snapshot(cache: &Cache, source: &creds::CredsSource) {
     }
 }
 
+const NEW_SIGN_IN: &str = "a new Claude Code sign-in is needed";
+
 /// The one place a *synthesized* error beats the original: the refresh failed,
 /// and saying a new Claude Code sign-in is needed tells the user what to do
 /// about it, which the underlying OAuth error does not.
@@ -520,7 +529,7 @@ fn handle_auth_failure(cache: &Cache, plan_label: String, transient: bool) -> Re
     let original = if transient {
         AppError::Transport("no cache and refresh failed transiently".into())
     } else {
-        AppError::Credentials("token refresh failed; a new Claude Code sign-in is needed".into())
+        AppError::Credentials(format!("token refresh failed; {NEW_SIGN_IN}"))
     };
     crate::outcome::fallback(cache, None, original, |bytes| {
         parse_payload(bytes, plan_label)

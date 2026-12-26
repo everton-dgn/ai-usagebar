@@ -123,8 +123,15 @@ pub async fn fetch_snapshot_routed(
                 }
             }
             Ok(Err(AppError::Http { status, body })) => {
-                cache.write_last_error(status, &body);
-                return handle_auth_failure(cache, plan_hint.as_deref(), false);
+                let outage = crate::error::is_outage(status);
+                if outage {
+                    cache.write_last_error(status, &body);
+                } else {
+                    // The server words this in many ways, and the popover reads
+                    // the note under a cached reading.
+                    cache.write_last_error(status, &format!("{NEW_SIGN_IN} ({body})"));
+                }
+                return handle_auth_failure(cache, plan_hint.as_deref(), outage);
             }
             Ok(Err(e)) if e.is_transient() => {
                 return handle_auth_failure(cache, plan_hint.as_deref(), true);
@@ -251,6 +258,8 @@ fn rotated_token_lost_message(err: &AppError) -> String {
     )
 }
 
+const NEW_SIGN_IN: &str = "sign in to Codex again";
+
 /// The one place a *synthesized* error beats the original: the refresh failed,
 /// and "sign in to Codex again" tells the user what to do about it, which the
 /// underlying OAuth error does not.
@@ -262,7 +271,7 @@ fn handle_auth_failure(
     let original = if transient {
         AppError::Transport("openai: no cache and refresh failed transiently".into())
     } else {
-        AppError::Credentials("openai: token refresh failed; sign in to Codex again".into())
+        AppError::Credentials(format!("openai: token refresh failed; {NEW_SIGN_IN}"))
     };
     crate::outcome::fallback(cache, None, original, |bytes| {
         parse_payload(bytes, plan_hint)

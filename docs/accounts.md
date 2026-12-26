@@ -44,7 +44,8 @@ não cadastra nem ativa contas.
 
 Quando a sessão de uma conta do Claude Code ou do Codex expira, a barra mostra
 um triângulo laranja no canto inferior direito do ícone do provedor.
-Uma conta sem leitura salva aparece só com o ícone e o triângulo.
+Uma conta sem leitura salva aparece só com o ícone e o triângulo. A conta
+padrão em que ninguém entrou ainda fica fora da barra.
 
 Há dois caminhos para o login, e os dois abrem a página no navegador:
 
@@ -52,14 +53,16 @@ Há dois caminhos para o login, e os dois abrem a página no navegador:
 - na barra, o clique direito no item da conta, que mostra o nome do perfil do
   Chrome e permite escolher outro em **Entrar em outro perfil**.
 
-O perfil vem, nesta ordem, do arquivo `.chrome-profile` na pasta da conta (uma
-linha com a pasta do perfil, como `Profile 6`), do único perfil existente ou do
-único perfil conectado ao Google com o e-mail da conta. Sem nenhum deles, o
+O perfil vem, nesta ordem, do arquivo em que o aplicativo o guarda (uma linha
+com a pasta do perfil, como `Profile 6`), do único perfil existente ou do único
+perfil conectado ao Google com o e-mail da conta. O arquivo é `.chrome-profile`
+na pasta da conta do Claude Code e, no Codex, `.auth.json.chrome-profile` ao
+lado do `auth.json`, com o nome do arquivo de sessão da conta. Sem nenhum deles, o
 aplicativo pergunta. O perfil escolhido fica nesse arquivo quando o login
 termina. Sem o Chrome, a página abre no navegador padrão.
 
 O macOS 27 impede que outros aplicativos leiam a pasta do Chrome e não pede
-autorização. Enquanto isso vale, só o perfil do arquivo `.chrome-profile`
+autorização. Enquanto isso vale, só o perfil guardado nesse arquivo
 funciona: o menu não mostra o nome dele e oferece **Entrar pelo navegador
 padrão**. Para escolher entre os perfis, use **Permitir a escolha do perfil do
 Chrome…** e ligue **Google Chrome** em **Ajustes do Sistema > Privacidade e
@@ -69,11 +72,14 @@ perfis, com o nome e o e-mail de cada um.
 Quem conduz o login é o próprio Claude Code ou Codex instalado no Mac; o
 aplicativo não recebe a senha. O Claude Code grava a sessão no lugar em que o
 aplicativo lê a conta. O Codex faz o login numa pasta temporária, e o aplicativo
-só guarda a sessão se ela for da mesma conta. Se o navegador autorizar outra
-conta, o cartão avisa e o próximo clique pergunta o perfil.
+só guarda a sessão se ela estiver completa e for da mesma conta. Se o navegador
+autorizar outra conta, o cartão avisa e o próximo clique pergunta o perfil.
 
 A espera termina em dez minutos, ou quando o aplicativo é fechado. Clicar de
 novo abre outra página e abandona a anterior. O Codex aceita um login por vez.
+Trocar a conta ativa do Claude Code no painel também abandona o login dela que
+estiver em andamento. Uma troca feita fora do aplicativo não faz isso: termine o
+login antes.
 
 O login renova contas já cadastradas. Cadastrar uma conta nova continua fora da
 interface.

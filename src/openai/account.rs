@@ -415,22 +415,44 @@ pub fn store_sign_in(
         AppError::Credentials("the new Codex login has no account id".into())
             .for_account(AccountFailure::UnidentifiedLogin)
     })?;
+    // Only a login that this app can read back may replace one.
+    let login: crate::openai::creds::AuthFile = serde_json::from_slice(blob)
+        .map_err(|_| AppError::Credentials("the new Codex login is not complete".into()))?;
+    let tokens = &login.tokens;
+    if [
+        &tokens.access_token,
+        &tokens.refresh_token,
+        &tokens.id_token,
+    ]
+    .iter()
+    .any(|token| token.trim().is_empty())
+    {
+        return Err(AppError::Credentials(
+            "the new Codex login is not complete".into(),
+        ));
+    }
     let default_path = config.resolve_auth_path(None)?;
     let own_path = config.resolve_auth_path(label)?;
     let _locks = lock_dirs([default_path.as_path(), own_path.as_path()].into_iter())
         .map_err(|error| error.for_account(AccountFailure::LockUnavailable))?;
-    if let Some(label) = label {
-        let known = identity(find(&config.accounts, label)?);
-        let taken = config
-            .accounts
-            .iter()
-            .any(|other| other.label != label && identity(other).as_deref() == Some(id.as_str()));
-        if taken || known.is_some_and(|known| known != id) {
-            return Err(
-                AppError::Credentials(format!("this Codex login is not {label:?}'s"))
-                    .for_account(AccountFailure::WrongAccount),
-            );
-        }
+    let known = match label {
+        Some(label) => identity(find(&config.accounts, label)?),
+        None => account_id_in(&default_path),
+    };
+    let taken = config.accounts.iter().any(|other| {
+        Some(other.label.as_str()) != label && identity(other).as_deref() == Some(id.as_str())
+    });
+    let allowed = match (known, label) {
+        // The account in use has its only login in the default slot.
+        (Some(known), None) => known == id,
+        (Some(known), Some(_)) => known == id && !taken,
+        (None, _) => !taken,
+    };
+    if !allowed {
+        return Err(
+            AppError::Credentials("this Codex login is another account's".into())
+                .for_account(AccountFailure::WrongAccount),
+        );
     }
     let path = config.fetch_auth_path(label)?;
     // A link stays a link; the file it points to is the one that Codex reads.
@@ -963,9 +985,8 @@ mod tests {
         assert_eq!(Fixture::refresh_token_at(&fx.default), "new");
         assert!(!fx.accounts[0].codex_auth_path.exists());
 
-        // Nobody decided whose login the default slot holds.
-        store_sign_in(&config, None, auth("acct-other", "rt").as_bytes()).unwrap();
-        assert_eq!(Fixture::refresh_token_at(&fx.default), "rt");
+        store_sign_in(&config, None, auth("acct-main", "newer").as_bytes()).unwrap();
+        assert_eq!(Fixture::refresh_token_at(&fx.default), "newer");
     }
 
     #[test]
@@ -975,12 +996,24 @@ mod tests {
         let config = config(&fx);
         let before = walk(fx.dir.path());
         for (label, blob) in [
-            ("work", auth("acct-main", "rt")),
-            ("work", auth("acct-other", "rt")),
-            ("main", auth("acct-work", "rt")),
+            (Some("work"), auth("acct-main", "rt")),
+            (Some("work"), auth("acct-other", "rt")),
+            (Some("main"), auth("acct-work", "rt")),
+            // The default slot holds the only login of the account in use.
+            (None, auth("acct-other", "rt")),
+            (None, auth("acct-work", "rt")),
         ] {
-            let error = store_sign_in(&config, Some(label), blob.as_bytes()).unwrap_err();
-            assert_eq!(failure(error), AccountFailure::WrongAccount, "{label}");
+            let error = store_sign_in(&config, label, blob.as_bytes()).unwrap_err();
+            assert_eq!(failure(error), AccountFailure::WrongAccount, "{label:?}");
+        }
+        let whole: Value = serde_json::from_str(&auth("acct-work", "rt")).unwrap();
+        for token in ["access_token", "refresh_token", "id_token"] {
+            for missing in [Value::Null, json!(""), json!(" ")] {
+                let mut partial = whole.clone();
+                partial["tokens"][token] = missing;
+                let blob = serde_json::to_vec(&partial).unwrap();
+                store_sign_in(&config, Some("work"), &blob).unwrap_err();
+            }
         }
         let nameless = store_sign_in(&config, Some("work"), b"{}").unwrap_err();
         assert_eq!(failure(nameless), AccountFailure::UnidentifiedLogin);
@@ -1002,5 +1035,12 @@ mod tests {
         store_sign_in(&config, Some("main"), auth("acct-new", "rt").as_bytes()).unwrap();
         let own = &fx.accounts[0].codex_auth_path;
         assert_eq!(account_id_in(own).as_deref(), Some("acct-new"));
+
+        // So does a default slot that holds no login.
+        std::fs::remove_file(&fx.default).unwrap();
+        let taken = store_sign_in(&config, None, auth("acct-work", "rt").as_bytes());
+        assert_eq!(failure(taken.unwrap_err()), AccountFailure::WrongAccount);
+        store_sign_in(&config, None, auth("acct-free", "rt").as_bytes()).unwrap();
+        assert_eq!(account_id_in(&fx.default).as_deref(), Some("acct-free"));
     }
 }

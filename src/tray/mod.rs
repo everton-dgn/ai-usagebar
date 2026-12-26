@@ -19,6 +19,8 @@ mod strip;
 #[cfg(target_os = "macos")]
 mod assets;
 #[cfg(target_os = "macos")]
+mod attempts;
+#[cfg(target_os = "macos")]
 mod center_bar;
 #[cfg(target_os = "macos")]
 mod chrome;
@@ -26,6 +28,8 @@ mod chrome;
 mod host_macos;
 #[cfg(target_os = "macos")]
 mod menu_space;
+#[cfg(target_os = "macos")]
+mod process_group;
 #[cfg(target_os = "macos")]
 mod sign_in;
 #[cfg(target_os = "macos")]

@@ -9,10 +9,6 @@ use serde_json::Value;
 use super::browse;
 use crate::error::Result;
 
-/// The file in an account's own directory that names its Chrome profile, as
-/// Chrome calls the profile's directory: one line, such as `Profile 6`.
-const REMEMBERED: &str = ".chrome-profile";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Profile {
     /// Chrome's name for the profile's directory, which picks it when opening.
@@ -110,15 +106,16 @@ fn is_profile_dir(dir: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The profile the account in `account_dir` signs in with: the one remembered
-/// there, or the only one that is signed in to Google with the account's
+/// The profile an account signs in with: the one named in its file
+/// `remembered` as Chrome calls the profile's directory, in one line such as
+/// `Profile 6`, or the only one that is signed in to Google with the account's
 /// `email`, or that exists at all.
 pub(crate) fn profile_for(
-    account_dir: &Path,
+    remembered: &Path,
     email: Option<&str>,
     profiles: &Profiles,
 ) -> Option<Profile> {
-    let remembered = std::fs::read_to_string(account_dir.join(REMEMBERED)).ok();
+    let remembered = std::fs::read_to_string(remembered).ok();
     let remembered = remembered
         .as_deref()
         .and_then(|text| text.lines().next())
@@ -153,24 +150,16 @@ fn is_gone(path: &Path) -> bool {
     std::fs::metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
-pub(crate) fn remember(account_dir: &Path, profile: &Profile) -> Result<()> {
-    crate::cache::atomic_write(
-        &account_dir.join(REMEMBERED),
-        format!("{}\n", profile.dir).as_bytes(),
-    )
+pub(crate) fn remember(file: &Path, profile: &Profile) -> Result<()> {
+    crate::cache::atomic_write(file, format!("{}\n", profile.dir).as_bytes())
 }
 
-/// Open a sign-in page in `profile`, or in the default browser without one or
-/// when Chrome cannot. Whether the system took it.
-pub(crate) fn open(url: &str, profile: Option<&str>) -> bool {
-    let opens = |profile| {
-        open_command(url, profile)
-            .is_some_and(|mut command| command.status().is_ok_and(|status| status.success()))
-    };
-    opens(profile) || (profile.is_some() && opens(None))
-}
-
-fn open_command(url: &str, profile: Option<&str>) -> Option<Command> {
+/// Opens a sign-in page in `profile`, or in the default browser without one.
+///
+/// WHY: other processes can read `url` in the arguments. Chrome takes a profile
+/// from nowhere else, and the page's address alone gives no session: the secret
+/// that ends the sign-in stays in the CLI.
+pub(crate) fn open_command(url: &str, profile: Option<&str>) -> Option<Command> {
     let url = browse::http_url(url).filter(|url| url.starts_with("https://"))?;
     let mut command = Command::new("/usr/bin/open");
     if let Some(profile) = profile {
@@ -236,7 +225,8 @@ mod tests {
         let listed = parse(STATE.as_bytes());
         let profiles = Profiles::Listed(listed.clone());
         let account = tempfile::tempdir().unwrap();
-        let pick = |email| profile_for(account.path(), email, &profiles).map(|p| p.dir);
+        let remembered = account.path().join(".chrome-profile");
+        let pick = |email| profile_for(&remembered, email, &profiles).map(|p| p.dir);
         let some = |dir: &str| Some(dir.to_owned());
 
         assert_eq!(pick(None), None);
@@ -244,11 +234,11 @@ mod tests {
         assert_eq!(pick(Some("nobody@home.test")), None);
         assert_eq!(pick(Some("ME@home.test ")), some("Default"));
 
-        remember(account.path(), &listed[0]).unwrap();
+        remember(&remembered, &listed[0]).unwrap();
         assert_eq!(pick(Some("me@home.test")), some("Profile 6"));
 
         // One that Chrome no longer has would come back as a new profile.
-        std::fs::write(account.path().join(REMEMBERED), "Profile 99\n").unwrap();
+        std::fs::write(&remembered, "Profile 99\n").unwrap();
         assert_eq!(pick(Some("me@home.test")), some("Default"));
     }
 
@@ -266,9 +256,10 @@ mod tests {
         let blocked = profiles_in(chrome.path());
         assert_eq!(blocked, Profiles::Blocked(chrome.path().to_owned()));
         let account = tempfile::tempdir().unwrap();
+        let file = account.path().join(".chrome-profile");
         let used = |remembered: &str| {
-            std::fs::write(account.path().join(REMEMBERED), remembered).unwrap();
-            let used = profile_for(account.path(), Some("me@home.test"), &blocked);
+            std::fs::write(&file, remembered).unwrap();
+            let used = profile_for(&file, Some("me@home.test"), &blocked);
             (blocked.needs_pick(used.as_ref()), used.map(|p| p.dir))
         };
         assert_eq!(used("Profile 6\n"), (false, Some("Profile 6".to_owned())));
@@ -283,7 +274,7 @@ mod tests {
         let profiles = Profiles::Listed(parse(twice.as_bytes()));
         let account = tempfile::tempdir().unwrap();
         assert_eq!(
-            profile_for(account.path(), Some("a@work.test"), &profiles),
+            profile_for(&account.path().join("none"), Some("a@work.test"), &profiles),
             None
         );
     }

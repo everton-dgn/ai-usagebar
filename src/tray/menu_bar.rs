@@ -408,8 +408,10 @@ fn displayed_entries<'a>(payload: &'a Value, view: &View) -> Vec<&'a Value> {
             .copied()
             .filter(|entry| {
                 // One of the person's own accounts shows that it needs them,
-                // also without a last reading.
-                let own = entry["id"].as_str().is_some_and(|id| id.contains('@'));
+                // also without a last reading. A provider that nobody signed in
+                // to is not theirs just because it is on by default.
+                let own = entry["id"].as_str().is_some_and(|id| id.contains('@'))
+                    || entry["signed_out"] != true;
                 entry.get("status").and_then(Value::as_str) != Some("error")
                     || (own && needs_sign_in(entry))
             })
@@ -1200,6 +1202,8 @@ mod tests {
                 {"type":"metric", "label":"Weekly (7d)", "percent":62, "window_secs":604800}
             ]},
             {"id":"openai", "display_name":"Codex", "status":"error", "sign_in_needed":true},
+            {"id":"anthropic", "display_name":"Claude", "status":"error", "sign_in_needed":true, "signed_out":true},
+            {"id":"openai@new", "display_name":"New", "status":"error", "sign_in_needed":true, "signed_out":true},
             {"id":"openai@down", "display_name":"Down", "status":"error"}
         ]});
         let view = view("", true, true, UsageWindow::Auto, None);
@@ -1212,11 +1216,14 @@ mod tests {
             [
                 ("anthropic@work".to_owned(), None, true),
                 ("anthropic@old".to_owned(), Some("62%".to_owned()), true),
+                ("openai".to_owned(), None, true),
+                ("openai@new".to_owned(), None, true),
             ]
         );
         assert_eq!(
             tooltip(&report, &view, true),
-            "Work · sessão expirada\nOld · 62% · sessão expirada"
+            "Work · sessão expirada\nOld · 62% · sessão expirada\n\
+             Codex · sessão expirada\nNew · sessão expirada"
         );
         assert_eq!(state_note(true, false, false), " · cached");
         assert_eq!(state_note(false, false, false), "");

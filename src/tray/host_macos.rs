@@ -1,14 +1,12 @@
 //! NSStatusItem + WKWebView popover. macOS-only.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
@@ -43,6 +41,7 @@ use wry::{
 };
 
 use super::assets;
+use super::attempts::{self, Attempt, Attempts, vendor_of};
 use super::browse;
 use super::chrome::{Profile, Profiles};
 use super::hotkey::{self, HotkeyBinding};
@@ -103,9 +102,6 @@ enum UserEvent {
     },
 }
 
-/// One sign-in under way. Setting it cancels that one, and only that one.
-type Attempt = Arc<AtomicBool>;
-
 enum WorkerCmd {
     Refresh,
     RefreshEntry(String),
@@ -114,6 +110,9 @@ enum WorkerCmd {
 }
 
 type SharedFacts = Arc<Mutex<HostFacts>>;
+
+/// How long quitting may take to end the sign-ins under way.
+const SIGN_INS_PATIENCE: Duration = Duration::from_secs(3);
 
 fn facts_snapshot(facts: &SharedFacts) -> HostFacts {
     facts.lock().map(|f| f.clone()).unwrap_or_default()
@@ -202,8 +201,7 @@ struct TrayState {
     menu_provider: Option<String>,
     /// The Chrome profiles that menu lists.
     menu_profiles: Vec<String>,
-    /// The sign-ins under way, by report entry.
-    sign_ins: HashMap<String, (Attempt, JoinHandle<()>)>,
+    sign_ins: Attempts,
     /// A provider click is waiting for its tab's height before showing.
     show_pending: bool,
     /// Identifies the render requested by the latest open/close, including a
@@ -341,7 +339,7 @@ fn run_loop() -> Result<(), String> {
         language: "en".into(),
         menu_provider: None,
         menu_profiles: Vec::new(),
-        sign_ins: HashMap::new(),
+        sign_ins: Attempts::default(),
         show_pending: false,
         presentation_revision: 0,
         presentation_screen: "dashboard",
@@ -464,12 +462,8 @@ fn run_loop() -> Result<(), String> {
                 save_panel_size(&mut state);
                 let _ = state.worker.send(WorkerCmd::Shutdown);
                 // Nothing else ends a CLI that still waits for the browser.
-                for (attempt, _) in state.sign_ins.values() {
-                    attempt.store(true, Ordering::Relaxed);
-                }
-                for (_, (_, thread)) in state.sign_ins.drain() {
-                    let _ = thread.join();
-                }
+                let given_up = state.sign_ins.give_up(|_| true);
+                attempts::join_within(given_up, SIGN_INS_PATIENCE);
             }
             _ => {}
         }
@@ -1515,7 +1509,7 @@ fn sign_in_lines(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
     let pt = state.language == "pt-BR";
     let label = |en: &str, br: &str| (if pt { br } else { en }).to_owned();
     let email = facts_snapshot(&state.facts).account_emails.get(id).cloned();
-    let (profiles, used) = sign_in::profiles(id, email.as_deref());
+    let (profiles, used) = sign_in::profiles(id, email);
     let again = label("Sign in again", "Entrar de novo");
     let mut lines = Vec::new();
     let blocked = matches!(profiles, Profiles::Blocked(_));
@@ -1782,11 +1776,13 @@ fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
     let facts = state.facts.clone();
     let proxy = state.proxy.clone();
     let worker = state.worker.clone();
+    let given_up = state.sign_ins.give_up_for_switch(vendor);
     let failed_vendor = vendor.to_string();
     let (vendor, label) = (vendor.to_string(), label.to_string());
     let spawned = std::thread::Builder::new()
         .name("ai-usagebar-tray-account-switch".into())
         .spawn(move || {
+            attempts::join(given_up);
             run_account_switch(&facts, &vendor, &label);
             let _ = proxy.send_event(UserEvent::Facts);
             let _ = worker.send(WorkerCmd::Refresh);
@@ -1811,7 +1807,8 @@ fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
 /// one may be long closed.
 fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page>) {
     let facts = facts_snapshot(&state.facts);
-    if !facts.sign_in_ids.contains(id) {
+    let needed = entry(&state.payload, id).is_some_and(|entry| entry["sign_in_needed"] == true);
+    if !needed || !facts.sign_in_ids.contains(id) {
         return;
     }
     let other_account = SignInFact::Failed(sign_in::Failure::WrongAccount.message());
@@ -1824,54 +1821,52 @@ fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page
         }
         None => sign_in::Page::Known,
     };
-    let vendor = |id: &str| id.split('@').next().unwrap_or("").to_owned();
-    for (other, (attempt, _)) in &state.sign_ins {
-        // Codex can only wait for one sign-in at a time.
-        if other == id || (vendor(id) == "openai" && vendor(other) == "openai") {
-            attempt.store(true, Ordering::Relaxed);
-        }
-    }
-    let attempt = Attempt::default();
-    let spawned = {
-        let (id, attempt) = (id.to_owned(), attempt.clone());
+    let started = {
+        let id = id.to_owned();
         let (facts, proxy) = (state.facts.clone(), state.proxy.clone());
-        std::thread::Builder::new()
-            .name("ai-usagebar-tray-sign-in".into())
-            .spawn(move || {
-                let email = facts_snapshot(&facts).account_emails.get(&id).cloned();
-                let result = match sign_in::run(&id, &page, email.as_deref(), &attempt) {
-                    Ok(sign_in::Outcome::PickProfile(profiles)) => {
-                        let _ = proxy.send_event(UserEvent::PickProfile {
-                            id,
-                            attempt,
-                            profiles,
-                        });
-                        return;
-                    }
-                    Ok(sign_in::Outcome::SignedIn) => {
-                        refresh_account_facts(&facts);
-                        Ok(())
-                    }
-                    Err(failure) => Err(failure),
-                };
-                let _ = proxy.send_event(UserEvent::SignedIn {
-                    id,
-                    attempt,
-                    result,
-                });
-            })
+        state.sign_ins.start(&id.clone(), move |attempt| {
+            // The switch under way may move the login of this account.
+            while is_switching(&facts, vendor_of(&id)) && !attempt.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let email = facts_snapshot(&facts).account_emails.get(&id).cloned();
+            let result = match sign_in::run(&id, &page, email.as_deref(), &attempt) {
+                Ok(sign_in::Outcome::PickProfile(profiles)) => {
+                    let _ = proxy.send_event(UserEvent::PickProfile {
+                        id,
+                        attempt,
+                        profiles,
+                    });
+                    return;
+                }
+                Ok(sign_in::Outcome::SignedIn) => {
+                    refresh_account_facts(&facts);
+                    Ok(())
+                }
+                Err(failure) => Err(failure),
+            };
+            let _ = proxy.send_event(UserEvent::SignedIn {
+                id,
+                attempt,
+                result,
+            });
+        })
     };
-    let fact = match spawned {
-        Ok(thread) => {
-            state.sign_ins.insert(id.to_owned(), (attempt, thread));
-            SignInFact::Waiting
-        }
-        Err(_) => SignInFact::Failed(sign_in::Failure::NotStarted.message()),
+    let fact = if started {
+        SignInFact::Waiting
+    } else {
+        SignInFact::Failed(sign_in::Failure::NotStarted.message())
     };
     with_facts(&state.facts, |f| {
         f.sign_ins.insert(id.to_owned(), fact);
     });
     apply_facts(state);
+}
+
+fn is_switching(facts: &SharedFacts, vendor: &str) -> bool {
+    let facts = facts_snapshot(facts);
+    let mut switches = facts.accounts.iter();
+    switches.any(|fact| fact.vendor == vendor && fact.switching)
 }
 
 /// Leave an entry's sign-in in `fact`, unless a later one took its place.
@@ -1881,12 +1876,8 @@ fn end_sign_in(
     attempt: &Attempt,
     fact: Option<SignInFact>,
 ) -> bool {
-    let current = state
-        .sign_ins
-        .get(id)
-        .is_some_and(|(current, _)| Arc::ptr_eq(current, attempt));
+    let current = state.sign_ins.end(id, attempt);
     if current {
-        state.sign_ins.remove(id);
         with_facts(&state.facts, |f| {
             match fact {
                 Some(fact) => f.sign_ins.insert(id.to_owned(), fact),

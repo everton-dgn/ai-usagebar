@@ -11,18 +11,39 @@ use crate::vendor::{VendorId, VendorOutcome};
 
 /// Fetch and render one tab — returns a `TabState`.
 pub async fn refresh_one(client: &Client, config: &Config, tab: &TabId) -> TabState {
-    match build_outcome(client, config, tab).await {
+    let result = build_outcome(client, config, tab).await;
+    let off_the_wire = result.as_ref().is_ok_and(VendorOutcome::off_the_wire);
+    let now = Utc::now();
+    let state = tab_state(config, tab, result, now);
+    // Every provider refresh reaches this notification hook.
+    // Wire-fresh outcomes only — never cached, stale, or failed ones —
+    // and best-effort by construction: `run` returns nothing and cannot
+    // change this function's result or the caller's exit code.
+    if off_the_wire
+        && config.notifications.enabled
+        && let Some(input) = crate::notify::RefreshInput::from_tab(tab, &state, now)
+    {
+        let _ = crate::notify::run(input, config.notifications.threshold).await;
+    }
+    state
+}
+
+pub(crate) fn tab_state(
+    config: &Config,
+    tab: &TabId,
+    result: Result<VendorOutcome>,
+    now: chrono::DateTime<Utc>,
+) -> TabState {
+    match result {
         Ok(outcome) => {
             // Resolve the cache age (a duration from "now" at fetch time) into an
             // absolute instant ONCE. Without this, sections_for would recompute
             // `Utc::now() - cache_age` on every draw and the displayed time would
             // tick upward in real time instead of holding at the last refresh.
-            let now = Utc::now();
-            let off_the_wire = outcome.off_the_wire();
             let fetched_at = outcome
                 .cache_age
                 .map(|age| now - chrono::Duration::from_std(age).unwrap_or_default());
-            let state = TabState::Ready(Box::new(ReadyTab {
+            TabState::Ready(Box::new(ReadyTab {
                 snapshot: outcome.snapshot,
                 email: outcome.email,
                 stale: outcome.stale,
@@ -36,18 +57,7 @@ pub async fn refresh_one(client: &Client, config: &Config, tab: &TabId) -> TabSt
                     // no balance to meter and no headline to choose.
                     TabSource::Custom { .. } => crate::balance::DisplayPrefs::default(),
                 },
-            }));
-            // Every provider refresh reaches this notification hook.
-            // Wire-fresh outcomes only — never cached, stale, or failed ones —
-            // and best-effort by construction: `run` returns nothing and cannot
-            // change this function's result or the caller's exit code.
-            if off_the_wire
-                && config.notifications.enabled
-                && let Some(input) = crate::notify::RefreshInput::from_tab(tab, &state, now)
-            {
-                let _ = crate::notify::run(input, config.notifications.threshold).await;
-            }
-            state
+            }))
         }
         Err(e) => TabState::error_with_plan(
             crate::display::sanitize_untrusted_field(&e.user_message()),

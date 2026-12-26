@@ -198,11 +198,16 @@ pub fn wrap_report(
 pub(crate) fn attach_host_facts(entry: &mut Value, facts: &HostFacts) {
     attach_sign_in_hint(entry);
     attach_account_email(entry, facts);
-    let can_sign_in = entry["id"]
-        .as_str()
-        .is_some_and(|id| facts.sign_in_ids.contains(id));
+    // A sign-in to Claude Code does nothing for the Desktop app's login.
+    let can_sign_in = entry["desktop"] != true
+        && entry["id"]
+            .as_str()
+            .is_some_and(|id| facts.sign_in_ids.contains(id));
     if can_sign_in && session_ended(entry) {
         entry["sign_in_needed"] = json!(true);
+        if entry["error"].as_str().is_some_and(lacks_login) {
+            entry["signed_out"] = json!(true);
+        }
     }
 }
 
@@ -246,15 +251,29 @@ fn session_ended(entry: &Value) -> bool {
         .map(|(label, value)| format!("{label}: {value}"));
     let error = entry["error"].as_str().map(str::to_owned);
     error.into_iter().chain(notes).any(|text| {
+        let no_login = lacks_login(&text);
         let text = text.to_ascii_lowercase();
-        let passing = ["http 429", "http 5", "rate limited", "too many requests"];
-        let no_login = text.contains("no such file")
-            && ["auth.json", ".credentials.json"]
-                .iter()
-                .any(|file| text.contains(file));
+        let passing = [
+            "http 408",
+            "http 429",
+            "http 5",
+            "rate limited",
+            "too many requests",
+        ];
         !passing.iter().any(|sign| text.contains(sign))
             && (no_login || SESSION_ENDED.iter().any(|sign| text.contains(sign)))
     })
+}
+
+/// Whether `error` says that there is no login at all, rather than one that
+/// ended: that provider may not be in use.
+fn lacks_login(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("no saved claude code login")
+        || (error.contains("no such file")
+            && ["auth.json", ".credentials.json"]
+                .iter()
+                .any(|file| error.contains(file)))
 }
 
 fn attach_account_email(entry: &mut Value, facts: &HostFacts) {
@@ -693,6 +712,130 @@ mod tests {
             let entry = json!({"id": "openai", "status": "error", "error": error});
             assert!(!needs_sign_in(entry), "{error}");
         }
+    }
+
+    /// Whether the entry of a vendor asks for a sign-in after its server gave
+    /// this answer to the refresh of an expired session.
+    async fn asks_after(vendor: &str, status: usize, answer: &str, cached: bool) -> bool {
+        use crate::core::entries::TabId;
+        use crate::vendor::VendorId;
+        let mut server = mockito::Server::new_async().await;
+        let token = server.mock("POST", "/token").with_status(status);
+        let token = token.with_body(answer).create_async().await;
+        let dir = tempfile::tempdir().unwrap();
+        let login = dir.path().join("login.json");
+        let cache = crate::cache::Cache::at(dir.path().join("cache"));
+        cache.ensure_dir().unwrap();
+        let client = reqwest::Client::new();
+        let (usage, endpoint) = (server.url() + "/usage", server.url() + "/token");
+        let (id, result) = if vendor == "openai" {
+            let tokens = json!({"access_token": "a", "refresh_token": "r", "id_token": "i",
+                "expires_at": "2020-01-01T00:00:00Z"});
+            std::fs::write(&login, json!({ "tokens": tokens }).to_string()).unwrap();
+            if cached {
+                let window = json!({"used_percent": 5, "limit_window_seconds": 604_800});
+                let usage = json!({"rate_limit": {"primary_window": window}});
+                cache.write_payload(usage.to_string().as_bytes()).unwrap();
+            }
+            let endpoints = crate::openai::fetch::Endpoints {
+                usage,
+                token: endpoint,
+            };
+            let fetch = crate::openai::fetch::fetch_snapshot(
+                &client,
+                &login,
+                &cache,
+                &endpoints,
+                std::time::Duration::ZERO,
+            );
+            (VendorId::Openai, fetch.await.map(Into::into))
+        } else {
+            let tokens = json!({"accessToken": "a", "refreshToken": "r", "expiresAt": 1});
+            std::fs::write(&login, json!({ "claudeAiOauth": tokens }).to_string()).unwrap();
+            if cached {
+                let usage = json!({"five_hour": {"utilization": 40, "resets_at": null}});
+                cache.write_payload(usage.to_string().as_bytes()).unwrap();
+            }
+            let endpoints = crate::anthropic::fetch::Endpoints {
+                usage,
+                token: endpoint,
+            };
+            let login = crate::anthropic::creds::CredsTarget::Explicit(login);
+            let fetch = crate::anthropic::fetch_snapshot(
+                &client,
+                &login,
+                &cache,
+                &endpoints,
+                std::time::Duration::ZERO,
+            );
+            let result = fetch.await;
+            let snapshot = crate::usage::VendorSnapshot::Anthropic;
+            (VendorId::Anthropic, result.map(|out| out.map(snapshot)))
+        };
+        token.assert_async().await;
+        let (config, now) = (crate::config::Config::default(), chrono::Utc::now());
+        let tab = TabId::vendor(id);
+        let state = crate::core::refresh::tab_state(&config, &tab, result, now);
+        let entry = crate::report::json_row(&tab, &state);
+        assert_eq!(entry["status"] == "ready", cached, "{entry}");
+        let mut host = facts("1", false);
+        host.sign_in_ids = ["anthropic".into(), "openai".into()].into();
+        let report = json!({ "entries": [entry] }).to_string();
+        wrap_report(&report, &host, 0, None)["entries"][0]["sign_in_needed"] == true
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_asks_for_a_sign_in_and_an_outage_does_not() {
+        let revoked = r#"{"error":"invalid_grant","error_description":"Token revoked"}"#;
+        let reused = r#"{"error":{"message":"Your refresh token was already used."}}"#;
+        let please = r#"{"error":{"message":"Busy. Please sign in later."}}"#;
+        for (status, answer, asks) in [
+            (400, revoked, true),
+            (401, reused, true),
+            (408, please, false),
+            (429, please, false),
+            (500, "<html>sign in</html>", false),
+            (503, please, false),
+        ] {
+            for vendor in ["anthropic", "openai"] {
+                for cached in [false, true] {
+                    assert_eq!(
+                        asks_after(vendor, status, answer, cached).await,
+                        asks,
+                        "{vendor} {status} {answer}, cached: {cached}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_login_that_ended_is_told_from_one_that_never_was() {
+        let signed_out = |error: &str| {
+            let mut entry = json!({"id": "openai", "status": "error", "error": error});
+            let mut host = facts("1", false);
+            host.sign_in_ids.insert("openai".into());
+            attach_host_facts(&mut entry, &host);
+            assert_eq!(entry["sign_in_needed"], true, "{error}");
+            entry["signed_out"] == true
+        };
+        let missing = "io error at /Users/x/.codex/auth.json: No such file or directory";
+        assert!(signed_out(missing));
+        assert!(signed_out(crate::anthropic::creds::NO_SAVED_LOGIN_MESSAGE));
+        assert!(!signed_out(
+            "openai: token refresh failed; sign in to Codex again"
+        ));
+        assert!(!signed_out("HTTP 401: authentication rejected"));
+    }
+
+    #[test]
+    fn a_sign_in_to_claude_code_is_not_offered_for_the_login_of_the_desktop_app() {
+        use crate::core::entries::{TabId, TabState};
+        let ended = TabState::error("HTTP 401: authentication rejected");
+        let row = |tab: TabId| crate::report::json_row(&tab, &ended);
+        let (cli, desktop) = (TabId::account("work"), TabId::desktop_account("work"));
+        assert!(needs_sign_in(row(cli)));
+        assert!(!needs_sign_in(row(desktop)));
     }
 
     #[test]

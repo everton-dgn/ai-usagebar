@@ -371,6 +371,13 @@ impl AppExtras {
         self.refused || self.failures >= STALLED_AFTER
     }
 
+    /// The items moved. A host that was not answering still is not, and asking
+    /// it again would only keep the scan waiting.
+    fn forget_place(&mut self) {
+        self.boundary = StatusBoundary::Unread;
+        self.retry_after = self.retry_after.filter(|_| self.silent());
+    }
+
     fn update(&mut self, read: ExtrasRead, now: Instant) {
         self.unlaunched_since = match read {
             ExtrasRead::Unlaunched => self.unlaunched_since.or(Some(now)),
@@ -504,7 +511,7 @@ pub struct StatusItems {
 impl StatusItems {
     fn select_display(&mut self, display_epoch: u64) {
         if self.display_epoch != display_epoch {
-            self.apps.clear();
+            self.apps.values_mut().for_each(AppExtras::forget_place);
             self.display_epoch = display_epoch;
         }
     }
@@ -550,7 +557,7 @@ impl StatusItems {
                 .map(|pid| (pid, known.remove(&pid).unwrap_or_else(|| new(pid))))
                 .collect();
         }
-        self.apps.retain(|&pid, extras| {
+        for (&pid, extras) in &mut self.apps {
             if (owner_changed && pid == owner)
                 || extras.retry_after.is_none_or(|time| Instant::now() >= time)
             {
@@ -565,7 +572,10 @@ impl StatusItems {
                 };
                 extras.update(read, Instant::now());
             }
-            // One that did not answer may have quit since.
+        }
+        // One that did not answer may have quit since, also while the scan was
+        // still reading the others.
+        self.apps.retain(|&pid, extras| {
             (extras.failures == 0 && !extras.refused) || bar.born(pid) == Some(extras.born)
         });
         checked_status_boundary(self.apps.values(), own_start, |right| bar.clear_gap(right))
@@ -1009,7 +1019,8 @@ mod tests {
     struct FakeBar {
         apps: RefCell<Vec<(i32, ExtrasRead)>>,
         launching: Cell<Option<i32>>,
-        quits_when_asked: Cell<Option<i32>>,
+        /// The app that quits once the scan has read this many.
+        quits: Cell<Option<(i32, usize)>>,
         /// The app that was given the pid of one that quit.
         reused: Cell<Option<i32>>,
         asked: RefCell<Vec<i32>>,
@@ -1053,8 +1064,10 @@ mod tests {
                 .find(|app| app.0 == pid)
                 .unwrap()
                 .1;
-            if self.quits_when_asked.get() == Some(pid) {
-                self.apps.borrow_mut().retain(|app| app.0 != pid);
+            if let Some((quits, after)) = self.quits.get()
+                && self.asked.borrow().len() == after
+            {
+                self.apps.borrow_mut().retain(|app| app.0 != quits);
             }
             read
         }
@@ -1157,13 +1170,18 @@ mod tests {
 
     #[test]
     fn an_app_that_quits_during_the_scan_leaves_nothing_unread() {
-        for read in [ExtrasRead::Incomplete(None), ExtrasRead::Refused] {
-            let bar = FakeBar::default();
-            bar.apps
-                .replace(vec![(1, ExtrasRead::Complete(Some(1250.0))), (2, read)]);
-            bar.quits_when_asked.set(Some(2));
-            assert_eq!(StatusItems::default().scan(&bar, 9, None), Ok(Some(1250.0)));
-            assert_eq!(bar.probed.get(), None);
+        // The apps are read in no particular order: in some rounds this one
+        // quits as it answers, and in the others while another one is read.
+        for round in 0..64 {
+            for read in [ExtrasRead::Incomplete(None), ExtrasRead::Refused] {
+                let bar = FakeBar::default();
+                let item = ExtrasRead::Complete(Some(1250.0));
+                bar.apps.replace(vec![(1, item), (2, read), (3, item)]);
+                bar.quits.set(Some((2, 3)));
+                let scan = StatusItems::default().scan(&bar, 9, None);
+                assert_eq!(scan, Ok(Some(1250.0)), "round {round}");
+                assert_eq!(bar.probed.get(), None);
+            }
         }
     }
 
@@ -1253,7 +1271,64 @@ mod tests {
             StatusBoundary::Located(750.0)
         );
         cache.select_display(1);
-        assert!(cache.apps.is_empty());
+        assert_eq!(
+            cache.apps.get(&42).unwrap().boundary,
+            StatusBoundary::Unread
+        );
+    }
+
+    #[test]
+    fn an_app_that_goes_silent_as_the_items_move_has_no_known_place() {
+        let bar = FakeBar::default();
+        let mut items = StatusItems::default();
+        let neighbor = (1, ExtrasRead::Complete(Some(960.0)));
+        bar.apps
+            .replace(vec![neighbor, (2, ExtrasRead::Complete(Some(860.0)))]);
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(860.0)));
+        bar.apps
+            .replace(vec![neighbor, (2, ExtrasRead::Incomplete(None))]);
+        // A passing failure keeps the last answer, until something moves.
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(860.0)));
+        items.select_display(1);
+        assert_eq!(
+            items.scan(&bar, 9, None),
+            Err(UnreadStatusItems::Partial(Some(960.0)))
+        );
+        assert_eq!(bar.probed.get(), None);
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(900.0)));
+        assert_eq!(bar.probed.get(), Some(960.0));
+    }
+
+    #[test]
+    fn a_silent_app_stays_so_as_the_items_move() {
+        for (silent, asked_again) in [
+            (ExtrasRead::Incomplete(None), vec![1, 3]),
+            // A refusal comes back at once.
+            (ExtrasRead::Refused, vec![1, 2, 3]),
+        ] {
+            let bar = FakeBar::default();
+            let mut items = StatusItems::default();
+            let item = |x| ExtrasRead::Complete(Some(x));
+            let others = |x| [(1, item(x)), (3, ExtrasRead::Absent)];
+            bar.apps
+                .replace([&others(960.0)[..], &[(2, item(860.0))]].concat());
+            assert_eq!(items.scan(&bar, 9, None), Ok(Some(860.0)));
+            bar.apps
+                .replace([&others(960.0)[..], &[(2, silent)]].concat());
+            for _ in 0..3 {
+                let _ = items.scan(&bar, 9, None);
+            }
+            assert_eq!(bar.probed.get(), Some(860.0));
+            bar.asked();
+            // The strip does not wait for three more failures, nor counts on the
+            // place where the app was. One that had no items may have them now.
+            items.select_display(1);
+            bar.apps
+                .replace([&others(980.0)[..], &[(2, silent)]].concat());
+            assert_eq!(items.scan(&bar, 9, None), Ok(Some(920.0)));
+            assert_eq!(bar.probed.get(), Some(980.0));
+            assert_eq!(bar.asked(), asked_again);
+        }
     }
 
     #[test]

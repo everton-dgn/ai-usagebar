@@ -23,17 +23,16 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
-- A faixa central acompanha o ícone do AI Usage sem esperar a próxima leitura da
-  barra. Quando ele anda para a esquerda e ela deixa de caber, some em cerca de
-  dois décimos de segundo; se ainda couber, continua no lugar. Uma leitura feita
-  no meio do movimento não a traz de volta antes da hora nem a faz piscar.
+- A faixa central some em até dois décimos de segundo quando o ícone do AI Usage
+  muda de lugar na barra. Em geral volta em menos de meio segundo, com uma leitura
+  feita depois que ele parou. Antes ela esperava a leitura seguinte no lugar
+  antigo, às vezes sobre os ícones que andaram junto.
 - Um aplicativo congelado não prende mais a leitura da barra por três segundos.
-  O ícone de um aplicativo que para de responder só deixa a faixa no lugar
-  enquanto o macOS confirma espaço livre antes dele; se há algo ali, ela some na
-  hora.
-- A leitura dos ícones da barra gasta menos da metade da CPU: os aplicativos
-  abertos não são mais identificados de novo a cada leitura, e os processos sem
-  interface são consultados com menos frequência.
+  Quando um aplicativo com ícone falha três vezes seguidas, ou recusa a leitura,
+  a faixa só continua se o macOS confirmar espaço livre antes dos ícones.
+- A leitura dos ícones da barra gasta cerca de um terço da CPU: a lista de
+  aplicativos abertos não é mais refeita a cada vez, e os processos sem interface
+  são consultados com menos frequência.
 - Com o painel fechado, a atualização dos dados não deixa mais o aplicativo
   acordando cerca de 180 vezes por segundo. Vale do macOS 14 em diante.
 - A faixa central volta a aparecer quando o ícone do AI Usage é o primeiro da

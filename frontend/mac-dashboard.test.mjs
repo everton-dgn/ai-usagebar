@@ -336,7 +336,7 @@ try {
     assert.ok(note.includes(`>Não foi possível trocar para esta conta: ${shownReason}</span>`), note || html);
     // Control, bidi and line-break characters never reach the card; markup stays text.
     assert.doesNotMatch(note, /[\u0000-\u001f\u007f‪-‮⁦-⁩]|<b>/);
-    // No sign-in exists in this app, so the note names no command, terminal or button.
+    // The note names no command, terminal or button.
     assert.doesNotMatch(note, /<button|terminal|`/i);
   }
   // Only the failed target says so: not the account in use, another login, or a running switch.
@@ -375,6 +375,40 @@ try {
   assert.match(frozen, /Em cache/);
   assert.match(frozen, /class="mac-cached-note" title="Refresh token expired">Sessão expirada: /);
   assert.doesNotMatch(frozen, /HTTP 400/);
+  assert.doesNotMatch(frozen, /sign-in-again/);
+
+  // A session that ended has its way back on the card, and only there.
+  const signInCard = (entry, sign_ins) => projectCards(parseHostPayload({
+    entries: [{ id: 'anthropic@work', display_name: 'Work', sign_in_needed: true, ...entry }], sign_ins,
+  }), nowMs)[0];
+  const ended = { stale: true, sections: [
+    { type: 'metric', label: 'Session', percent: 40, severity: 'low' },
+    { type: 'text', label: 'HTTP 400', value: 'Refresh token expired' },
+  ] };
+  const failed = { status: 'error', error: 'HTTP 401: authentication rejected', sections: [] };
+  const views = (shown) => [
+    React.createElement(MacDashboard, { cards: [shown], layout: emptyLayout(), nowMs, payload, focusId: shown.id, onOpenCustomize() {} }),
+    React.createElement(TooltipProvider, {}, React.createElement(ProviderSection, { card: shown, layout: emptyLayout(), nowMs, payload })),
+  ].map((view) => renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' }, view)));
+  for (const entry of [ended, failed]) {
+    for (const html of views(signInCard(entry))) {
+      assert.match(html, /<button[^>]*>Entrar de novo<\/button>/);
+      assert.match(html, /Sessão expirada/);
+      assert.match(html, /Entre de novo para atualizar esta conta\./);
+      assert.doesNotMatch(html, /role="(status|alert)"/);
+    }
+    for (const html of views(signInCard(entry, { 'anthropic@work': { waiting: true, error: '' } }))) {
+      assert.match(html, /<p role="status">Termine o login no navegador\./);
+      assert.match(html, /<button[^>]*>Abrir a página de novo<\/button>/);
+    }
+    for (const html of views(signInCard(entry, { 'anthropic@work': { waiting: false, error: 'The sign-in took too long.' } }))) {
+      assert.match(html, /<p role="alert">O login demorou demais\.<\/p>/);
+      assert.match(html, /<button[^>]*>Entrar de novo<\/button>/);
+    }
+    for (const html of views(signInCard({ ...entry, sign_in_needed: false }, { 'anthropic@work': { waiting: true, error: '' } }))) {
+      assert.doesNotMatch(html, /sign-in-again/);
+    }
+  }
   const fresh = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' },
     React.createElement(MacDashboard, { cards: [card], layout: emptyLayout(), nowMs, payload, focusId: 'anthropic', onOpenCustomize() {} })));
   assert.doesNotMatch(fresh, /mac-cached-note/);

@@ -18,13 +18,14 @@ use objc2_app_kit::{
     NSAttributedStringNSStringDrawing, NSBaselineOffsetAttributeName, NSBezierPath, NSButton,
     NSColor, NSCompositingOperation, NSControl, NSControlStateValueOn, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSImage, NSLineCapStyle, NSMenu, NSMenuItem, NSRectFillUsingOperation, NSResponder,
-    NSStatusBar, NSStatusItem, NSTextAttachment, NSTextField, NSVariableStatusItemLength, NSView,
-    NSWindowOrderingMode,
+    NSImage, NSImageSymbolConfiguration, NSKernAttributeName, NSLineCapStyle, NSMenu, NSMenuItem,
+    NSRectFillUsingOperation, NSResponder, NSStatusBar, NSStatusItem, NSTextAttachment,
+    NSTextField, NSVariableStatusItemLength, NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSData, NSDictionary, NSMutableAttributedString,
-    NSNumber, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString,
+    NSNumber, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRange, NSRect, NSSize,
+    NSString,
 };
 use objc2_quartz_core::{CAAutoresizingMask, CALayer};
 
@@ -42,6 +43,11 @@ const ITEM_ROOM: f64 = 1.25;
 /// Room on each side of a rule, which draws no highlight: providers sit
 /// further from a rule than from another account of their own.
 const RULE_ROOM: f64 = 12.75;
+
+/// Width of the triangle of an account to sign in again, and how far from the
+/// baseline it starts: right under the star of the account in use.
+const SIGN_IN_MARK_SIDE: f64 = 8.0;
+const SIGN_IN_MARK_BOTTOM: f64 = -3.5;
 
 /// What a provider item or its menu reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +167,10 @@ pub enum MenuLine {
         title: String,
         tag: isize,
         checked: bool,
+    },
+    Submenu {
+        title: String,
+        lines: Vec<MenuLine>,
     },
     Separator,
 }
@@ -448,11 +458,39 @@ impl ProviderItems {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
+        let menu = self.menu(mtm, lines);
+        if let Some(session) = session {
+            session.present_menu(button, &menu);
+            return;
+        }
+        let below = NSPoint::new(0.0, button.bounds().size.height + 4.0);
+        // tray-icon highlights on right-down but does not clear it on
+        // right-up. The popover/menu fill must be the only persistent one.
+        button.highlight(false);
+        menu.popUpMenuPositioningItem_atLocation_inView(None, below, Some(button));
+        button.highlight(false);
+    }
+
+    /// Show a menu where the mouse is, for a question the popover asked.
+    pub fn show_menu_at_mouse(&self, lines: &[MenuLine]) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        self.menu(mtm, lines)
+            .popUpMenuPositioningItem_atLocation_inView(None, NSEvent::mouseLocation(), None);
+    }
+
+    fn menu(&self, mtm: MainThreadMarker, lines: &[MenuLine]) -> Retained<NSMenu> {
         let menu = NSMenu::new(mtm);
         menu.setAutoenablesItems(false);
         for line in lines {
             let entry = match line {
                 MenuLine::Separator => NSMenuItem::separatorItem(mtm),
+                MenuLine::Submenu { title, lines } => {
+                    let entry = menu_item(mtm, title, None);
+                    entry.setSubmenu(Some(&self.menu(mtm, lines)));
+                    entry
+                }
                 MenuLine::Heading(title) => {
                     let entry = menu_item(mtm, title, None);
                     entry.setEnabled(false);
@@ -476,16 +514,7 @@ impl ProviderItems {
             };
             menu.addItem(&entry);
         }
-        if let Some(session) = session {
-            session.present_menu(button, &menu);
-            return;
-        }
-        let below = NSPoint::new(0.0, button.bounds().size.height + 4.0);
-        // tray-icon highlights on right-down but does not clear it on
-        // right-up. The popover/menu fill must be the only persistent one.
-        button.highlight(false);
-        menu.popUpMenuPositioningItem_atLocation_inView(None, below, Some(button));
-        button.highlight(false);
+        menu
     }
 }
 
@@ -1163,7 +1192,7 @@ fn rule_after(chips: &[Chip], index: usize, centered: bool) -> bool {
 
 /// A chip as the item's title: its mark and value, or its name and value
 /// where the mark cannot be drawn (SVG needs macOS 14).
-fn chip_title(chip: &Chip) -> Retained<NSMutableAttributedString> {
+pub fn chip_title(chip: &Chip) -> Retained<NSMutableAttributedString> {
     let font = NSFont::menuBarFontOfSize(0.0);
     let font_object: &AnyObject = font.as_ref();
     // SAFETY: NSFontAttributeName is an immutable AppKit constant.
@@ -1211,8 +1240,8 @@ fn chip_title(chip: &Chip) -> Retained<NSMutableAttributedString> {
             }
         }
     }
-    if chip.active_account {
-        title.appendAttributedString(&active_mark());
+    if chip.active_account || chip.sign_in {
+        title.appendAttributedString(&account_marks(chip.active_account, chip.sign_in));
     }
     title
 }
@@ -1270,8 +1299,65 @@ fn level_color(level: Level) -> Option<Retained<NSColor>> {
     Some(unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) })
 }
 
-/// The popover's star for the account in use, small and raised after the value.
-fn active_mark() -> Retained<NSAttributedString> {
+/// The star of the account in use over the triangle of one that needs a new
+/// sign-in, in one narrow column after the value.
+fn account_marks(active: bool, sign_in: bool) -> Retained<NSAttributedString> {
+    let marks = NSMutableAttributedString::new();
+    marks.appendAttributedString(&raised_run(" "));
+    let star = raised_run("★");
+    let column = star.size().width;
+    if active {
+        marks.appendAttributedString(&star);
+    }
+    if let Some(image) = sign_in.then(|| sign_in_image(column)).flatten() {
+        if active {
+            // Back over the star, so both share its column.
+            let back = NSNumber::numberWithDouble(-column);
+            let last = NSRange::new(marks.length() - 1, 1);
+            // SAFETY: the kern attribute takes a number, and the star is there.
+            unsafe { marks.addAttribute_value_range(NSKernAttributeName, &back, last) };
+        }
+        let attachment = NSTextAttachment::new();
+        attachment.setImage(Some(&image));
+        attachment.setBounds(NSRect::new(
+            NSPoint::new(0.0, SIGN_IN_MARK_BOTTOM),
+            image.size(),
+        ));
+        marks.appendAttributedString(&NSAttributedString::attributedStringWithAttachment(
+            &attachment,
+        ));
+    }
+    Retained::into_super(marks)
+}
+
+/// The triangle in the middle of an image as wide as the star's column.
+fn sign_in_image(width: f64) -> Option<Retained<NSImage>> {
+    let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("exclamationmark.triangle.fill"),
+        None,
+    )?;
+    let colors = NSArray::from_slice(&[&*NSColor::blackColor(), &*NSColor::systemOrangeColor()]);
+    let symbol = symbol.imageWithSymbolConfiguration(
+        &NSImageSymbolConfiguration::configurationWithPaletteColors(&colors),
+    )?;
+    let height = SIGN_IN_MARK_SIDE * symbol.size().height / symbol.size().width;
+    let handler = RcBlock::new(move |rect: NSRect| -> Bool {
+        let left = (rect.size.width - SIGN_IN_MARK_SIDE) / 2.0;
+        symbol.drawInRect(NSRect::new(
+            NSPoint::new(left, 0.0),
+            NSSize::new(SIGN_IN_MARK_SIDE, rect.size.height),
+        ));
+        Bool::YES
+    });
+    Some(NSImage::imageWithSize_flipped_drawingHandler(
+        NSSize::new(width.max(SIGN_IN_MARK_SIDE), height),
+        false,
+        &handler,
+    ))
+}
+
+/// The popover's star for the account in use is small and raised.
+fn raised_run(text: &str) -> Retained<NSAttributedString> {
     let font = NSFont::menuBarFontOfSize(8.0);
     let font_object: &AnyObject = font.as_ref();
     let color = NSColor::systemYellowColor();
@@ -1291,7 +1377,7 @@ fn active_mark() -> Retained<NSAttributedString> {
     unsafe {
         NSAttributedString::initWithString_attributes(
             NSAttributedString::alloc(),
-            &NSString::from_str(" ★"),
+            &NSString::from_str(text),
             Some(&attributes),
         )
     }
@@ -1343,15 +1429,11 @@ fn mark_image(svg: &str) -> Option<Retained<NSImage>> {
     ))
 }
 
-/// A chip's tooltip line: its name, its value and whether it is cached.
-pub fn tooltip_line(chip: &Chip) -> String {
+/// A chip's tooltip line: its name, its value and what is wrong with it.
+pub fn tooltip_line(chip: &Chip, portuguese: bool) -> String {
     let line = match &chip.value {
         Some(value) => format!("{} · {value}", chip.name),
         None => chip.name.clone(),
     };
-    if chip.stale {
-        format!("{line} · cached")
-    } else {
-        line
-    }
+    line + super::menu_bar::state_note(chip.stale, chip.sign_in, portuguese)
 }

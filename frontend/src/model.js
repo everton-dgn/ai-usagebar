@@ -53,6 +53,7 @@ export function emptyPayload(hostError) {
     shortcut: "",
     shortcutError: "",
     accounts: {},
+    signIns: {},
   };
 }
 
@@ -129,7 +130,19 @@ function normalizePayload(parsed) {
     shortcut: clean(parsed.shortcut, 64),
     shortcutError: clean(parsed.shortcut_error, 300),
     accounts: normalizeAccounts(parsed.accounts),
+    signIns: normalizeSignIns(parsed.sign_ins),
   };
+}
+
+// Where each sign-in the person asked for stands, by card id.
+function normalizeSignIns(value) {
+  const out = {};
+  if (!isPlainObject(value)) return out;
+  for (const [id, raw] of Object.entries(value).slice(0, MAX_ENTRIES)) {
+    if (!isPlainObject(raw)) continue;
+    out[clean(id, MAX_ENTRY_ID).trim()] = { waiting: raw.waiting === true, error: clean(raw.error, 300) };
+  }
+  return out;
 }
 
 const SWITCHABLE_VENDORS = ["anthropic", "openai"];
@@ -240,6 +253,8 @@ function normalizeEntry(raw) {
     // How to sign this provider in, from VendorId::sign_in_hint on the host.
     // Deliberately not a table in this file; see signInHint.
     signIn: clean(raw.sign_in, 200),
+    // The host decides it: only a new sign-in helps, and it can start one.
+    signInNeeded: raw.sign_in_needed === true,
     sections,
   };
 }
@@ -729,6 +744,9 @@ export function projectCards(payload, nowMs) {
       errorDetail: entry.error || "",
       rows,
       warning,
+      signIn: entry.signInNeeded
+        ? (Object.hasOwn(payload.signIns || {}, entry.id) && payload.signIns[entry.id]) || { waiting: false, error: "" }
+        : null,
       resetCredits: entry.resetCredits || null,
     });
   }
@@ -1534,7 +1552,10 @@ const TERMINAL_HINT = /`|\bterminal\b|\brun\b|\bconfig\b/i;
 const BARE_CLI = /(?<![A-Z][A-Za-z0-9.-]*\s)\b(?:CLI|[Cc]li)\b/;
 const SIGN_IN_FALLBACK = "This app needs a saved provider session. Signing in is not available here yet.";
 
+const SIGN_IN_AGAIN = "Sign in again to update this account.";
+
 function signInHint(entry) {
+  if (entry?.signInNeeded) return SIGN_IN_AGAIN;
   const raw = entry && typeof entry === "object" ? entry.signIn : undefined;
   const hint = typeof raw === "string" ? raw.trim() : "";
   return hint && !TERMINAL_HINT.test(hint) && !BARE_CLI.test(hint) ? hint : SIGN_IN_FALLBACK;
@@ -1608,7 +1629,7 @@ export function explainError(text, entry) {
     };
   }
   // An account with no login here never had one to expire.
-  if (/no saved Claude Code login/i.test(raw)) {
+  if (/no saved Claude Code login/i.test(raw) || (entry?.signInNeeded && /no such file/i.test(raw))) {
     return { title: "No saved sign-in", hint: signInHint(entry) };
   }
   // The slot holds a working login, just not this account's: "expired" would
@@ -1616,23 +1637,23 @@ export function explainError(text, entry) {
   if (/belongs to another account/i.test(raw)) {
     return {
       title: "Saved sign-in is for another account",
-      hint: "This account needs its own Claude Code sign-in. Signing in is not available in this app.",
+      hint: entry?.signInNeeded ? SIGN_IN_AGAIN : "This account needs its own Claude Code sign-in.",
     };
   }
   if (/no recorded identity/i.test(raw)) {
     return {
       title: "Account not identified",
-      hint: "This account needs its own Claude Code sign-in. Signing in is not available in this app.",
+      hint: entry?.signInNeeded ? SIGN_IN_AGAIN : "This account needs its own Claude Code sign-in.",
     };
   }
   if (/does not say which account/i.test(raw)) {
     return {
       title: "Saved sign-in names no account",
-      hint: "This account needs its own Claude Code sign-in. Signing in is not available in this app.",
+      hint: entry?.signInNeeded ? SIGN_IN_AGAIN : "This account needs its own Claude Code sign-in.",
     };
   }
   // A server failure stays an outage even when its page says "sign in".
-  if (SIGN_IN_NEEDED.test(raw) && !/HTTP 5\d\d/i.test(raw)) {
+  if ((entry?.signInNeeded || SIGN_IN_NEEDED.test(raw)) && !/HTTP 5\d\d/i.test(raw)) {
     return { title: "Sign-in expired", hint: signInHint(entry) };
   }
   if (/HTTP 5\d\d|schema mismatch/i.test(raw)) {

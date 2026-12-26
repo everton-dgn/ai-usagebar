@@ -298,14 +298,29 @@ assert.equal(claudeCards[0].rows.length, 0);
   }
   // An account that never had a login here is not an expired one either.
   {
-    const signIn = 'Needs a saved Claude Code sign-in on this Mac. Signing in is not available in this app.';
+    const signIn = 'Needs a saved Claude Code sign-in on this Mac.';
     const explained = explainError(
-      'credentials error: no saved Claude Code login for this account; a Claude Code sign-in is needed, which this app cannot do', // anthropic/creds.rs
+      'credentials error: no saved Claude Code login for this account; a Claude Code sign-in is needed', // anthropic/creds.rs
       { signIn },
     );
     assert.equal(explained.title, 'No saved sign-in');
     assert.equal(explained.hint, signIn);
     assert.equal(explained.action, undefined);
+  }
+  // The host says when it can start the sign-in; then no hint sends the
+  // person elsewhere, whatever is wrong with the saved login.
+  for (const [error, title] of [
+    ['HTTP 401: authentication rejected', 'Sign-in expired'],
+    ['openai: token refresh failed; sign in to Codex again', 'Sign-in expired'],
+    ['io error at /Users/x/.codex-work/auth.json: No such file or directory (os error 2)', 'No saved sign-in'],
+    ['credentials error: no saved Claude Code login for this account; a Claude Code sign-in is needed', 'No saved sign-in'],
+    ['credentials error: the Claude Code login saved for this account belongs to another account', 'Saved sign-in is for another account'],
+    ['credentials error: this account has no recorded identity, so the Claude Code login saved for it cannot be checked', 'Account not identified'],
+    ['credentials error: the Claude Code login saved for this account does not say which account it belongs to', 'Saved sign-in names no account'],
+  ]) {
+    const explained = explainError(error, { signIn: 'Sign in elsewhere.', signInNeeded: true });
+    assert.equal(explained.title, title, error);
+    assert.equal(explained.hint, 'Sign in again to update this account.', error);
   }
   // A login that changed while its token was being renewed is read again:
   // no sign-in to ask for, no connection to check. Text from anthropic/fetch.rs.
@@ -354,8 +369,8 @@ assert.equal(claudeCards[0].rows.length, 0);
   // The rotated-token messages from anthropic::fetch and openai::fetch reach
   // the card as a warning. They name no command and still read as a sign-in.
   for (const [signIn, error] of [
-    ['Needs a saved Claude Code sign-in on this Mac. Signing in is not available in this app.',
-      'refreshed token could not be saved (disk full); the rotated refresh token is lost, so a new Claude Code sign-in is needed, which this app cannot do'],
+    ['Needs a saved Claude Code sign-in on this Mac.',
+      'refreshed token could not be saved (disk full); the rotated refresh token is lost, so a new Claude Code sign-in is needed'],
     ['Sign in to the Codex app on this Mac, then Refresh.',
       'refreshed token could not be saved (disk full); the rotated refresh token is lost; sign in to the Codex app again'],
   ]) {
@@ -380,7 +395,7 @@ assert.equal(claudeCards[0].rows.length, 0);
       "credentials error: Model Studio: the bl CLI's config.json carries no console token; a new Model Studio console sign-in is needed, which this app cannot do", // modelstudio/creds.rs
       'credentials error: Grok Build login file not found; a new Grok Build sign-in is needed, which this app cannot do', // supergrok/direct.rs
       'credentials error: GitHub Copilot: no token. A GitHub CLI sign-in with Copilot access is needed, which this app cannot do.', // copilot/credentials.rs
-      'credentials error: could not parse Keychain: bad json. A new Claude Code sign-in is needed, which this app cannot do.', // anthropic/creds.rs
+      'credentials error: could not parse Keychain: bad json. A new Claude Code sign-in is needed.', // anthropic/creds.rs
       'credentials error: Cursor session token is empty. Sign in to the Cursor IDE again.', // cursor/db.rs
       'credentials error: Grok Bot token refresh was rejected; sign in to the Grok Bot desktop app again', // grokbot/fetch.rs
       "credentials error: Antigravity's saved Google session expired; open Antigravity to sign in again", // antigravity/cloud.rs

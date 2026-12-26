@@ -143,6 +143,14 @@ export interface ResetCredits {
   credits: ResetCredit[];
 }
 
+/** A sign-in the host can start, and where the last one stands. */
+export interface SignIn {
+  /** The page is open, or the new session not read yet. */
+  waiting: boolean;
+  /** Why the last one failed, or "". */
+  error: string;
+}
+
 export interface Card {
   /** The report's name when the user renamed the card. */
   defaultTitle?: string;
@@ -156,6 +164,8 @@ export interface Card {
   plan: string;
   resetCredits: ResetCredits | null;
   rows: Row[];
+  /** Set while the account needs a new sign-in that the host can start. */
+  signIn?: SignIn | null;
   stale: boolean;
   title: string;
   warning: CardWarning | null;
@@ -197,6 +207,7 @@ export interface Entry {
   resetCredits: ResetCredits | null;
   sections: Section[];
   shortName: string;
+  signInNeeded?: boolean;
   stale: boolean;
   status: string;
 }
@@ -229,6 +240,8 @@ export interface CardAccount {
 export interface Payload {
   /** Switchable logins keyed by vendor slug ("anthropic", "openai"); empty off macOS. */
   accounts: Record<string, AccountSwitchInfo>;
+  /** The sign-ins asked for, keyed by entry id. */
+  signIns: Record<string, SignIn>;
   entries: Entry[];
   generatedAt: number;
   hostError: string;

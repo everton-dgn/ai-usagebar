@@ -648,6 +648,18 @@ body:has(.mac-panel) {
   cursor: pointer;
 }
 
+.sign-in-again {
+  display: flex;
+  flex-direction: column;
+}
+
+.sign-in-again p {
+  margin: 0;
+  color: var(--label-2);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
 .mac-dashboard-status {
   flex-wrap: wrap;
   gap: 6px;

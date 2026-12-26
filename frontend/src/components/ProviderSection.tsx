@@ -14,6 +14,7 @@ import { Chip } from "@/components/Chip";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { ResetPopover } from "@/components/ResetPopover";
 import { RowMenu, type RowAction } from "@/components/RowMenu";
+import { SignInAgain } from "@/components/SignInAgain";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type {
@@ -178,6 +179,7 @@ export function ProviderSection({
         {expanded ? demandRows.map((row, index) => renderRow(row, index, condensedDemand, true)) : null}
         {expanded && links.length ? <ProviderLinks links={links} /> : null}
         {card.warning ? <WarningStrip warning={card.warning} /> : null}
+        {lifted ? null : <SignInAgain className="px-[var(--card-pad)] pb-[7px]" id={card.id} signIn={card.signIn ?? null} />}
       </div>
     </section>
   );
@@ -355,7 +357,7 @@ interface AccountSwitchFailureProps {
 /**
  * Why the last switch to this account failed, as a line inside its card. The host sends one fixed
  * sentence per failure category, but it is still text from another process: line breaks collapse
- * here and React renders it as text. No sign-in exists in this app, so there is no button to offer.
+ * here and React renders it as text.
  */
 export function AccountSwitchFailure({ account, className }: AccountSwitchFailureProps) {
   const { t } = useI18n();
@@ -514,7 +516,8 @@ interface ErrorRowProps {
 
 /**
  * A provider with nothing to show: the verdict, the one-line hint, and — when the fix is a host
- * command — a small action button. Fixes outside this app (sign-in, API keys) and waits (429) get no button.
+ * command — a small action button. Fixes outside this app (API keys) and waits (429) get no button; a
+ * session that ended gets its own (SignInAgain).
  */
 export function ErrorRow({ explained }: ErrorRowProps) {
   const { t } = useI18n();

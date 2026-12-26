@@ -10,6 +10,7 @@ import MdiTab from "~icons/mdi/tab";
 import MdiViewAgendaOutline from "~icons/mdi/view-agenda-outline";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { AccountControl, AccountSwitchFailure, ProviderLinks } from "@/components/ProviderSection";
+import { SignInAgain } from "@/components/SignInAgain";
 import { translateUsage, useI18n } from "@/lib/i18n";
 import type { Card, Layout, MetricRow, PanelView, Payload, Row } from "@/lib/types";
 import { accountSwitchFor, cardHasExtras, headlineLabel, nextUpdateLabel, prefsForCard, providerIconId, providerLinks, resetText, sendCommand, usageColor, usageGoal, visibleRowsFor } from "../model.js";
@@ -360,6 +361,7 @@ export function MacDashboard({ cards, layout, nowMs, payload, focusId, onOpenCus
               {selected.error && rows.length ? <p className="mac-cached-note">{t(selected.errorTitle)}: {t(selected.errorHint)}</p>
                 : selected.warning && rows.length ? <p className="mac-cached-note" title={selected.warning.raw}>{t(selected.warning.title)}{selected.warning.hint ? `: ${t(selected.warning.hint)}` : ""}</p>
                 : null}
+              <SignInAgain className="px-[14px] pb-[13px]" id={selected.id} signIn={selected.signIn ?? null} />
               {(hasExtras || links.length > 0) && onToggleCollapse ? (
                 <button type="button" className="plain-btn flex w-full justify-center py-[5px] text-label-2" aria-expanded={expanded} aria-label={t(expanded ? "Show less" : "Show more")} onClick={() => onToggleCollapse(selected.id)}>
                   {expanded ? <MdiChevronUp /> : <MdiChevronDown />}

@@ -1,11 +1,14 @@
 //! NSStatusItem + WKWebView popover. macOS-only.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use block2::RcBlock;
@@ -41,6 +44,7 @@ use wry::{
 
 use super::assets;
 use super::browse;
+use super::chrome::Profile;
 use super::hotkey::{self, HotkeyBinding};
 use super::icon::{Severity, tray_icon_rgba};
 use super::ipc::{self, Command, ItemSetting, Measurement, WindowChoice};
@@ -52,7 +56,8 @@ use super::panel::{
     close_on_outside_click, cocoa_popover_frame, fit_popover_height, fit_provider_popover_height,
     menu_bar_bottom_y,
 };
-use super::payload::{AccountSwitchFact, HostFacts, host_payload, wrap_report};
+use super::payload::{AccountSwitchFact, HostFacts, SignInFact, host_payload, wrap_report};
+use super::sign_in;
 use super::startup;
 use super::status_items::{self, ItemAction, MenuLine, ProviderItems};
 use super::strip::{
@@ -85,7 +90,21 @@ enum UserEvent {
     OutsideClick(f64, f64, f64),
     /// A click on a provider's own menu-bar item, or a pick in its menu.
     ProviderItem(ItemAction),
+    /// Nothing tells which Chrome profile this entry's account uses.
+    PickProfile {
+        id: String,
+        attempt: Attempt,
+        profiles: Vec<Profile>,
+    },
+    SignedIn {
+        id: String,
+        attempt: Attempt,
+        result: Result<(), sign_in::Failure>,
+    },
 }
+
+/// One sign-in under way. Setting it cancels that one, and only that one.
+type Attempt = Arc<AtomicBool>;
 
 enum WorkerCmd {
     Refresh,
@@ -181,6 +200,10 @@ struct TrayState {
     language: String,
     /// The provider whose native menu is open.
     menu_provider: Option<String>,
+    /// The Chrome profiles that menu lists.
+    menu_profiles: Vec<String>,
+    /// The sign-ins under way, by report entry.
+    sign_ins: HashMap<String, (Attempt, JoinHandle<()>)>,
     /// A provider click is waiting for its tab's height before showing.
     show_pending: bool,
     /// Identifies the render requested by the latest open/close, including a
@@ -317,6 +340,8 @@ fn run_loop() -> Result<(), String> {
         compact_popover: false,
         language: "en".into(),
         menu_provider: None,
+        menu_profiles: Vec::new(),
+        sign_ins: HashMap::new(),
         show_pending: false,
         presentation_revision: 0,
         presentation_screen: "dashboard",
@@ -367,6 +392,20 @@ fn run_loop() -> Result<(), String> {
             Event::UserEvent(UserEvent::Report(payload)) => apply_payload(&mut state, payload),
             Event::UserEvent(UserEvent::Entry(entry)) => apply_entry(&mut state, entry),
             Event::UserEvent(UserEvent::Facts) => apply_facts(&mut state),
+            Event::UserEvent(UserEvent::PickProfile {
+                id,
+                attempt,
+                profiles,
+            }) => {
+                if end_sign_in(&mut state, &id, &attempt, None) {
+                    pick_profile(&mut state, &id, &profiles);
+                }
+            }
+            Event::UserEvent(UserEvent::SignedIn {
+                id,
+                attempt,
+                result,
+            }) => finish_sign_in(&mut state, &id, &attempt, result),
             Event::UserEvent(UserEvent::AccessibilityChanged) => apply_strip_icon(&mut state),
             Event::UserEvent(UserEvent::Hotkey) => toggle_popover_from_keyboard(&mut state),
             Event::UserEvent(UserEvent::UserResized {
@@ -424,6 +463,13 @@ fn run_loop() -> Result<(), String> {
             Event::LoopDestroyed => {
                 save_panel_size(&mut state);
                 let _ = state.worker.send(WorkerCmd::Shutdown);
+                // Nothing else ends a CLI that still waits for the browser.
+                for (attempt, _) in state.sign_ins.values() {
+                    attempt.store(true, Ordering::Relaxed);
+                }
+                for (_, (_, thread)) in state.sign_ins.drain() {
+                    let _ = thread.join();
+                }
             }
             _ => {}
         }
@@ -621,6 +667,7 @@ fn refresh_account_facts(facts: &SharedFacts) {
     default_card_follows_the_live_login(&mut emails, active);
     with_facts(facts, |f| {
         f.account_emails = emails;
+        f.sign_in_ids = sign_in::entry_ids(&config);
         f.accounts = fresh
             .into_iter()
             .map(|mut fact| {
@@ -701,12 +748,13 @@ async fn refreshed_entry_with(
         })),
     }?;
     facts.retain_stable_emails(&refresh_facts());
-    super::payload::attach_account_email(&mut entry, &facts);
+    super::payload::attach_host_facts(&mut entry, &facts);
     Some(entry)
 }
 
 fn apply_payload(state: &mut TrayState, payload: Value) {
     state.payload = payload;
+    forget_settled_sign_ins(state, None);
     stamp_facts(state);
     apply_strip_icon(state);
     if state.js_ready {
@@ -726,6 +774,7 @@ fn stamp_facts(state: &mut TrayState) {
         "refresh_minutes",
         "version",
         "accounts",
+        "sign_ins",
     ] {
         obj.insert(key.into(), stamped[key].clone());
     }
@@ -742,6 +791,9 @@ fn apply_entry(state: &mut TrayState, entry: Value) {
     let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
+    // The browser said that all went well, but maybe to another account.
+    let unsettled = entry["sign_in_needed"] == true
+        && facts_snapshot(&state.facts).sign_ins.get(&id) == Some(&SignInFact::Done);
     let Some(entries) = state
         .payload
         .get_mut("entries")
@@ -756,9 +808,14 @@ fn apply_entry(state: &mut TrayState, entry: Value) {
         Some(slot) => *slot = entry,
         None => entries.push(entry),
     }
+    forget_settled_sign_ins(state, Some(&id));
+    stamp_facts(state);
     apply_strip_icon(state);
     if state.js_ready {
         push_to_webview(state);
+    }
+    if unsettled && !state.popover_open {
+        prepare_popover(state, Some(id));
     }
 }
 
@@ -779,7 +836,8 @@ fn apply_strip_icon(state: &mut TrayState) {
         color_value: state.menu_bar_color_value,
         thresholds: state.color_thresholds,
     };
-    let tooltip = menu_bar::tooltip(&state.payload, &view);
+    let portuguese = state.language == "pt-BR";
+    let tooltip = menu_bar::tooltip(&state.payload, &view, portuguese);
     let chips = if state.menu_bar_chart {
         Vec::new()
     } else {
@@ -800,7 +858,10 @@ fn apply_strip_icon(state: &mut TrayState) {
             // item to its left. tray-icon's macOS set_title(None) leaves the
             // old title in NSStatusBarButton; an empty title clears it.
             state.tray.set_title(Some(""));
-            let tips: Vec<String> = chips.iter().map(status_items::tooltip_line).collect();
+            let tips: Vec<String> = chips
+                .iter()
+                .map(|chip| status_items::tooltip_line(chip, portuguese))
+                .collect();
             state.provider_items.sync(
                 &chips,
                 &tips,
@@ -1411,6 +1472,9 @@ const MENU_OPEN: isize = 13;
 const MENU_TOGGLE_COLOR: isize = 14;
 const MENU_CENTERED: isize = 15;
 const MENU_ACCESSIBILITY: isize = 16;
+const MENU_SIGN_IN: isize = 17;
+/// The first of a menu's Chrome profiles, past every other tag.
+const MENU_PROFILES: isize = 1000;
 
 /// Whether a provider's menu checks `choice`: "Same as the menu bar" while it
 /// has no window of its own, otherwise that window.
@@ -1421,6 +1485,66 @@ fn window_checked(own: Option<UsageWindow>, choice: UsageWindow) -> bool {
     }
 }
 
+fn entry<'a>(payload: &'a Value, id: &str) -> Option<&'a Value> {
+    let entries = payload.get("entries")?.as_array()?;
+    entries
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(id))
+}
+
+/// The entry's name in the popover.
+fn entry_title(state: &TrayState, id: &str) -> String {
+    let reported = || entry(&state.payload, id)?["display_name"].as_str();
+    state
+        .strip_names
+        .get(id)
+        .map(String::as_str)
+        .or_else(reported)
+        .unwrap_or(id)
+        .to_owned()
+}
+
+/// What a provider's menu offers while its account needs a new sign-in: the
+/// Chrome profile it uses, then any other.
+fn sign_in_lines(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
+    if entry(&state.payload, id).is_none_or(|entry| entry["sign_in_needed"] != true) {
+        return Vec::new();
+    }
+    let pt = state.language == "pt-BR";
+    let label = |en: &str, br: &str| (if pt { br } else { en }).to_owned();
+    let email = facts_snapshot(&state.facts).account_emails.get(id).cloned();
+    let (profiles, used) = sign_in::profiles(id, email.as_deref());
+    let again = label("Sign in again", "Entrar de novo");
+    let mut lines = Vec::new();
+    if let Some(used) = &used {
+        lines.push(MenuLine::Pick {
+            title: format!("{again} ({})", used.title),
+            tag: MENU_SIGN_IN,
+            checked: false,
+        });
+    } else if profiles.is_empty() {
+        lines.push(MenuLine::Pick {
+            title: again.clone(),
+            tag: MENU_SIGN_IN,
+            checked: false,
+        });
+    }
+    if profiles.len() > 1 {
+        let title = if used.is_some() {
+            label("Sign in with another profile", "Entrar em outro perfil")
+        } else {
+            again
+        };
+        let used = used.as_ref().map(|profile| profile.dir.as_str());
+        lines.push(MenuLine::Submenu {
+            title,
+            lines: profile_lines(state, &profiles, used),
+        });
+    }
+    lines.push(MenuLine::Separator);
+    lines
+}
+
 fn provider_menu(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
     state.menu_provider = Some(id.to_owned());
     let pt = state.language == "pt-BR";
@@ -1428,21 +1552,9 @@ fn provider_menu(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
     let item = state.menu_bar_items.get(id).cloned().unwrap_or_default();
     let window = menu_bar::own_window(&item);
     let hide_value = item.hide_value.unwrap_or(state.menu_bar_hide_value);
-    let name = state
-        .strip_names
-        .get(id)
-        .cloned()
-        .or_else(|| {
-            state.payload["entries"]
-                .as_array()?
-                .iter()
-                .find(|entry| entry["id"].as_str() == Some(id))?["display_name"]
-                .as_str()
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| id.to_owned());
-    let mut lines = vec![
-        MenuLine::Heading(name),
+    let mut lines = vec![MenuLine::Heading(entry_title(state, id))];
+    lines.extend(sign_in_lines(state, id));
+    lines.extend([
         MenuLine::Pick {
             title: label("Open", "Abrir"),
             tag: MENU_OPEN,
@@ -1450,7 +1562,7 @@ fn provider_menu(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
         },
         MenuLine::Separator,
         MenuLine::Heading(label("Window", "Janela")),
-    ];
+    ]);
     for (tag, choice) in MENU_WINDOWS {
         let title = match choice {
             UsageWindow::Auto => label("Same as the menu bar", "Igual ao menu bar"),
@@ -1521,6 +1633,19 @@ fn apply_provider_menu_pick(state: &mut TrayState, tag: isize) {
                     right: false,
                 },
             );
+        }
+        return;
+    }
+    if tag == MENU_SIGN_IN {
+        request_sign_in(state, &id, None);
+        return;
+    }
+    if tag >= MENU_PROFILES {
+        let picked = usize::try_from(tag - MENU_PROFILES)
+            .ok()
+            .and_then(|index| state.menu_profiles.get(index).cloned());
+        if picked.is_some() {
+            request_sign_in(state, &id, picked);
         }
         return;
     }
@@ -1670,6 +1795,167 @@ fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
     }
 }
 
+/// Sign the account of a report entry in again, in the Chrome profile it uses
+/// or in the one that was `picked`. Another click starts over: the page of the
+/// first one may be long closed.
+fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<String>) {
+    let facts = facts_snapshot(&state.facts);
+    if !facts.sign_in_ids.contains(id) {
+        return;
+    }
+    let other_account = SignInFact::Failed(sign_in::Failure::WrongAccount.message());
+    let page = match picked {
+        Some(dir) => sign_in::Page::Picked(dir),
+        None if facts.sign_ins.get(id) == Some(&other_account)
+            || entry(&state.payload, id).is_some_and(super::payload::holds_another_account) =>
+        {
+            sign_in::Page::Ask
+        }
+        None => sign_in::Page::Known,
+    };
+    let vendor = |id: &str| id.split('@').next().unwrap_or("").to_owned();
+    for (other, (attempt, _)) in &state.sign_ins {
+        // Codex can only wait for one sign-in at a time.
+        if other == id || (vendor(id) == "openai" && vendor(other) == "openai") {
+            attempt.store(true, Ordering::Relaxed);
+        }
+    }
+    let attempt = Attempt::default();
+    let spawned = {
+        let (id, attempt) = (id.to_owned(), attempt.clone());
+        let (facts, proxy) = (state.facts.clone(), state.proxy.clone());
+        std::thread::Builder::new()
+            .name("ai-usagebar-tray-sign-in".into())
+            .spawn(move || {
+                let email = facts_snapshot(&facts).account_emails.get(&id).cloned();
+                let result = match sign_in::run(&id, &page, email.as_deref(), &attempt) {
+                    Ok(sign_in::Outcome::PickProfile(profiles)) => {
+                        let _ = proxy.send_event(UserEvent::PickProfile {
+                            id,
+                            attempt,
+                            profiles,
+                        });
+                        return;
+                    }
+                    Ok(sign_in::Outcome::SignedIn) => {
+                        refresh_account_facts(&facts);
+                        Ok(())
+                    }
+                    Err(failure) => Err(failure),
+                };
+                let _ = proxy.send_event(UserEvent::SignedIn {
+                    id,
+                    attempt,
+                    result,
+                });
+            })
+    };
+    let fact = match spawned {
+        Ok(thread) => {
+            state.sign_ins.insert(id.to_owned(), (attempt, thread));
+            SignInFact::Waiting
+        }
+        Err(_) => SignInFact::Failed(sign_in::Failure::NotStarted.message()),
+    };
+    with_facts(&state.facts, |f| {
+        f.sign_ins.insert(id.to_owned(), fact);
+    });
+    apply_facts(state);
+}
+
+/// Leave an entry's sign-in in `fact`, unless a later one took its place.
+fn end_sign_in(
+    state: &mut TrayState,
+    id: &str,
+    attempt: &Attempt,
+    fact: Option<SignInFact>,
+) -> bool {
+    let current = state
+        .sign_ins
+        .get(id)
+        .is_some_and(|(current, _)| Arc::ptr_eq(current, attempt));
+    if current {
+        state.sign_ins.remove(id);
+        with_facts(&state.facts, |f| {
+            match fact {
+                Some(fact) => f.sign_ins.insert(id.to_owned(), fact),
+                None => f.sign_ins.remove(id),
+            };
+        });
+        apply_facts(state);
+    }
+    current
+}
+
+fn finish_sign_in(
+    state: &mut TrayState,
+    id: &str,
+    attempt: &Attempt,
+    result: Result<(), sign_in::Failure>,
+) {
+    let fact = match result {
+        Ok(()) => Some(SignInFact::Done),
+        Err(sign_in::Failure::Canceled) => None,
+        Err(failure) => Some(SignInFact::Failed(failure.message())),
+    };
+    if !end_sign_in(state, id, attempt, fact) {
+        return;
+    }
+    match result {
+        Ok(()) => {
+            let _ = state.worker.send(WorkerCmd::RefreshEntry(id.to_owned()));
+        }
+        // The browser says nothing about these, or says that all went well.
+        Err(failure) if failure.needs_telling() && !state.popover_open => {
+            prepare_popover(state, Some(id.to_owned()));
+        }
+        Err(_) => {}
+    }
+}
+
+/// A sign-in that ended says nothing about an entry that works again.
+fn forget_settled_sign_ins(state: &mut TrayState, reported: Option<&str>) {
+    let needed: Vec<String> = state.payload["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["sign_in_needed"] == true)
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
+    with_facts(&state.facts, |f| {
+        f.sign_ins.retain(|id, fact| match fact {
+            SignInFact::Waiting => true,
+            SignInFact::Done => needed.contains(id) && reported != Some(id),
+            SignInFact::Failed(_) => needed.contains(id),
+        });
+    });
+}
+
+fn profile_lines(state: &mut TrayState, profiles: &[Profile], used: Option<&str>) -> Vec<MenuLine> {
+    state.menu_profiles = profiles.iter().map(|p| p.dir.clone()).collect();
+    profiles
+        .iter()
+        .zip(MENU_PROFILES..)
+        .map(|(profile, tag)| MenuLine::Pick {
+            title: profile.title.clone(),
+            tag,
+            checked: used == Some(profile.dir.as_str()),
+        })
+        .collect()
+}
+
+fn pick_profile(state: &mut TrayState, id: &str, profiles: &[Profile]) {
+    state.menu_provider = Some(id.to_owned());
+    let heading = if state.language == "pt-BR" {
+        format!("Perfil do Chrome de {}", entry_title(state, id))
+    } else {
+        format!("Chrome profile for {}", entry_title(state, id))
+    };
+    let mut lines = vec![MenuLine::Heading(heading)];
+    lines.extend(profile_lines(state, profiles, None));
+    state.provider_items.show_menu_at_mouse(&lines);
+}
+
 /// Act on a validated popover command. The boundary already checked shape,
 /// enums and bounds; what needs live state (is this entry still in the report,
 /// is this account one the host reported) is checked here.
@@ -1708,6 +1994,11 @@ fn handle_command(state: &mut TrayState, command: Command, control_flow: &mut Co
                 let _ = state
                     .worker
                     .send(WorkerCmd::RefreshEntry(id.as_str().to_owned()));
+            }
+        }
+        Command::SignIn { id } => {
+            if report_has_entry(&state.payload, id.as_str()) {
+                request_sign_in(state, id.as_str(), None);
             }
         }
         Command::SetShortcut { value } => set_shortcut(state, &value.0),

@@ -93,7 +93,9 @@ de API. Os dados disponíveis e a forma de conexão variam por serviço. Consult
 [fontes dos dados](docs/vendor-endpoints.md) para entender cada conexão.
 
 O monitoramento aproveita sessões e configurações existentes. Detectar um
-provedor não faz login nele. A interface ainda não oferece cadastro completo
+provedor não faz login nele. Quando a sessão de uma conta do Claude Code ou do
+Codex expira, a barra avisa e **Entrar de novo** abre o login no perfil do Chrome
+daquela conta. A interface ainda não oferece cadastro completo
 de contas nem um editor geral de chaves de API. Z.AI/GLM e MiniMax fornecem
 consumo pela conexão atual, mas não o e-mail da conta. O aplicativo indica
 essa ausência no painel.

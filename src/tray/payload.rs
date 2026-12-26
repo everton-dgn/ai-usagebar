@@ -30,6 +30,21 @@ pub struct HostFacts {
     pub accounts: Vec<AccountSwitchFact>,
     /// Local display identity, kept out of the public report and usage cache.
     pub account_emails: std::collections::BTreeMap<String, String>,
+    /// The report entries that the host can sign in again.
+    pub sign_in_ids: std::collections::BTreeSet<String>,
+    /// The sign-ins asked for, by report entry. One that ended well leaves with
+    /// the entry's next report.
+    pub sign_ins: std::collections::BTreeMap<String, SignInFact>,
+}
+
+/// Where a sign-in stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInFact {
+    /// The page is on its way or waits for the person.
+    Waiting,
+    /// The session is saved, and the entry not reported since.
+    Done,
+    Failed(&'static str),
 }
 
 /// One vendor's switchable logins, as the popover renders them beside each
@@ -78,6 +93,8 @@ impl Default for HostFacts {
             version: String::new(),
             accounts: Vec::new(),
             account_emails: Default::default(),
+            sign_in_ids: Default::default(),
+            sign_ins: Default::default(),
         }
     }
 }
@@ -120,6 +137,18 @@ pub fn wrap_report(
             )
         })
         .collect();
+    let sign_ins: serde_json::Map<String, Value> = facts
+        .sign_ins
+        .iter()
+        .map(|(id, fact)| {
+            let error = match fact {
+                SignInFact::Failed(error) => error,
+                SignInFact::Waiting | SignInFact::Done => "",
+            };
+            let state = json!({ "waiting": error.is_empty(), "error": error });
+            (sanitize_untrusted_field(id), state)
+        })
+        .collect();
     let mut payload = json!({
         "version": facts.version,
         "generated_at": now_ms,
@@ -130,6 +159,7 @@ pub fn wrap_report(
         "shortcut": facts.shortcut,
         "shortcut_error": sanitize_untrusted_field(&facts.shortcut_error),
         "accounts": accounts,
+        "sign_ins": sign_ins,
         "host_error": host_error.map(sanitize_untrusted_field),
         "primary": Value::Null,
         "entries": [],
@@ -144,10 +174,10 @@ pub fn wrap_report(
                     obj.insert("primary".into(), primary.clone());
                 }
                 if let Some(entries) = map.get("entries") {
-                    let mut entries = with_sign_in_hints(entries);
+                    let mut entries = entries.clone();
                     if let Some(list) = entries.as_array_mut() {
                         for entry in list {
-                            attach_account_email(entry, facts);
+                            attach_host_facts(entry, facts);
                         }
                     }
                     obj.insert("entries".into(), entries);
@@ -164,8 +194,70 @@ pub fn wrap_report(
     }
 }
 
-/// Enrich full and targeted reports with the identity of the matching account.
-pub(crate) fn attach_account_email(entry: &mut Value, facts: &HostFacts) {
+/// Enrich an entry of a full or targeted report with what only the host knows.
+pub(crate) fn attach_host_facts(entry: &mut Value, facts: &HostFacts) {
+    attach_sign_in_hint(entry);
+    attach_account_email(entry, facts);
+    let can_sign_in = entry["id"]
+        .as_str()
+        .is_some_and(|id| facts.sign_in_ids.contains(id));
+    if can_sign_in && session_ended(entry) {
+        entry["sign_in_needed"] = json!(true);
+    }
+}
+
+/// What the Claude and Codex fetches, and the servers behind them, say when
+/// only a new sign-in helps. The popover titles the same messages.
+const SESSION_ENDED: [&str; 15] = [
+    "http 401",
+    "http 403",
+    "authentication rejected",
+    "not signed in",
+    "token refresh failed",
+    "refresh token is lost",
+    "refresh token expired",
+    "invalid_grant",
+    "sign in",
+    "sign-in is needed",
+    "no saved claude code login",
+    ANOTHER_ACCOUNT,
+    "no recorded identity",
+    "does not say which account",
+    "could not be saved",
+];
+
+const ANOTHER_ACCOUNT: &str = "belongs to another account";
+
+/// Whether the browser signed another account in to this entry's.
+pub(crate) fn holds_another_account(entry: &Value) -> bool {
+    entry["error"]
+        .as_str()
+        .is_some_and(|error| error.contains(ANOTHER_ACCOUNT))
+}
+
+/// Whether an entry, or the note under its cached reading, asks for a sign-in.
+/// An outage or a rate limit does not, whatever else its page says.
+fn session_ended(entry: &Value) -> bool {
+    let sections = entry["sections"].as_array().into_iter().flatten();
+    let notes = sections
+        .filter(|section| section["type"] == "text")
+        .filter_map(|section| Some((section["label"].as_str()?, section["value"].as_str()?)))
+        .filter(|(label, _)| *label == "Warning" || label.starts_with("HTTP "))
+        .map(|(label, value)| format!("{label}: {value}"));
+    let error = entry["error"].as_str().map(str::to_owned);
+    error.into_iter().chain(notes).any(|text| {
+        let text = text.to_ascii_lowercase();
+        let passing = ["http 429", "http 5", "rate limited", "too many requests"];
+        let no_login = text.contains("no such file")
+            && ["auth.json", ".credentials.json"]
+                .iter()
+                .any(|file| text.contains(file));
+        !passing.iter().any(|sign| text.contains(sign))
+            && (no_login || SESSION_ENDED.iter().any(|sign| text.contains(sign)))
+    })
+}
+
+fn attach_account_email(entry: &mut Value, facts: &HostFacts) {
     // Authenticated response identity belongs to this exact refresh and wins
     // over a local marker captured before a concurrent account switch.
     if entry
@@ -195,31 +287,19 @@ pub(crate) fn attach_account_email(entry: &mut Value, facts: &HostFacts) {
 /// nobody remembered, while the Rust match cannot compile without one. The
 /// entry id is `vendor` or `vendor@account`, so the slug is the part before
 /// `@`; an id that matches no vendor is left without a hint rather than guessed.
-fn with_sign_in_hints(entries: &Value) -> Value {
-    let Some(list) = entries.as_array() else {
-        return entries.clone();
-    };
-    Value::Array(
-        list.iter()
-            .map(|entry| {
-                let mut entry = entry.clone();
-                let slug = entry
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(|id| id.split('@').next().unwrap_or(id).to_ascii_lowercase());
-                let hint = slug.and_then(|slug| {
-                    crate::vendor::VendorId::all()
-                        .iter()
-                        .find(|v| v.slug() == slug)
-                        .map(|v| v.sign_in_hint())
-                });
-                if let (Some(hint), Some(obj)) = (hint, entry.as_object_mut()) {
-                    obj.insert("sign_in".into(), json!(hint));
-                }
-                entry
-            })
-            .collect(),
-    )
+fn attach_sign_in_hint(entry: &mut Value) {
+    let slug = entry["id"]
+        .as_str()
+        .map(|id| id.split('@').next().unwrap_or(id).to_ascii_lowercase());
+    let hint = slug.and_then(|slug| {
+        crate::vendor::VendorId::all()
+            .iter()
+            .find(|v| v.slug() == slug)
+            .map(|v| v.sign_in_hint())
+    });
+    if let (Some(hint), Some(obj)) = (hint, entry.as_object_mut()) {
+        obj.insert("sign_in".into(), json!(hint));
+    }
 }
 
 pub fn host_payload(value: &Value) -> String {
@@ -572,5 +652,77 @@ mod tests {
         let mut entry = json!({"id":"kimi"});
         attach_account_email(&mut entry, &before);
         assert!(entry.get("email").is_none());
+    }
+
+    fn needs_sign_in(entry: Value) -> bool {
+        let mut host = facts("1", false);
+        host.sign_in_ids
+            .extend(["anthropic@work".into(), "openai".into()]);
+        let report = json!({ "entries": [entry] }).to_string();
+        wrap_report(&report, &host, 0, None)["entries"][0]["sign_in_needed"] == true
+    }
+
+    #[test]
+    fn an_entry_whose_session_ended_asks_for_a_sign_in() {
+        use crate::anthropic::{creds, fetch};
+        for error in [
+            "HTTP 401: authentication rejected",
+            "openai: token refresh failed; sign in to Codex again",
+            "io error at /Users/x/.codex-work/auth.json: No such file or directory (os error 2)",
+            "could not parse Keychain: bad json. A new Claude Code sign-in is needed.",
+            creds::NO_SAVED_LOGIN_MESSAGE,
+            fetch::WRONG_ACCOUNT_MESSAGE,
+            fetch::UNIDENTIFIED_ACCOUNT_MESSAGE,
+            fetch::UNRECORDED_ACCOUNT_MESSAGE,
+        ] {
+            let entry = |id: &str| json!({"id": id, "status": "error", "error": error});
+            assert!(needs_sign_in(entry("anthropic@work")), "{error}");
+            assert!(needs_sign_in(entry("openai")), "{error}");
+            // The host cannot start one for these.
+            assert!(!needs_sign_in(entry("anthropic@gone")), "{error}");
+            assert!(!needs_sign_in(entry("cursor")), "{error}");
+        }
+        for error in [
+            "HTTP 429: rate limited; sign in",
+            "HTTP 503: please sign in again later",
+            "network transport error: timed out",
+            "io error at /Users/x/.cache/usage.json: No such file or directory (os error 2)",
+            fetch::LOGIN_CHANGED_MESSAGE,
+            fetch::CREDENTIALS_BUSY_MESSAGE,
+        ] {
+            let entry = json!({"id": "openai", "status": "error", "error": error});
+            assert!(!needs_sign_in(entry), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_note_under_a_cached_reading_asks_for_a_sign_in_too() {
+        let cached = |label: &str, value: &str| {
+            json!({"id": "anthropic@work", "stale": true, "sections": [
+                {"type": "metric", "label": "Session", "percent": 40},
+                {"type": "text", "label": label, "value": value},
+            ]})
+        };
+        assert!(needs_sign_in(cached("HTTP 400", "Refresh token expired")));
+        assert!(needs_sign_in(cached("Warning", "invalid_grant")));
+        assert!(!needs_sign_in(cached("HTTP 503", "sign in")));
+        assert!(!needs_sign_in(cached("Plan", "sign in")));
+    }
+
+    #[test]
+    fn a_sign_in_waits_until_the_account_is_read_again() {
+        let mut host = facts("1", false);
+        host.sign_ins.insert("a".into(), SignInFact::Waiting);
+        host.sign_ins.insert("b".into(), SignInFact::Done);
+        host.sign_ins.insert("c".into(), SignInFact::Failed("No."));
+        let payload = wrap_report("{}", &host, 0, None);
+        assert_eq!(
+            payload["sign_ins"],
+            json!({
+                "a": {"waiting": true, "error": ""},
+                "b": {"waiting": true, "error": ""},
+                "c": {"waiting": false, "error": "No."},
+            })
+        );
     }
 }

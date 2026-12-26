@@ -86,6 +86,9 @@ pub enum Command {
     RefreshEntry {
         id: EntryId,
     },
+    SignIn {
+        id: EntryId,
+    },
     SetShortcut {
         value: ShortcutText,
     },
@@ -851,6 +854,14 @@ mod tests {
             })
         );
         assert_eq!(
+            parse(json!({"cmd": "sign-in", "id": "anthropic@work"})),
+            Ok(Command::SignIn {
+                id: id("anthropic@work")
+            })
+        );
+        // The popover names an entry, never a profile, a path or a page.
+        rejected(json!({"cmd": "sign-in", "id": "anthropic@work", "profile": "Default"}));
+        assert_eq!(
             parse(json!({"cmd": "set-menu-bar-provider", "value": "highest"})),
             Ok(Command::SetMenuBarProvider {
                 value: id("highest")
@@ -864,6 +875,7 @@ mod tests {
             json!("x".repeat(MAX_ID_CHARS + 1)),
         ] {
             rejected(json!({"cmd": "refresh-entry", "id": value}));
+            rejected(json!({"cmd": "sign-in", "id": value}));
             rejected(json!({"cmd": "set-menu-bar-provider", "value": value}));
         }
         rejected(json!({"cmd": "refresh-entry"}));

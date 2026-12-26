@@ -17,11 +17,16 @@ mod menu_bar {
     pub struct Chip {
         pub id: String,
         pub stale: bool,
+        pub sign_in: bool,
         pub level: Option<Level>,
         pub active_account: bool,
         pub mark: Option<&'static str>,
         pub name: String,
         pub value: Option<String>,
+    }
+
+    pub fn state_note(_stale: bool, sign_in: bool, _portuguese: bool) -> &'static str {
+        if sign_in { " · sign-in expired" } else { "" }
     }
 }
 #[cfg(target_os = "macos")]
@@ -215,6 +220,94 @@ fn wait_for(label: &str, mut condition: impl FnMut() -> bool) {
         NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
     }
     assert!(condition(), "{label}");
+}
+
+/// The triangle of an account to sign in again goes under the star, in the
+/// room that the star takes, and in the same place without one.
+#[cfg(target_os = "macos")]
+fn check_account_marks() {
+    use objc2::AnyThread;
+    use objc2_app_kit::{
+        NSAttributedStringNSStringDrawing as _, NSBitmapImageRep, NSColorSpace,
+        NSDeviceRGBColorSpace, NSGraphicsContext,
+    };
+    use objc2_foundation::{NSPoint, NSSize};
+
+    const SCALE: f64 = 8.0;
+    // Where a color is: its middle, from the left and from the bottom.
+    type Spot = Option<(f64, f64)>;
+    let draw = |active_account: bool, sign_in: bool, value: Option<&str>| -> (f64, Spot, Spot) {
+        let title = status_items::chip_title(&menu_bar::Chip {
+            id: "openai".into(),
+            name: "Codex".into(),
+            value: value.map(Into::into),
+            stale: false,
+            sign_in,
+            level: None,
+            active_account,
+            mark: None,
+        });
+        let size = NSSize::new(80.0, 24.0);
+        // SAFETY: AppKit allocates the planes of a plain RGBA bitmap.
+        let bitmap = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(), std::ptr::null_mut(),
+                (size.width * SCALE) as isize, (size.height * SCALE) as isize,
+                8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
+            )
+        }
+        .unwrap();
+        bitmap.setSize(size);
+        let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).unwrap();
+        NSGraphicsContext::setCurrentContext(Some(&context));
+        title.drawAtPoint(NSPoint::new(0.0, 4.0));
+        NSGraphicsContext::setCurrentContext(None);
+        let middle = |wanted: fn(f64) -> bool| -> Spot {
+            let (mut left, mut right, mut low, mut high) = (f64::MAX, 0.0f64, f64::MAX, 0.0f64);
+            for y in 0..bitmap.pixelsHigh() {
+                for x in 0..bitmap.pixelsWide() {
+                    let color = bitmap
+                        .colorAtX_y(x, y)
+                        .and_then(|color| {
+                            color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                        })
+                        .unwrap();
+                    let (red, blue) = (color.redComponent(), color.blueComponent());
+                    if color.alphaComponent() > 0.9
+                        && red > 0.9
+                        && blue < 0.35
+                        && wanted(color.greenComponent())
+                    {
+                        let up = size.height - y as f64 / SCALE;
+                        let across = x as f64 / SCALE;
+                        (left, right) = (left.min(across), right.max(across));
+                        (low, high) = (low.min(up), high.max(up));
+                    }
+                }
+            }
+            (left <= right).then_some(((left + right) / 2.0, (low + high) / 2.0))
+        };
+        (
+            title.size().width,
+            middle(|green| green > 0.74),
+            middle(|green| (0.45..0.68).contains(&green)),
+        )
+    };
+    for value in [Some("11%"), None] {
+        let (plain, no_star, no_triangle) = draw(false, false, value);
+        assert_eq!((no_star, no_triangle), (None, None));
+        let (width, star, no_triangle) = draw(true, false, value);
+        let star = star.expect("the star of the account in use");
+        assert!(width > plain && no_triangle.is_none());
+        for active in [true, false] {
+            let (both, above, triangle) = draw(active, true, value);
+            assert!((both - width).abs() < 0.01, "{both} instead of {width}");
+            assert_eq!(above.is_some(), active);
+            let (across, up) = triangle.expect("the triangle of a session that ended");
+            assert!((across - star.0).abs() < 0.5, "{across} under {star:?}");
+            assert!(up < star.1 - 4.0, "{up} under {star:?}");
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -655,6 +748,7 @@ fn main() {
     status_items::mark_open(&chart_button, true);
     check_fill(true);
     status_items::mark_open(&chart_button, false);
+    check_account_marks();
     let session_item = NSStatusBar::systemStatusBar().statusItemWithLength(-1.0);
     let session = status_items::ExpandedSession::attach(&session_item, |_| {});
     let supported = objc2_foundation::NSObjectProtocol::respondsToSelector(
@@ -684,6 +778,7 @@ fn main() {
             name: id.into(),
             value: Some("0%".into()),
             stale: false,
+            sign_in: false,
             level: None,
             active_account: false,
             mark: None,
@@ -691,7 +786,7 @@ fn main() {
         .collect();
     let tips = chips
         .iter()
-        .map(status_items::tooltip_line)
+        .map(|chip| status_items::tooltip_line(chip, false))
         .collect::<Vec<_>>();
     let primary = objc2_app_kit::NSScreen::screens(mtm)
         .firstObject()
@@ -826,6 +921,7 @@ fn main() {
             name: chip.name.clone(),
             value: Some("100% · 100%".into()),
             stale: false,
+            sign_in: false,
             level: None,
             active_account: false,
             mark: None,
@@ -833,7 +929,7 @@ fn main() {
         .collect();
     let wider_tips = wider
         .iter()
-        .map(status_items::tooltip_line)
+        .map(|chip| status_items::tooltip_line(chip, false))
         .collect::<Vec<_>>();
     items.sync(&wider, &wider_tips, true, None);
     assert_eq!(
@@ -849,6 +945,7 @@ fn main() {
             name: id.into(),
             value: Some("0%".into()),
             stale: false,
+            sign_in: false,
             level: None,
             active_account: false,
             mark: None,
@@ -856,7 +953,7 @@ fn main() {
         .collect();
     let more_tips = more
         .iter()
-        .map(status_items::tooltip_line)
+        .map(|chip| status_items::tooltip_line(chip, false))
         .collect::<Vec<_>>();
     items.sync(&more, &more_tips, true, None);
     assert_eq!(
@@ -1753,7 +1850,10 @@ fn main() {
             ..more[0].clone()
         })
         .collect();
-    let crowd_tips: Vec<_> = crowd.iter().map(status_items::tooltip_line).collect();
+    let crowd_tips: Vec<_> = crowd
+        .iter()
+        .map(|chip| status_items::tooltip_line(chip, false))
+        .collect();
     place(None);
     menu_space::EXTRAS_START.set(Some(right));
     let widths: Vec<f64> = (1..=crowd.len())
@@ -1873,7 +1973,10 @@ fn main() {
     };
     let narrow = ["anthropic@home", "anthropic@work", "openai"].map(|id| chip(id, "4%"));
     let show = |items: &mut status_items::ProviderItems, chips: &[menu_bar::Chip]| {
-        let tips: Vec<_> = chips.iter().map(status_items::tooltip_line).collect();
+        let tips: Vec<_> = chips
+            .iter()
+            .map(|chip| status_items::tooltip_line(chip, false))
+            .collect();
         items.sync(chips, &tips, true, Some(chart_item.clone()));
     };
     let longer = ["anthropic@home", "anthropic@work", "openai"].map(|id| chip(id, "100%"));

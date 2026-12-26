@@ -8,6 +8,11 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Adicionado
 
+- Login rápido para contas do Claude Code e do Codex com a sessão expirada. A
+  barra mostra um triângulo laranja embaixo da estrela, inclusive em conta sem
+  leitura salva, que antes sumia. **Entrar de novo**, no painel ou no clique
+  direito, abre a página no perfil do Chrome da conta e atualiza os dados quando
+  o login termina.
 - Opções globais da barra no clique direito do ícone principal: janela, valor,
   cor, só a conta em uso e centralização. Janela, valor e cor escolhidos ali
   valem para todos os provedores e descartam as escolhas individuais.

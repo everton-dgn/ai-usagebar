@@ -24,7 +24,7 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use super::menu_space::{self, SeenFree, UnreadStatusItems};
+use super::menu_space::{self, UnreadStatusItems};
 
 /// The centered row's gap between two accounts, and around a rule.
 pub(super) const CENTER_ACCOUNT_GAP: f64 = 20.0;
@@ -46,55 +46,29 @@ struct Edges {
     reading: EdgeReading,
 }
 
-/// The room for the strip.
-#[derive(Clone, Copy)]
-struct Bounds {
-    left: f64,
-    right: Option<f64>,
-    /// The look at a free bar that `right` rests on, if some app did not say
-    /// where its items are.
-    seen_free: Option<SeenFree>,
-}
-
+/// Each edge with the room on its side of the strip.
 enum EdgeReading {
-    Measured(Bounds),
-    ExtrasUnread { left: f64, known_start: Option<f64> },
+    Measured(f64, Option<f64>),
+    ExtrasUnread(f64, Option<f64>),
     Unavailable,
 }
 
 /// A strip that stays while some app does not say where its items are.
 #[derive(Clone, Copy)]
 struct Wait {
-    until: Instant,
     /// Where the known items start, this app's own icon included.
     start: Option<f64>,
-    /// The bar was seen free right before `start`, where the items of that app
-    /// would be.
-    clear: bool,
-    /// A later probe found it taken, and ended the wait.
-    refuted: bool,
+    /// Until when the first missing answer alone keeps the strip.
+    retry: Option<Instant>,
+    /// When the last look at the bar began, if it was free right before `start`,
+    /// where the items of that app would be.
+    free: Option<Instant>,
 }
 
 impl Wait {
-    /// The strip may stay for as long after the bar was seen free as after the
-    /// first missing answer. One that only stays because of an earlier probe
-    /// leaves once a later one fails.
-    fn after_probe(self, gap: &Gap) -> Self {
-        let until = gap.seen + SAMPLE_INTERVAL;
-        // One from before this wait began says nothing about it.
-        if self.start != Some(gap.start) || until < self.until {
-            return self;
-        }
-        Self {
-            until: match (gap.taken, self.clear) {
-                (None, _) => until,
-                (Some(_), true) => gap.seen,
-                (Some(_), false) => self.until,
-            },
-            clear: gap.taken.is_none(),
-            refuted: gap.taken.is_some() && (self.clear || self.refuted),
-            ..self
-        }
+    fn is_over(&self, now: Instant) -> bool {
+        let free = self.free.map(|seen| seen + SAMPLE_INTERVAL);
+        self.retry.max(free).is_none_or(|until| now >= until)
     }
 }
 
@@ -108,11 +82,8 @@ struct Probe {
 struct Gap {
     generation: u64,
     start: f64,
-    /// From where on the bar is not free, if it is not.
-    taken: Option<f64>,
-    /// The earliest moment that a free bar was seen, or the latest for one that
-    /// was not free: between two answers that overlap, the taken bar wins.
-    seen: Instant,
+    /// When the look began, if it found the bar free.
+    free: Option<Instant>,
 }
 
 struct Measurement {
@@ -139,17 +110,13 @@ struct Placement {
     /// that it moved.
     icon: Cell<Option<f64>>,
     bar_changed: Cell<Option<Instant>>,
-    edges: Cell<Option<Bounds>>,
-    /// Where and when probes found the bar taken since the last reading arrived.
-    /// The next one can rest on a look from before any of them.
-    taken: RefCell<Vec<(f64, Instant)>>,
-    /// A probe took the strip away, and no reading said since where it may be.
-    refuted: Cell<bool>,
+    edges: Cell<Option<(f64, Option<f64>)>>,
     wait: Cell<Option<Wait>>,
     requests: Sender<Measurement>,
     replies: Receiver<Edges>,
     probes: Sender<Probe>,
     gaps: Receiver<Gap>,
+    probing: Cell<bool>,
     pending: Cell<bool>,
     last_request: Cell<Option<Instant>>,
     available: Cell<bool>,
@@ -221,13 +188,9 @@ impl CenterBar {
                     let end = menu_space::app_menu_end(job.owner, job.width);
                     let left = menu_space::stable_menu_end(end, job.generation, &mut last_partial);
                     let reading = match (left, right) {
-                        (Some(left), Some(Ok(right))) => EdgeReading::Measured(Bounds {
-                            left,
-                            right,
-                            seen_free: status_items.seen_free(),
-                        }),
+                        (Some(left), Some(Ok(right))) => EdgeReading::Measured(left, right),
                         (Some(left), Some(Err(UnreadStatusItems::Partial(known_start)))) => {
-                            EdgeReading::ExtrasUnread { left, known_start }
+                            EdgeReading::ExtrasUnread(left, known_start)
                         }
                         _ => EdgeReading::Unavailable,
                     };
@@ -244,20 +207,17 @@ impl CenterBar {
         let (probes, wanted) = mpsc::channel::<Probe>();
         let (seen_gaps, gaps) = mpsc::channel();
         // WHY: a thread of its own. An app that hangs also holds up a probe over
-        // its item, and the answer that takes the strip away must not wait.
+        // its item, and the reading that takes the strip away must not wait.
         std::thread::spawn(move || {
             while let Ok(probe) = wanted.recv() {
-                let probe = wanted.try_iter().last().unwrap_or(probe);
                 let began = Instant::now();
-                let taken = objc2::rc::autoreleasepool(|_| {
-                    menu_space::taken_before(probe.owner, probe.start, probe.height)
+                let clear = objc2::rc::autoreleasepool(|_| {
+                    menu_space::clear_menu_gap(probe.owner, probe.start, probe.height)
                 });
-                let seen = taken.map_or(began, |_| Instant::now());
                 let gap = Gap {
                     generation: probe.generation,
                     start: probe.start,
-                    taken,
-                    seen,
+                    free: clear.then_some(began),
                 };
                 if seen_gaps.send(gap).is_err() {
                     break;
@@ -277,13 +237,12 @@ impl CenterBar {
             icon: Cell::new(None),
             bar_changed: Cell::new(None),
             edges: Cell::new(None),
-            taken: RefCell::default(),
-            refuted: Cell::new(false),
             wait: Cell::new(None),
             requests,
             replies,
             probes,
             gaps,
+            probing: Cell::new(false),
             pending: Cell::new(false),
             last_request: Cell::new(None),
             available: Cell::new(false),
@@ -440,8 +399,6 @@ impl Placement {
         self.generation.set(self.generation.get().wrapping_add(1));
         self.edges.set(None);
         self.wait.set(None);
-        self.taken.borrow_mut().clear();
-        self.refuted.set(false);
         self.last_request.set(None);
         self.quick_retries.set(2);
     }
@@ -452,36 +409,15 @@ impl Placement {
         }
     }
 
-    /// The room for the strip is gone, or not known anymore.
-    fn lose_edges(&self, now: Instant) {
-        self.edges.set(None);
-        self.wait.set(None);
-        self.last_request.set(None);
-        if self.panel.isVisible() {
-            // The strip can be all that a probe of the gap found.
-            self.hide();
-            self.bar_changed.set(Some(now));
-        }
-    }
-
     fn accept_gap(&self, gap: Gap) {
-        if gap.generation != self.generation.get() {
-            return;
+        self.probing.set(false);
+        if gap.generation == self.generation.get()
+            && let Some(wait) = self.wait.get()
+            && wait.start == Some(gap.start)
+        {
+            let free = gap.free;
+            self.wait.set(Some(Wait { free, ..wait }));
         }
-        self.wait
-            .set(self.wait.get().map(|wait| wait.after_probe(&gap)));
-        if let Some(x) = gap.taken {
-            self.taken.borrow_mut().push((x, gap.seen));
-        }
-    }
-
-    /// Whether a probe found the bar taken since `edges` saw it free there.
-    fn are_taken(&self, edges: Bounds) -> bool {
-        let taken = self.taken.borrow();
-        edges.seen_free.is_some_and(|free| {
-            let mut looks = taken.iter();
-            looks.any(|&(x, at)| !free.outlasts(x, at))
-        })
     }
 
     fn accept_sample(&self, sample: Edges, now: Instant) {
@@ -490,54 +426,61 @@ impl Placement {
             return;
         }
         match sample.reading {
-            EdgeReading::Measured(edges) => {
-                self.edges.set(Some(edges));
+            EdgeReading::Measured(left, right) => {
+                self.edges.set(Some((left, right)));
                 self.wait.set(None);
-                self.refuted.set(false);
                 self.quick_retries.set(0);
                 return;
             }
-            EdgeReading::ExtrasUnread { left, known_start } if self.panel.isVisible() => {
+            EdgeReading::ExtrasUnread(left, known_start) if self.panel.isVisible() => {
                 // Keep only the visible, still-fitting frame, during one prompt retry
                 // or for as long as the bar is seen to be free next to it.
                 let start = known_start.map(|x| self.icon.get().map_or(x, |own| own.min(x)));
-                let wait = match self.wait.get() {
-                    None => Some(Wait {
-                        until: now + SAMPLE_INTERVAL,
-                        start,
-                        clear: false,
-                        refuted: false,
-                    }),
-                    waiting => waiting.filter(|wait| wait.clear && wait.start == start),
+                let earlier = self.wait.get();
+                let wait = Wait {
+                    start,
+                    retry: earlier.is_none().then_some(now + SAMPLE_INTERVAL),
+                    free: earlier
+                        .filter(|wait| wait.start == start)
+                        .and_then(|wait| wait.free),
                 };
-                if let Some(wait) = wait
-                    && let Some(mut edges) = self.edges.get()
+                if let Some((previous_left, right)) = self.edges.get()
+                    && !wait.is_over(now)
                 {
                     // A slow host cannot move the strip into unmeasured space.
-                    edges.left = left.max(edges.left);
-                    edges.right = edges.right.into_iter().chain(known_start).reduce(f64::min);
-                    if self.fits(edges.left, edges.right.unwrap_or(f64::INFINITY)) {
-                        self.edges.set(Some(edges));
+                    let left = left.max(previous_left);
+                    let right = right.into_iter().chain(known_start).reduce(f64::min);
+                    if self.fits(left, right.unwrap_or(f64::INFINITY)) {
+                        self.edges.set(Some((left, right)));
                         self.wait.set(Some(wait));
-                        self.last_request.set(None);
+                        // WHY: the bar is read when it would be had the strip left
+                        // now. A reading from before that could put it over an item
+                        // that the later one finds.
+                        match earlier {
+                            None => self.last_request.set(None),
+                            Some(Wait {
+                                retry: Some(until), ..
+                            }) if now < until => {
+                                self.bar_changed.set(Some(now));
+                                self.last_request.set(None);
+                            }
+                            _ => {}
+                        }
                         return;
                     }
                 }
             }
             _ => {}
         }
-        // Its place is only worth keeping while something says it is free. A strip
-        // that left because this app's own icon moved waits for a new reading.
-        if self.panel.isVisible() || self.refuted.get() {
-            self.held.set(false);
-        }
-        if self.panel.isVisible() {
-            self.lose_edges(now);
-            return;
-        }
         self.edges.set(None);
         self.wait.set(None);
-        if self.quick_retries.get() > 0 {
+        if self.panel.isVisible() {
+            // The strip can be all that a probe of the gap found.
+            self.hide();
+            self.held.set(false);
+            self.bar_changed.set(Some(now));
+            self.last_request.set(None);
+        } else if self.quick_retries.get() > 0 {
             self.quick_retries.set(self.quick_retries.get() - 1);
             self.last_request.set(None);
         }
@@ -658,33 +601,17 @@ impl Placement {
         }
         let sample = self.replies.try_recv().ok();
         let received = sample.is_some();
-        while let Ok(gap) = self.gaps.try_recv() {
+        if let Ok(gap) = self.gaps.try_recv() {
             self.accept_gap(gap);
         }
         if let Some(sample) = sample {
             self.accept_sample(sample, now);
         }
-        // Only now: a sample can replace the edges that a probe ended.
-        if self.edges.get().is_some_and(|edges| self.are_taken(edges)) {
-            self.lose_edges(now);
-            self.refuted.set(true);
-        }
-        // Later than `now`: a probe can have ended in between.
-        let expired = self.wait.get().filter(|wait| Instant::now() >= wait.until);
-        if let Some(wait) = expired {
+        let expired = self.wait.get().is_some_and(|wait| wait.is_over(now));
+        if expired {
             self.edges.set(None);
             self.wait.set(None);
-            // Under an open provider, a strip that a probe took away returns to
-            // its place if it still fits. Laid out anew, it could cover the item
-            // that the probe found and the next reading does not know yet.
-            if wait.refuted {
-                self.refuted.set(true);
-            } else {
-                self.held.set(false);
-            }
-        }
-        if received {
-            self.taken.borrow_mut().clear();
+            self.held.set(false);
         }
         let due = !self.pending.get()
             && self
@@ -695,8 +622,10 @@ impl Placement {
                 .last_request
                 .get()
                 .is_none_or(|last| last.elapsed() >= SAMPLE_INTERVAL);
-        let changed = force_layout || layout_changed || icon_moved || received || expired.is_some();
-        if !changed && (!available || !due) {
+        let to_probe = self.wait.get().and_then(|wait| wait.start);
+        let to_probe = to_probe.filter(|_| !self.probing.get());
+        let changed = force_layout || layout_changed || icon_moved || received || expired;
+        if !changed && to_probe.is_none() && (!available || !due) {
             return;
         }
         let Some(owner) = owner.filter(|_| available) else {
@@ -725,21 +654,17 @@ impl Placement {
                     .is_ok(),
             );
             self.last_request.set(Some(Instant::now()));
-            if let Some(start) = self.wait.get().and_then(|wait| wait.start) {
-                let _ = self.probes.send(Probe {
-                    generation: self.generation.get(),
-                    owner,
-                    start,
-                    height: bar,
-                });
-            }
         }
-        let Some(Bounds {
-            left,
-            right: extras,
-            ..
-        }) = self.edges.get()
-        else {
+        if let Some(start) = to_probe {
+            let probe = Probe {
+                generation: self.generation.get(),
+                owner,
+                start,
+                height: bar,
+            };
+            self.probing.set(self.probes.send(probe).is_ok());
+        }
+        let Some((left, extras)) = self.edges.get() else {
             self.hide();
             return;
         };
@@ -768,6 +693,14 @@ impl Placement {
         if waiting_for_extras {
             if !anchored {
                 self.hide();
+                // A free bar only keeps a strip that shows.
+                let (start, free) = (None, None);
+                let wait = self.wait.get();
+                self.wait.set(wait.map(|wait| Wait {
+                    start,
+                    free,
+                    ..wait
+                }));
             }
             return;
         }
@@ -824,44 +757,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_strip_stays_as_long_as_the_last_probe_that_found_the_bar_free() {
+    fn a_strip_stays_for_one_retry_and_past_it_while_the_bar_is_seen_free() {
         let began = Instant::now();
         let at = |ms| began + Duration::from_millis(ms);
-        let gap = |start: f64, clear: bool, ms| Gap {
-            generation: 0,
-            start,
-            taken: (!clear).then_some(start - 12.0),
-            seen: at(ms),
+        let ends = |retry: Option<u64>, free: Option<u64>| {
+            let wait = Wait {
+                start: Some(1200.0),
+                retry: retry.map(at),
+                free: free.map(at),
+            };
+            (0..3000).find(|&ms| wait.is_over(at(ms)))
         };
-        let first = Wait {
-            until: at(750),
-            start: Some(1200.0),
-            clear: false,
-            refuted: false,
-        };
-        let state = |wait: Wait| (wait.until, wait.clear);
-
-        // The time counts from when the bar was seen, not from the answer.
-        let clear = first.after_probe(&gap(1200.0, true, 105));
-        assert_eq!(state(clear), (at(855), true));
-        // A strip that leaves with the next missing answer still waits for it.
-        let taken = first.after_probe(&gap(1200.0, false, 105));
-        assert_eq!(state(taken), (at(750), false));
-        assert!(!taken.refuted, "it was late, not refuted");
-        let filled = clear.after_probe(&gap(1200.0, false, 300));
-        assert_eq!(state(filled), (at(300), false));
-        assert!(filled.refuted);
-        assert!(filled.after_probe(&gap(1200.0, false, 310)).refuted);
-        assert!(!filled.after_probe(&gap(1200.0, true, 310)).refuted);
-        let again = clear.after_probe(&gap(1200.0, true, 300));
-        assert_eq!(state(again), (at(1050), true));
-
-        let later = Wait {
-            until: at(1750),
-            ..first
-        };
-        for stranger in [gap(1190.0, true, 1100), gap(1200.0, true, 900)] {
-            assert_eq!(state(later.after_probe(&stranger)), (at(1750), false));
-        }
+        assert_eq!(ends(Some(750), None), Some(750));
+        assert_eq!(ends(Some(750), Some(100)), Some(850));
+        // The second missing answer ends the retry, and a taken bar the rest.
+        assert_eq!(ends(None, Some(100)), Some(850));
+        assert_eq!(ends(None, None), Some(0));
     }
 }

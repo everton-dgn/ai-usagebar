@@ -443,26 +443,9 @@ fn checked_status_boundary<'a>(
     }
 }
 
-/// A look at the bar that found it free right before the item at `start`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SeenFree {
-    pub start: f64,
-    pub at: Instant,
-}
-
-impl SeenFree {
-    /// Whether this look stands once a probe found the bar taken from `x` on at
-    /// the moment `at`. It does when that is no more than it already knew.
-    pub fn outlasts(&self, x: f64, at: Instant) -> bool {
-        self.at >= at || x >= self.start
-    }
-}
-
-/// Where the bar is taken right before `right`: the leftmost point that shows an
-/// item, or infinitely far left when the bar says nothing. `None` when it is
-/// free. The system-wide hit test sees status items in front of the owner's menu
-/// bar. Only the menu bar itself counts as unused background.
-pub fn taken_before(owner: i32, right: f64, height: f64) -> Option<f64> {
+/// The system-wide hit test sees status items in front of the owner's
+/// menu bar. Only the menu bar itself counts as unused background.
+pub fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
     // SAFETY: any pid is accepted; a gone process fails the attribute read.
     let app = unsafe { AXUIElement::new_application(owner) };
     // SAFETY: a plain setter on a live element.
@@ -471,7 +454,7 @@ pub fn taken_before(owner: i32, right: f64, height: f64) -> Option<f64> {
         .ok()
         .and_then(|value| value.downcast::<AXUIElement>().ok())
     else {
-        return Some(f64::NEG_INFINITY);
+        return false;
     };
     // SAFETY: the system-wide element takes no arguments.
     let system = unsafe { AXUIElement::new_system_wide() };
@@ -480,8 +463,7 @@ pub fn taken_before(owner: i32, right: f64, height: f64) -> Option<f64> {
     // elements this module reads all carry their own.
     // SAFETY: a plain setter on a live element.
     unsafe { system.set_messaging_timeout(MENUS_TIMEOUT) };
-    let mut taken = None;
-    for i in 1..=PROBE_COUNT {
+    (1..=PROBE_COUNT).all(|i| {
         let x = right - PROBE_STEP * f64::from(i);
         let mut hit: *const AXUIElement = std::ptr::null();
         // SAFETY: hit is a valid out-pointer for a +1 reference.
@@ -493,20 +475,14 @@ pub fn taken_before(owner: i32, right: f64, height: f64) -> Option<f64> {
             )
         };
         if error != AXError::Success {
-            // An app that hangs has its item here, and would hold up every other
-            // point of that item too.
-            return Some(x);
+            return false;
         }
-        let free = NonNull::new(hit.cast_mut()).is_some_and(|ptr| {
+        NonNull::new(hit.cast_mut()).is_some_and(|ptr| {
             // SAFETY: on success we own the returned reference.
             let hit = unsafe { CFRetained::from_raw(ptr) };
             hit == bar
-        });
-        if !free {
-            taken = Some(x);
-        }
-    }
-    taken
+        })
+    })
 }
 
 impl AppExtras {
@@ -641,7 +617,7 @@ impl Bar for MenuBar {
     }
 
     fn clear_gap(&self, right: f64) -> bool {
-        taken_before(self.owner, right, self.height).is_none()
+        clear_menu_gap(self.owner, right, self.height)
     }
 }
 
@@ -650,16 +626,9 @@ pub struct StatusItems {
     apps: HashMap<i32, AppExtras>,
     display_epoch: u64,
     menu_owner: Option<i32>,
-    seen_free: Option<SeenFree>,
 }
 
 impl StatusItems {
-    /// The look at a free bar that the last scan rests on, if some app did not
-    /// say where its items are.
-    pub fn seen_free(&self) -> Option<SeenFree> {
-        self.seen_free
-    }
-
     fn select_display(&mut self, display_epoch: u64) {
         if self.display_epoch != display_epoch {
             self.apps.values_mut().for_each(AppExtras::forget_place);
@@ -729,14 +698,7 @@ impl StatusItems {
         self.apps.retain(|&pid, extras| {
             (extras.failures == 0 && !extras.refused) || bar.born(pid) == Some(extras.born)
         });
-        self.seen_free = None;
-        checked_status_boundary(self.apps.values(), own_start, |start| {
-            // From before the look: the bar can fill up while it goes on.
-            let at = Instant::now();
-            let clear = bar.clear_gap(start);
-            self.seen_free = clear.then_some(SeenFree { start, at });
-            clear
-        })
+        checked_status_boundary(self.apps.values(), own_start, |right| bar.clear_gap(right))
     }
 }
 
@@ -1230,10 +1192,6 @@ mod tests {
         asked: RefCell<Vec<i32>>,
         listings: Cell<u8>,
         probed: Cell<Option<f64>>,
-        /// When the last look at the bar began.
-        looked: Cell<Option<Instant>>,
-        probes: Cell<u8>,
-        taken: Cell<bool>,
     }
 
     impl FakeBar {
@@ -1281,10 +1239,8 @@ mod tests {
         }
 
         fn clear_gap(&self, right: f64) -> bool {
-            self.looked.set(Some(Instant::now()));
             self.probed.set(Some(right));
-            self.probes.set(self.probes.get() + 1);
-            !self.taken.get()
+            true
         }
     }
 
@@ -1406,73 +1362,10 @@ mod tests {
             (2, ExtrasRead::Refused),
         ]);
         let mut items = StatusItems::default();
-        let began = Instant::now();
         assert_eq!(items.scan(&bar, 9, Some(1656.0)), Ok(Some(1596.0)));
         assert_eq!(bar.probed.get(), Some(1656.0));
-        let first = items.seen_free().expect("the answer rests on a probe");
-        // From before the look: the bar can fill up while it goes on.
-        let looked = bar.looked.get().unwrap();
-        assert!(first.start == 1656.0 && (began..=looked).contains(&first.at));
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(1630.0)));
         assert_eq!(bar.probed.get(), Some(1690.0));
-        let second = items.seen_free().expect("so does the next one");
-        assert!(second.start == 1690.0 && second.at >= first.at);
-
-        // Neither a taken bar nor an answer from every app rests on one.
-        bar.taken.set(true);
-        assert_eq!(items.scan(&bar, 9, None), Err(UnreadStatusItems::Taken));
-        assert_eq!(items.seen_free(), None);
-        bar.taken.set(false);
-        items.scan(&bar, 9, None).unwrap();
-        assert!(items.seen_free().is_some());
-        bar.apps.borrow_mut()[1].1 = ExtrasRead::Absent;
-        items
-            .apps
-            .values_mut()
-            .for_each(|app| app.retry_after = None);
-        assert_eq!(items.scan(&bar, 9, None), Ok(Some(1690.0)));
-        assert_eq!(items.seen_free(), None);
-    }
-
-    #[test]
-    fn a_free_bar_outlasts_a_probe_that_found_the_item_it_was_seen_next_to() {
-        let began = Instant::now();
-        let at = |ms| began + Duration::from_millis(ms);
-        let look = SeenFree {
-            start: 1180.0,
-            at: at(10),
-        };
-        for (x, outlasts) in [
-            (f64::NEG_INFINITY, false),
-            (1168.0, false),
-            (1179.0, false),
-            (1180.0, true),
-            (1238.0, true),
-        ] {
-            assert!(look.outlasts(x, at(10)), "an earlier probe at {x}");
-            assert_eq!(look.outlasts(x, at(50)), outlasts, "{x}");
-        }
-    }
-
-    #[test]
-    fn a_scan_probes_the_gap_once_and_only_for_an_app_that_went_silent() {
-        let bar = FakeBar::default();
-        let mut items = StatusItems::default();
-        let late = ExtrasRead::Incomplete(None);
-        bar.apps
-            .replace(vec![(1, ExtrasRead::Complete(Some(1250.0))), (2, late)]);
-        let unread = Err(UnreadStatusItems::Partial(Some(1250.0)));
-        assert_eq!(items.scan(&bar, 9, Some(1200.0)), unread);
-        assert_eq!(bar.probes.get(), 0, "a probe can keep the scan waiting");
-        bar.apps.borrow_mut().push((3, ExtrasRead::Refused));
-        assert_eq!(items.scan(&bar, 9, Some(1200.0)), unread);
-        assert_eq!((bar.probes.get(), bar.probed.get()), (1, Some(1200.0)));
-        bar.taken.set(true);
-        assert_eq!(
-            StatusItems::default().scan(&bar, 9, Some(1200.0)),
-            Err(UnreadStatusItems::Taken)
-        );
-        assert_eq!(bar.probes.get(), 2);
     }
 
     #[test]
@@ -1565,12 +1458,12 @@ mod tests {
             .replace(vec![neighbor, (2, ExtrasRead::Incomplete(None))]);
         // A passing failure keeps the last answer, until something moves.
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(860.0)));
-        assert_eq!(bar.probed.get(), None);
         items.select_display(1);
         assert_eq!(
             items.scan(&bar, 9, None),
             Err(UnreadStatusItems::Partial(Some(960.0)))
         );
+        assert_eq!(bar.probed.get(), None);
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(900.0)));
         assert_eq!(bar.probed.get(), Some(960.0));
     }

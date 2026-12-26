@@ -296,28 +296,31 @@ const STALLED_AFTER: u8 = 3;
 
 /// A process can finish launching yet never say where its items are, or refuse
 /// to, as a headless Chrome does. Only bypass those failures when the system
-/// independently confirms a gap before a known item. An item located before
-/// its host went silent still counts, but can have moved: it needs the same
-/// gap. `own_start` is this app's own icon, which the scan skips but the hit
-/// test sees. Never cache that confirmation across scans.
+/// independently confirms a gap before a known item. What such a host did show
+/// still counts, but can have moved, or have others next to it: it needs the
+/// same gap. `own_start` is this app's own icon, which the scan skips but the
+/// hit test sees. Never cache that confirmation across scans.
 fn checked_status_boundary<'a>(
     apps: impl IntoIterator<Item = &'a AppExtras>,
     own_start: Option<f64>,
     clear_gap: impl FnOnce(f64) -> bool,
 ) -> Result<Option<f64>, UnreadStatusItems> {
-    let mut stalled = false;
-    let known_start = status_boundary(apps.into_iter().filter_map(|app| {
-        let bypassed = app.silent() && app.boundary == StatusBoundary::Unread;
-        let located = matches!(app.boundary, StatusBoundary::Located(_));
-        stalled |= bypassed || (app.silent() && located);
-        (!bypassed).then_some(app.boundary)
-    }))?;
-    if !stalled {
-        return Ok(known_start);
-    }
+    let mut silent = false;
+    let boundary = status_boundary(apps.into_iter().filter_map(|app| {
+        silent |= app.silent();
+        match app.boundary {
+            StatusBoundary::Unread if app.silent() => None,
+            StatusBoundary::Partial(x) if app.silent() => Some(StatusBoundary::Located(x)),
+            known => Some(known),
+        }
+    }));
+    let known_start = match boundary {
+        Ok(x) | Err(UnreadStatusItems::Partial(x)) if silent => x,
+        _ => return boundary,
+    };
     let margin = PROBE_STEP * f64::from(PROBE_COUNT);
     match known_start.map(|x| own_start.map_or(x, |own| own.min(x))) {
-        Some(x) if x > margin && clear_gap(x) => Ok(Some(x - margin)),
+        Some(x) if x > margin && clear_gap(x) => boundary.map(|_| Some(x - margin)),
         Some(_) => Err(UnreadStatusItems::Taken),
         None => Err(UnreadStatusItems::Partial(None)),
     }
@@ -846,7 +849,7 @@ mod tests {
         );
         let other = AppExtras::default();
         assert_eq!(
-            checked_status_boundary([&neighbor, &host, &other], None, |_| panic!()),
+            checked_status_boundary([&neighbor, &host, &other], None, |x| x == 1250.0),
             unread
         );
         host.update(ExtrasRead::Complete(Some(900.0)), now);
@@ -921,18 +924,27 @@ mod tests {
     }
 
     #[test]
-    fn stalled_host_never_releases_partial_or_previously_located_items() {
+    fn a_stalled_host_never_releases_the_items_it_showed() {
         let now = Instant::now();
         let mut host = AppExtras::default();
         let mut neighbor = AppExtras::default();
         neighbor.update(ExtrasRead::Complete(Some(1250.0)), now);
-        host.update(ExtrasRead::Incomplete(Some(910.0)), now);
-        for _ in 0..3 {
-            host.update(ExtrasRead::Incomplete(None), now);
+        // It only ever showed some. The others can be right before those.
+        for observed in [Some(910.0), None] {
+            host.update(ExtrasRead::Incomplete(observed), now);
+            assert_eq!(
+                checked_status_boundary([&neighbor, &host], None, |_| panic!()),
+                Err(UnreadStatusItems::Partial(Some(910.0)))
+            );
         }
+        host.update(ExtrasRead::Incomplete(None), now);
         assert_eq!(
-            checked_status_boundary([&neighbor, &host], None, |_| panic!()),
-            Err(UnreadStatusItems::Partial(Some(910.0)))
+            checked_status_boundary([&neighbor, &host], None, |x| x == 910.0),
+            Ok(Some(850.0))
+        );
+        assert_eq!(
+            checked_status_boundary([&neighbor, &host], None, |_| false),
+            Err(UnreadStatusItems::Taken)
         );
         // A located item survives a passing failure as it was. Once the host
         // stalls, it still limits the strip but has to be confirmed.
@@ -956,6 +968,17 @@ mod tests {
             assert_eq!(
                 checked_status_boundary([&neighbor, &host], None, |_| false),
                 Err(UnreadStatusItems::Taken)
+            );
+            // Nor does another that fails in the same scan make up for the gap.
+            let mut other = AppExtras::default();
+            other.update(ExtrasRead::Incomplete(None), now);
+            assert_eq!(
+                checked_status_boundary([&neighbor, &host, &other], None, |_| false),
+                Err(UnreadStatusItems::Taken)
+            );
+            assert_eq!(
+                checked_status_boundary([&neighbor, &host, &other], None, |x| x == 900.0),
+                Err(UnreadStatusItems::Partial(Some(900.0)))
             );
         }
         host.update(ExtrasRead::Complete(Some(950.0)), now);
@@ -1172,8 +1195,9 @@ mod tests {
     fn an_app_that_quits_during_the_scan_leaves_nothing_unread() {
         // The apps are read in no particular order: in some rounds this one
         // quits as it answers, and in the others while another one is read.
-        for round in 0..64 {
-            for read in [ExtrasRead::Incomplete(None), ExtrasRead::Refused] {
+        for read in [ExtrasRead::Incomplete(None), ExtrasRead::Refused] {
+            let mut last = [0; 2];
+            for round in 0..64 {
                 let bar = FakeBar::default();
                 let item = ExtrasRead::Complete(Some(1250.0));
                 bar.apps.replace(vec![(1, item), (2, read), (3, item)]);
@@ -1181,7 +1205,9 @@ mod tests {
                 let scan = StatusItems::default().scan(&bar, 9, None);
                 assert_eq!(scan, Ok(Some(1250.0)), "round {round}");
                 assert_eq!(bar.probed.get(), None);
+                last[usize::from(bar.asked.borrow().last() == Some(&2))] += 1;
             }
+            assert!(last.iter().all(|&rounds| rounds > 0), "{last:?}");
         }
     }
 
@@ -1297,6 +1323,27 @@ mod tests {
         assert_eq!(bar.probed.get(), None);
         assert_eq!(items.scan(&bar, 9, None), Ok(Some(900.0)));
         assert_eq!(bar.probed.get(), Some(960.0));
+    }
+
+    #[test]
+    fn an_app_that_answers_in_part_after_a_move_does_not_block_the_bar() {
+        let bar = FakeBar::default();
+        let mut items = StatusItems::default();
+        let neighbor = (1, ExtrasRead::Complete(Some(980.0)));
+        bar.apps
+            .replace(vec![neighbor, (2, ExtrasRead::Complete(Some(900.0)))]);
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(900.0)));
+        items.select_display(1);
+        bar.apps
+            .replace(vec![neighbor, (2, ExtrasRead::Incomplete(Some(940.0)))]);
+        for _ in 0..2 {
+            assert_eq!(
+                items.scan(&bar, 9, None),
+                Err(UnreadStatusItems::Partial(Some(940.0)))
+            );
+        }
+        assert_eq!(items.scan(&bar, 9, None), Ok(Some(880.0)));
+        assert_eq!(bar.probed.get(), Some(940.0));
     }
 
     #[test]

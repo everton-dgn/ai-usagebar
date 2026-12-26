@@ -15,8 +15,8 @@ use objc2_app_kit::{
     NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSDefaultRunLoopMode, NSNotification, NSNotificationCenter, NSObjectProtocol,
-    NSOperationQueue, NSPoint, NSRect, NSRunLoop, NSSize, NSTimer,
+    MainThreadMarker, NSNotification, NSNotificationCenter, NSObjectProtocol, NSOperationQueue,
+    NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSTimer,
 };
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
@@ -224,7 +224,8 @@ impl CenterBar {
         let timer = unsafe {
             let timer = NSTimer::timerWithTimeInterval_repeats_block(TICK, true, &on_tick);
             timer.setTolerance(TICK / 4.0);
-            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSDefaultRunLoopMode);
+            // Also while one of this app's own menus is open.
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
             timer
         };
         let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
@@ -346,27 +347,36 @@ impl Placement {
                 if let Some((previous_left, right)) = self.edges.get() {
                     // Keep only the visible, still-fitting frame during one prompt retry.
                     // A slow host cannot move the strip into unmeasured space.
+                    let left = left.max(previous_left);
                     let right = right.into_iter().chain(known_start).reduce(f64::min);
-                    self.edges.set(Some((left.max(previous_left), right)));
-                    self.extras_retry_until.set(Some(now + SAMPLE_INTERVAL));
-                    self.last_request.set(None);
-                    return;
+                    if self.fits(left, right.unwrap_or(f64::INFINITY)) {
+                        self.edges.set(Some((left, right)));
+                        self.extras_retry_until.set(Some(now + SAMPLE_INTERVAL));
+                        self.last_request.set(None);
+                        return;
+                    }
                 }
             }
             _ => {}
         }
         self.edges.set(None);
         self.extras_retry_until.set(None);
-        self.held.set(false);
         if self.panel.isVisible() {
             // The strip can be all that a probe of the gap found.
             self.hide();
+            self.held.set(false);
             self.bar_changed.set(Some(now));
             self.last_request.set(None);
         } else if self.quick_retries.get() > 0 {
             self.quick_retries.set(self.quick_retries.get() - 1);
             self.last_request.set(None);
         }
+    }
+
+    /// Whether the strip can stay where it is between these edges.
+    fn fits(&self, left: f64, right: f64) -> bool {
+        let frame = self.panel.frame();
+        frame.size.width > 0.0 && frame.origin.x >= left && frame.max().x <= right
     }
 
     /// The left edge of this app's own icon, while it shows in the menu bar.
@@ -485,9 +495,7 @@ impl Placement {
         let old = self.panel.frame();
         let waiting_for_extras = self.extras_retry_until.get().is_some();
         let anchored = (self.held.get() || waiting_for_extras)
-            && old.size.width > 0.0
-            && old.origin.x >= left
-            && old.max().x <= right
+            && self.fits(left, right)
             && housing.is_none_or(|(start, end)| old.max().x <= start || old.origin.x >= end)
             && (old.max().y - top).abs() <= 1.0
             && old.size.height == bar;

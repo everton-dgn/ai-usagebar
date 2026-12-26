@@ -69,8 +69,8 @@ pub struct AccountSwitchFact {
     pub switching: bool,
     /// Why that switch failed, or empty.
     pub error: String,
-    /// How often a switch began or ended. A report from before the last time
-    /// may ask for a sign-in to an account that is no longer in that place.
+    /// How often a switch began. A report from before the last one may ask for a
+    /// sign-in to an account that is no longer in that place.
     pub turns: u64,
 }
 
@@ -86,7 +86,6 @@ impl AccountSwitchFact {
     pub(crate) fn end(&mut self, error: &str) {
         self.switching = false;
         self.error = error.to_owned();
-        self.turns += 1;
     }
 }
 

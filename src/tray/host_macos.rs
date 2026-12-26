@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -527,7 +527,8 @@ fn host_facts(config: &Config) -> HostFacts {
     // would hang the launch behind a macOS access prompt. The refresh worker
     // fills in the active accounts with its first report.
     facts.accounts = account_facts(config, false);
-    (facts.account_emails, facts.desktop_emails) = account_emails(config);
+    let home = crate::anthropic::cli_account::home_claude_json().ok();
+    (facts.account_emails, facts.desktop_emails) = account_emails(config, home.as_deref());
     facts
 }
 
@@ -569,8 +570,9 @@ fn account_facts(config: &Config, live: bool) -> Vec<AccountSwitchFact> {
 type Emails = std::collections::BTreeMap<String, String>;
 
 /// Local account identity for the dropdown, never written to the usage cache:
-/// of the CLIs' own logins, then of the Claude Desktop app's.
-fn account_emails(config: &Config) -> (Emails, Emails) {
+/// of the CLIs' own logins, then of the Claude Desktop app's. `home` is the
+/// identity marker of Claude Code's default login.
+fn account_emails(config: &Config, home: Option<&Path>) -> (Emails, Emails) {
     use crate::anthropic::cli_account;
     let (mut emails, mut desktop) = (Emails::new(), Emails::new());
     if config.openai.enabled {
@@ -595,10 +597,10 @@ fn account_emails(config: &Config) -> (Emails, Emails) {
     }
     if config.anthropic.enabled {
         let mut by_uuid = std::collections::BTreeMap::new();
-        if let Ok(home) = cli_account::home_claude_json()
-            && let Some(email) = cli_account::account_email_in(&home)
+        if let Some(home) = home
+            && let Some(email) = cli_account::account_email_in(home)
         {
-            if let Some(uuid) = cli_account::account_uuid_in(&home) {
+            if let Some(uuid) = cli_account::account_uuid_in(home) {
                 by_uuid.insert(uuid, email.clone());
             }
             emails.insert("anthropic".to_string(), email);
@@ -647,26 +649,40 @@ fn default_card_follows_the_live_login(
     };
 }
 
-/// Replace identities and account facts, preserving pending switches/errors.
-fn refresh_account_facts(facts: &SharedFacts) {
-    let config = Config::load().unwrap_or_default();
-    if config.anthropic.enabled {
-        crate::anthropic::cli_account::record_identities(&config.anthropic.all_accounts());
+/// What a look at the accounts found. The menus wait for the facts, so all that
+/// reads files is done before `put` has them.
+struct AccountReading {
+    accounts: Vec<AccountSwitchFact>,
+    account_emails: Emails,
+    desktop_emails: Emails,
+    sign_in_ids: std::collections::BTreeSet<String>,
+}
+
+impl AccountReading {
+    fn take(config: &Config) -> Self {
+        let accounts = account_facts(config, true);
+        let home = crate::anthropic::cli_account::home_claude_json().ok();
+        let (mut account_emails, desktop_emails) = account_emails(config, home.as_deref());
+        let active = accounts
+            .iter()
+            .find(|fact| fact.vendor == "anthropic")
+            .and_then(|fact| fact.active.as_deref());
+        default_card_follows_the_live_login(&mut account_emails, active);
+        Self {
+            accounts,
+            account_emails,
+            desktop_emails,
+            sign_in_ids: sign_in::entry_ids(config),
+        }
     }
-    let fresh = account_facts(&config, true);
-    let (mut emails, desktop_emails) = account_emails(&config);
-    // Finding the accounts reads directories, and the menus wait for the facts.
-    let sign_in_ids = sign_in::entry_ids(&config);
-    let active = fresh
-        .iter()
-        .find(|fact| fact.vendor == "anthropic")
-        .and_then(|fact| fact.active.as_deref());
-    default_card_follows_the_live_login(&mut emails, active);
-    with_facts(facts, |f| {
-        f.account_emails = emails;
-        f.desktop_emails = desktop_emails;
-        f.sign_in_ids = sign_in_ids;
-        f.accounts = fresh
+
+    /// Replace identities and account facts, preserving pending switches/errors.
+    fn put(self, f: &mut HostFacts) {
+        f.account_emails = self.account_emails;
+        f.desktop_emails = self.desktop_emails;
+        f.sign_in_ids = self.sign_in_ids;
+        f.accounts = self
+            .accounts
             .into_iter()
             .map(|mut fact| {
                 if let Some(old) = f.accounts.iter().find(|old| old.vendor == fact.vendor) {
@@ -677,7 +693,16 @@ fn refresh_account_facts(facts: &SharedFacts) {
                 fact
             })
             .collect();
-    });
+    }
+}
+
+fn refresh_account_facts(facts: &SharedFacts) {
+    let config = Config::load().unwrap_or_default();
+    if config.anthropic.enabled {
+        crate::anthropic::cli_account::record_identities(&config.anthropic.all_accounts());
+    }
+    let reading = AccountReading::take(&config);
+    with_facts(facts, |f| reading.put(f));
 }
 
 /// Keep credential mutations isolated from the UI and refresh worker. Only a
@@ -1503,15 +1528,12 @@ fn entry_title(state: &TrayState, id: &str) -> String {
 /// Chrome profile it uses, then any other.
 fn sign_in_lines(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
     let facts = facts_snapshot(&state.facts);
-    let offered = entry(&state.payload, id).is_some_and(|entry| {
-        entry["sign_in_needed"] == true && super::payload::shows_the_login_in_place(entry, &facts)
-    });
-    if !offered {
+    if !entry(&state.payload, id).is_some_and(|it| super::payload::offers_sign_in(it, &facts)) {
         return Vec::new();
     }
     let pt = state.language == "pt-BR";
     let label = |en: &str, br: &str| (if pt { br } else { en }).to_owned();
-    let email = facts_snapshot(&state.facts).account_emails.get(id).cloned();
+    let email = facts.account_emails.get(id).cloned();
     let (profiles, used) = sign_in::profiles(id, email);
     let again = label("Sign in again", "Entrar de novo");
     let mut lines = Vec::new();
@@ -1813,8 +1835,7 @@ fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page
         }
         None => sign_in::Page::Known,
     };
-    let begins = super::payload::shows_the_login_in_place(entry, &facts);
-    let started = begins && {
+    let fact = sign_in::after_a_click(entry, &facts, || {
         let id = id.to_owned();
         let (facts, proxy) = (state.facts.clone(), state.proxy.clone());
         state.sign_ins.start(&id.clone(), move |attempt| {
@@ -1840,14 +1861,7 @@ fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page
                 result,
             });
         })
-    };
-    let fact = if started {
-        SignInFact::Waiting
-    } else if begins {
-        SignInFact::Failed(sign_in::Failure::NotStarted.message())
-    } else {
-        SignInFact::Failed(sign_in::Failure::Switching.message())
-    };
+    });
     with_facts(&state.facts, |f| {
         f.sign_ins.insert(id.to_owned(), fact);
     });
@@ -3470,6 +3484,60 @@ mod presentation_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktop_account_never_gives_a_cli_its_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profiles/app");
+        std::fs::create_dir_all(&profile).unwrap();
+        let home = dir.path().join("home.json");
+        let write = |file: &Path, body: Value| std::fs::write(file, body.to_string()).unwrap();
+        write(
+            &home,
+            json!({"oauthAccount": {"accountUuid": "u", "emailAddress": "cli@example.test"}}),
+        );
+        write(
+            &profile.join("meta.json"),
+            json!({"email": "app@example.test", "accountUuid": "other"}),
+        );
+        let mut config = Config::default();
+        config.openai.enabled = false;
+        config.anthropic.accounts_dir = None;
+        config.anthropic.desktop_profiles_dir = Some(dir.path().join("profiles"));
+
+        let (cli, desktop) = account_emails(&config, Some(&home));
+        let one = |id: &str, email: &str| Emails::from([(id.to_owned(), email.to_owned())]);
+        assert_eq!(cli, one("anthropic", "cli@example.test"));
+        assert_eq!(desktop, one("anthropic@app", "app@example.test"));
+
+        let mut facts = HostFacts::default();
+        facts.accounts.push(AccountSwitchFact {
+            vendor: "anthropic".into(),
+            ..Default::default()
+        });
+        facts.begin_switch("anthropic", "work");
+        AccountReading {
+            accounts: vec![AccountSwitchFact {
+                vendor: "anthropic".into(),
+                active: Some("home".into()),
+                ..Default::default()
+            }],
+            account_emails: cli.clone(),
+            desktop_emails: desktop.clone(),
+            sign_in_ids: ["anthropic".into()].into(),
+        }
+        .put(&mut facts);
+        assert_eq!((facts.account_emails, facts.desktop_emails), (cli, desktop));
+        assert!(facts.sign_in_ids.contains("anthropic"));
+        let [fact] = &facts.accounts[..] else {
+            panic!("one vendor");
+        };
+        assert_eq!(fact.active.as_deref(), Some("home"));
+        assert!(
+            fact.switching && fact.target == "work",
+            "the switch goes on"
+        );
+    }
 
     #[test]
     fn the_default_card_names_the_account_its_credential_belongs_to() {

@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::chrome::{self, Profile, Profiles};
+use super::payload::{HostFacts, SignInFact, offers_sign_in};
 use super::process_group::{GaveUp, POLL, ProcessGroup};
 use crate::anthropic::creds::CredsTarget;
 use crate::config::Config;
@@ -144,6 +145,27 @@ fn account_with(
         label: label.map(str::to_owned),
         profile_file,
     })
+}
+
+/// Where a click on "Sign in again" leaves `entry`. `start` begins the sign-in,
+/// and runs only while the login of the entry is in its place.
+pub(crate) fn after_a_click(
+    entry: &Value,
+    facts: &HostFacts,
+    start: impl FnOnce() -> bool,
+) -> SignInFact {
+    if offers_sign_in(entry, facts) {
+        return match start() {
+            true => SignInFact::Waiting,
+            false => SignInFact::Failed(Failure::NotStarted.message()),
+        };
+    }
+    // A sign-in that began before the switch may still wait for the person.
+    let id = entry["id"].as_str().unwrap_or_default();
+    match facts.sign_ins.get(id) {
+        Some(SignInFact::Waiting) => SignInFact::Waiting,
+        _ => SignInFact::Failed(Failure::Switching.message()),
+    }
 }
 
 /// The report entries that this app can sign in.
@@ -846,6 +868,35 @@ mod tests {
         std::fs::write(dir.path().join("notes"), "").unwrap();
         assert_eq!(find("notes", &path), None);
         assert_eq!(find("codex", &path), None);
+    }
+
+    #[test]
+    fn a_click_during_a_switch_begins_nothing() {
+        let mut host = HostFacts::default();
+        host.sign_in_ids.insert("anthropic".into());
+        let read = |host: &HostFacts| {
+            let report = r#"{"entries":[{"id":"anthropic","error":"HTTP 401: x"}]}"#;
+            crate::tray::payload::wrap_report(report, host, 0, None)["entries"][0].clone()
+        };
+        let refused = SignInFact::Failed(Failure::Switching.message());
+        let began = || -> bool { panic!("it began") };
+        let before = read(&host);
+        assert_eq!(after_a_click(&before, &host, || true), SignInFact::Waiting);
+        let not_started = SignInFact::Failed(Failure::NotStarted.message());
+        assert_eq!(after_a_click(&before, &host, || false), not_started);
+
+        host.begin_switch("anthropic", "work");
+        assert_eq!(after_a_click(&read(&host), &host, began), refused);
+        host.end_switch("anthropic", "");
+        assert_eq!(after_a_click(&before, &host, began), refused);
+        // The page of a sign-in that goes on is still open in the browser.
+        host.sign_ins
+            .insert("anthropic".into(), SignInFact::Waiting);
+        assert_eq!(after_a_click(&before, &host, began), SignInFact::Waiting);
+        assert_eq!(
+            after_a_click(&read(&host), &host, || true),
+            SignInFact::Waiting
+        );
     }
 
     #[test]

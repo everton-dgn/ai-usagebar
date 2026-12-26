@@ -252,9 +252,14 @@ pub(crate) fn attach_host_facts(entry: &mut Value, facts: &HostFacts) {
 /// Whether the login that `entry` was read from is still in its place. From the
 /// begin of a switch to the report after it, the browser would sign the account
 /// of the entry in over the one that took its place.
-pub(crate) fn shows_the_login_in_place(entry: &Value, facts: &HostFacts) -> bool {
+fn shows_the_login_in_place(entry: &Value, facts: &HostFacts) -> bool {
     let turns = entry["id"].as_str().and_then(|id| facts.turns(id));
     turns.is_some_and(|turns| entry["account_turns"] == turns)
+}
+
+/// Whether the menus and a click may start a sign-in for `entry`.
+pub(crate) fn offers_sign_in(entry: &Value, facts: &HostFacts) -> bool {
+    entry["sign_in_needed"] == true && shows_the_login_in_place(entry, facts)
 }
 
 /// What the Claude and Codex fetches, and the servers behind them, say when
@@ -719,7 +724,7 @@ mod tests {
             [0, 1].map(|entry| {
                 let entry = &payload["entries"][entry];
                 assert_eq!(entry["sign_in_needed"], true);
-                shows_the_login_in_place(entry, host)
+                offers_sign_in(entry, host)
             })
         };
         let before = read(&host);

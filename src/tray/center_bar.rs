@@ -309,6 +309,8 @@ impl CenterBar {
 
     pub(super) fn sync(&self, chart: Option<Retained<NSStatusItem>>, mtm: MainThreadMarker) {
         *self.placement.chart.borrow_mut() = chart;
+        // The host may have rebuilt the providers, and then they all show.
+        self.placement.show_first(self.placement.shown.get());
         self.placement.tick(mtm, true);
     }
 
@@ -582,12 +584,7 @@ impl Placement {
         let housing = menu_space::camera_housing(&screen);
         let old = self.panel.frame();
         let waiting_for_extras = self.extras_retry.get().is_some();
-        let stays = self.held.get() || waiting_for_extras;
-        if stays {
-            // The host may have rebuilt the providers since.
-            self.show_first(self.shown.get());
-        }
-        let anchored = stays
+        let anchored = (self.held.get() || waiting_for_extras)
             && self.fits(left, right)
             && housing.is_none_or(|(from, to)| {
                 let (start, end) = self.reach();

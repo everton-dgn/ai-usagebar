@@ -1725,22 +1725,31 @@ fn main() {
         shows(&items, crowd.len()) && centered(left, right)
     });
     // A rebuild meanwhile changes neither the strip an open popover hangs from,
-    // nor one that waits for an app to say where its items are.
+    // nor one that waits for an app to say where its items are. That answer can
+    // also be in already, for the rebuild to take it.
     let mut rebuilt = crowd.clone();
     rebuilt[3].id = "cursor".into();
-    for open in [true, false] {
+    for (open, unread) in [(true, false), (false, false), (true, true), (false, true)] {
         items.sync(&crowd, &crowd_tips, true, Some(chart_item.clone()));
         menu_space::EXTRAS_START.set(Some(left + widths[2]));
         wait_for("the first three fit", || shows(&items, 3));
         let placed = panel.frame();
         items.highlight(open.then_some(0));
-        let release_retry = (!open).then(|| {
+        let release_retry = (!open && !unread).then(|| {
             menu_space::EXTRAS_READABLE.set(false);
             let release_unread = park("worker found an app that does not answer");
             menu_space::EXTRAS_READABLE.set(true);
             read_again(release_unread)
         });
+        if unread {
+            menu_space::EXTRAS_READABLE.set(false);
+            let release_unread = park("worker found an app that does not answer");
+            menu_space::EXTRAS_READABLE.set(true);
+            release_unread.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         items.sync(&rebuilt, &crowd_tips, true, Some(chart_item.clone()));
+        assert!(panel.isVisible(), "a rebuild hid the strip");
         NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.3));
         assert!(shows(&items, 3), "a rebuild brought back what did not fit");
         assert_eq!(panel.frame(), placed, "a rebuild widened the strip");

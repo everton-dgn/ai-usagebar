@@ -58,6 +58,14 @@ linha com a pasta do perfil, como `Profile 6`), do único perfil existente ou do
 aplicativo pergunta. O perfil escolhido fica nesse arquivo quando o login
 termina. Sem o Chrome, a página abre no navegador padrão.
 
+O macOS 27 impede que outros aplicativos leiam a pasta do Chrome e não pede
+autorização. Enquanto isso vale, só o perfil do arquivo `.chrome-profile`
+funciona: o menu não mostra o nome dele e oferece **Entrar pelo navegador
+padrão**. Para escolher entre os perfis, use **Permitir a escolha do perfil do
+Chrome…** e ligue **Google Chrome** em **Ajustes do Sistema > Privacidade e
+Segurança > Arquivos e Pastas > AI Usage**. O aplicativo lê de lá só a lista de
+perfis, com o nome e o e-mail de cada um.
+
 Quem conduz o login é o próprio Claude Code ou Codex instalado no Mac; o
 aplicativo não recebe a senha. O Claude Code grava a sessão no lugar em que o
 aplicativo lê a conta. O Codex faz o login numa pasta temporária, e o aplicativo

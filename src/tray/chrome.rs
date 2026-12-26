@@ -1,6 +1,7 @@
 //! The Chrome profiles on this Mac, and the one each account signs in with.
 
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -21,16 +22,48 @@ pub(crate) struct Profile {
     email: String,
 }
 
-/// Chrome's profiles, in the order that Chrome lists them. Empty without
-/// Chrome.
-pub(crate) fn profiles() -> Vec<Profile> {
-    crate::cache::home_dir()
-        .ok()
-        .and_then(|home| {
-            std::fs::read(home.join("Library/Application Support/Google/Chrome/Local State")).ok()
-        })
-        .map(|state| parse(&state))
-        .unwrap_or_default()
+/// Chrome's profiles, as far as macOS lets this app know them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Profiles {
+    /// In the order that Chrome lists them. Empty without Chrome.
+    Listed(Vec<Profile>),
+    /// macOS 27 keeps other apps out of Chrome's directory, this one, until the
+    /// person allows it in System Settings. It does not ask.
+    Blocked(PathBuf),
+}
+
+impl Profiles {
+    fn none(&self) -> bool {
+        *self == Self::Listed(Vec::new())
+    }
+
+    /// Whether a page can only open in a profile that somebody picks.
+    pub(crate) fn needs_pick(&self, used: Option<&Profile>) -> bool {
+        used.is_none() && !self.none()
+    }
+
+    pub(crate) fn listed(&self) -> &[Profile] {
+        match self {
+            Self::Listed(profiles) => profiles,
+            Self::Blocked(_) => &[],
+        }
+    }
+}
+
+pub(crate) fn profiles() -> Profiles {
+    crate::cache::home_dir().map_or(Profiles::Listed(Vec::new()), |home| {
+        profiles_in(&home.join("Library/Application Support/Google/Chrome"))
+    })
+}
+
+fn profiles_in(chrome: &Path) -> Profiles {
+    match std::fs::read(chrome.join("Local State")) {
+        Ok(state) => Profiles::Listed(parse(&state)),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            Profiles::Blocked(chrome.to_owned())
+        }
+        Err(_) => Profiles::Listed(Vec::new()),
+    }
 }
 
 fn parse(state: &[u8]) -> Vec<Profile> {
@@ -80,26 +113,44 @@ fn is_profile_dir(dir: &str) -> bool {
 /// The profile the account in `account_dir` signs in with: the one remembered
 /// there, or the only one that is signed in to Google with the account's
 /// `email`, or that exists at all.
-pub(crate) fn profile_for<'a>(
+pub(crate) fn profile_for(
     account_dir: &Path,
     email: Option<&str>,
-    profiles: &'a [Profile],
-) -> Option<&'a Profile> {
+    profiles: &Profiles,
+) -> Option<Profile> {
     let remembered = std::fs::read_to_string(account_dir.join(REMEMBERED)).ok();
-    if let Some(dir) = remembered.as_deref().and_then(|text| text.lines().next())
-        && let Some(profile) = profiles.iter().find(|profile| profile.dir == dir.trim())
-    {
-        return Some(profile);
+    let remembered = remembered
+        .as_deref()
+        .and_then(|text| text.lines().next())
+        .map(str::trim);
+    let profiles = match profiles {
+        Profiles::Listed(profiles) => profiles,
+        Profiles::Blocked(chrome) => {
+            return remembered
+                .filter(|dir| is_profile_dir(dir) && !is_gone(&chrome.join(dir)))
+                .map(|dir| Profile {
+                    dir: dir.to_owned(),
+                    title: dir.to_owned(),
+                    email: String::new(),
+                });
+        }
+    };
+    if let Some(profile) = profiles.iter().find(|p| Some(p.dir.as_str()) == remembered) {
+        return Some(profile.clone());
     }
-    if let [only] = profiles {
-        return Some(only);
+    if let [only] = profiles.as_slice() {
+        return Some(only.clone());
     }
     let email = email?.trim().to_ascii_lowercase();
     let mut same = profiles
         .iter()
         .filter(|profile| !email.is_empty() && profile.email == email);
     let profile = same.next()?;
-    same.next().is_none().then_some(profile)
+    same.next().is_none().then(|| profile.clone())
+}
+
+fn is_gone(path: &Path) -> bool {
+    std::fs::metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
 pub(crate) fn remember(account_dir: &Path, profile: &Profile) -> Result<()> {
@@ -182,27 +233,54 @@ mod tests {
 
     #[test]
     fn an_account_uses_the_profile_it_remembers_before_the_one_with_its_email() {
-        let profiles = parse(STATE.as_bytes());
+        let listed = parse(STATE.as_bytes());
+        let profiles = Profiles::Listed(listed.clone());
         let account = tempfile::tempdir().unwrap();
-        let pick = |email| profile_for(account.path(), email, &profiles).map(|p| p.dir.as_str());
+        let pick = |email| profile_for(account.path(), email, &profiles).map(|p| p.dir);
+        let some = |dir: &str| Some(dir.to_owned());
 
         assert_eq!(pick(None), None);
         assert_eq!(pick(Some("")), None);
         assert_eq!(pick(Some("nobody@home.test")), None);
-        assert_eq!(pick(Some("ME@home.test ")), Some("Default"));
+        assert_eq!(pick(Some("ME@home.test ")), some("Default"));
 
-        remember(account.path(), &profiles[0]).unwrap();
-        assert_eq!(pick(Some("me@home.test")), Some("Profile 6"));
+        remember(account.path(), &listed[0]).unwrap();
+        assert_eq!(pick(Some("me@home.test")), some("Profile 6"));
 
         // One that Chrome no longer has would come back as a new profile.
         std::fs::write(account.path().join(REMEMBERED), "Profile 99\n").unwrap();
-        assert_eq!(pick(Some("me@home.test")), Some("Default"));
+        assert_eq!(pick(Some("me@home.test")), some("Default"));
+    }
+
+    #[test]
+    fn an_account_still_uses_the_profile_it_remembers_when_macos_hides_them_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let chrome = tempfile::tempdir().unwrap();
+        assert!(profiles_in(chrome.path()).none());
+        std::fs::create_dir(chrome.path().join("Profile 6")).unwrap();
+        let state = chrome.path().join("Local State");
+        std::fs::write(&state, STATE).unwrap();
+        assert_eq!(profiles_in(chrome.path()).listed().len(), 4);
+
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked = profiles_in(chrome.path());
+        assert_eq!(blocked, Profiles::Blocked(chrome.path().to_owned()));
+        let account = tempfile::tempdir().unwrap();
+        let used = |remembered: &str| {
+            std::fs::write(account.path().join(REMEMBERED), remembered).unwrap();
+            let used = profile_for(account.path(), Some("me@home.test"), &blocked);
+            (blocked.needs_pick(used.as_ref()), used.map(|p| p.dir))
+        };
+        assert_eq!(used("Profile 6\n"), (false, Some("Profile 6".to_owned())));
+        for unusable in ["", "Profile 7\n", "../Profile 6\n", "Someone\n"] {
+            assert_eq!(used(unusable), (true, None), "{unusable}");
+        }
     }
 
     #[test]
     fn two_profiles_with_the_same_email_are_not_guessed_between() {
         let twice = STATE.replace("b@work.test", "a@work.test");
-        let profiles = parse(twice.as_bytes());
+        let profiles = Profiles::Listed(parse(twice.as_bytes()));
         let account = tempfile::tempdir().unwrap();
         assert_eq!(
             profile_for(account.path(), Some("a@work.test"), &profiles),

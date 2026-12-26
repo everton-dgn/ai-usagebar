@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::chrome::{self, Profile};
+use super::chrome::{self, Profile, Profiles};
 use crate::anthropic::creds::CredsTarget;
 use crate::config::Config;
 use crate::core::accounts::Provider;
@@ -76,7 +76,7 @@ impl Failure {
 pub(crate) enum Outcome {
     SignedIn,
     /// Nothing tells which of these the account uses.
-    PickProfile(Vec<Profile>),
+    PickProfile(Profiles),
 }
 
 /// An account that this app can sign in.
@@ -132,12 +132,12 @@ fn parent(path: &Path) -> Option<PathBuf> {
 
 /// Chrome's profiles, and the one that the account of the entry `id` signs in
 /// with.
-pub(crate) fn profiles(id: &str, email: Option<&str>) -> (Vec<Profile>, Option<Profile>) {
+pub(crate) fn profiles(id: &str, email: Option<&str>) -> (Profiles, Option<Profile>) {
     let profiles = chrome::profiles();
     let used = Config::load()
         .ok()
         .and_then(|config| account(&config, id))
-        .and_then(|account| chrome::profile_for(&account.dir, email, &profiles).cloned());
+        .and_then(|account| chrome::profile_for(&account.dir, email, &profiles));
     (profiles, used)
 }
 
@@ -149,6 +149,7 @@ pub(crate) enum Page {
     /// The last one signed in to another account.
     Ask,
     Picked(String),
+    DefaultBrowser,
 }
 
 /// Sign the account of the report entry `id` in. Blocks until the session is
@@ -163,19 +164,21 @@ pub(crate) fn run(
     let config = Config::load().map_err(|_| Failure::NotStarted)?;
     let account = account(&config, id).ok_or(Failure::NotStarted)?;
     let profiles = chrome::profiles();
+    let listed = profiles.listed();
     let profile = match page {
-        Page::Picked(dir) => profiles.iter().find(|profile| profile.dir == *dir),
-        Page::Ask if profiles.len() > 1 => None,
+        Page::Picked(dir) => listed.iter().find(|profile| profile.dir == *dir).cloned(),
+        Page::Ask if listed.len() > 1 => None,
         Page::Known | Page::Ask => chrome::profile_for(&account.dir, email, &profiles),
+        Page::DefaultBrowser => None,
     };
-    if profile.is_none() && !profiles.is_empty() {
+    if *page != Page::DefaultBrowser && profiles.needs_pick(profile.as_ref()) {
         return Ok(Outcome::PickProfile(profiles));
     }
-    let dir = profile.map(|profile| profile.dir.as_str());
+    let dir = profile.as_ref().map(|profile| profile.dir.as_str());
     sign_in(&config, &account, dir, canceled)?;
     if let Some(profile) = profile.filter(|_| matches!(page, Page::Picked(_))) {
         // Without it the next sign-in asks again.
-        let _ = chrome::remember(&account.dir, profile);
+        let _ = chrome::remember(&account.dir, &profile);
     }
     Ok(Outcome::SignedIn)
 }
@@ -244,6 +247,21 @@ fn claude(
     canceled: &AtomicBool,
     patience: Duration,
 ) -> Result<(), Failure> {
+    let mut command = claude_command(cli, path, config_dir, browser, profile);
+    let mut child = Group::spawn(&mut command).ok_or(Failure::NotStarted)?;
+    match child.wait(canceled, Instant::now() + patience)? {
+        status if status.success() => Ok(()),
+        _ => Err(Failure::NotFinished),
+    }
+}
+
+fn claude_command(
+    cli: &Path,
+    path: &OsStr,
+    config_dir: Option<&Path>,
+    browser: &Path,
+    profile: Option<&str>,
+) -> Command {
     let mut command = Command::new(cli);
     command
         .args(["auth", "login"])
@@ -256,11 +274,7 @@ fn claude(
     if let Some(dir) = config_dir {
         command.env("CLAUDE_CONFIG_DIR", dir);
     }
-    let mut child = Group::spawn(&mut command).ok_or(Failure::NotStarted)?;
-    match child.wait(canceled, Instant::now() + patience)? {
-        status if status.success() => Ok(()),
-        _ => Err(Failure::NotFinished),
-    }
+    command
 }
 
 /// Codex signs in to a directory of its own, so that a login of the wrong
@@ -541,6 +555,23 @@ mod tests {
         assert_eq!(
             sign_in(Some("/accounts/refused"), None),
             Err(Failure::NotFinished)
+        );
+    }
+
+    #[test]
+    fn the_default_login_ignores_a_directory_that_this_app_was_started_with() {
+        let given = |config_dir: Option<&str>| {
+            let (cli, browser) = (Path::new("claude"), Path::new("browser"));
+            let config_dir = config_dir.map(Path::new);
+            claude_command(cli, system_path(), config_dir, browser, None)
+                .get_envs()
+                .find(|(name, _)| *name == "CLAUDE_CONFIG_DIR")
+                .map(|(_, value)| value.map(OsStr::to_owned))
+        };
+        assert_eq!(given(None), Some(None), "the variable must be taken out");
+        assert_eq!(
+            given(Some("/accounts/work")),
+            Some(Some("/accounts/work".into()))
         );
     }
 

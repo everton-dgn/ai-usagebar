@@ -44,7 +44,7 @@ use wry::{
 
 use super::assets;
 use super::browse;
-use super::chrome::Profile;
+use super::chrome::{Profile, Profiles};
 use super::hotkey::{self, HotkeyBinding};
 use super::icon::{Severity, tray_icon_rgba};
 use super::ipc::{self, Command, ItemSetting, Measurement, WindowChoice};
@@ -94,7 +94,7 @@ enum UserEvent {
     PickProfile {
         id: String,
         attempt: Attempt,
-        profiles: Vec<Profile>,
+        profiles: Profiles,
     },
     SignedIn {
         id: String,
@@ -1473,6 +1473,8 @@ const MENU_TOGGLE_COLOR: isize = 14;
 const MENU_CENTERED: isize = 15;
 const MENU_ACCESSIBILITY: isize = 16;
 const MENU_SIGN_IN: isize = 17;
+const MENU_DEFAULT_BROWSER: isize = 18;
+const MENU_CHROME_ACCESS: isize = 19;
 /// The first of a menu's Chrome profiles, past every other tag.
 const MENU_PROFILES: isize = 1000;
 
@@ -1516,20 +1518,21 @@ fn sign_in_lines(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
     let (profiles, used) = sign_in::profiles(id, email.as_deref());
     let again = label("Sign in again", "Entrar de novo");
     let mut lines = Vec::new();
-    if let Some(used) = &used {
+    let blocked = matches!(profiles, Profiles::Blocked(_));
+    if !profiles.needs_pick(used.as_ref()) {
         lines.push(MenuLine::Pick {
-            title: format!("{again} ({})", used.title),
-            tag: MENU_SIGN_IN,
-            checked: false,
-        });
-    } else if profiles.is_empty() {
-        lines.push(MenuLine::Pick {
-            title: again.clone(),
+            title: match &used {
+                Some(used) if !blocked => format!("{again} ({})", used.title),
+                _ => again.clone(),
+            },
             tag: MENU_SIGN_IN,
             checked: false,
         });
     }
-    if profiles.len() > 1 {
+    if blocked {
+        lines.extend(blocked_lines(pt));
+    }
+    if profiles.listed().len() > 1 {
         let title = if used.is_some() {
             label("Sign in with another profile", "Entrar em outro perfil")
         } else {
@@ -1538,7 +1541,7 @@ fn sign_in_lines(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
         let used = used.as_ref().map(|profile| profile.dir.as_str());
         lines.push(MenuLine::Submenu {
             title,
-            lines: profile_lines(state, &profiles, used),
+            lines: profile_lines(state, profiles.listed(), used),
         });
     }
     lines.push(MenuLine::Separator);
@@ -1640,12 +1643,20 @@ fn apply_provider_menu_pick(state: &mut TrayState, tag: isize) {
         request_sign_in(state, &id, None);
         return;
     }
+    if tag == MENU_DEFAULT_BROWSER {
+        request_sign_in(state, &id, Some(sign_in::Page::DefaultBrowser));
+        return;
+    }
+    if tag == MENU_CHROME_ACCESS {
+        menu_space::accessibility_prompt::open_settings("Privacy_FilesAndFolders");
+        return;
+    }
     if tag >= MENU_PROFILES {
         let picked = usize::try_from(tag - MENU_PROFILES)
             .ok()
             .and_then(|index| state.menu_profiles.get(index).cloned());
-        if picked.is_some() {
-            request_sign_in(state, &id, picked);
+        if let Some(dir) = picked {
+            request_sign_in(state, &id, Some(sign_in::Page::Picked(dir)));
         }
         return;
     }
@@ -1796,16 +1807,16 @@ fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
 }
 
 /// Sign the account of a report entry in again, in the Chrome profile it uses
-/// or in the one that was `picked`. Another click starts over: the page of the
-/// first one may be long closed.
-fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<String>) {
+/// or where it was `picked`. Another click starts over: the page of the first
+/// one may be long closed.
+fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page>) {
     let facts = facts_snapshot(&state.facts);
     if !facts.sign_in_ids.contains(id) {
         return;
     }
     let other_account = SignInFact::Failed(sign_in::Failure::WrongAccount.message());
     let page = match picked {
-        Some(dir) => sign_in::Page::Picked(dir),
+        Some(page) => page,
         None if facts.sign_ins.get(id) == Some(&other_account)
             || entry(&state.payload, id).is_some_and(super::payload::holds_another_account) =>
         {
@@ -1944,7 +1955,28 @@ fn profile_lines(state: &mut TrayState, profiles: &[Profile], used: Option<&str>
         .collect()
 }
 
-fn pick_profile(state: &mut TrayState, id: &str, profiles: &[Profile]) {
+/// What is left to pick while macOS does not let this app list the profiles.
+fn blocked_lines(pt: bool) -> [MenuLine; 2] {
+    let pick = |en: &str, br: &str, tag| MenuLine::Pick {
+        title: (if pt { br } else { en }).to_owned(),
+        tag,
+        checked: false,
+    };
+    [
+        pick(
+            "Sign in with the default browser",
+            "Entrar pelo navegador padrão",
+            MENU_DEFAULT_BROWSER,
+        ),
+        pick(
+            "Allow choosing the Chrome profile…",
+            "Permitir a escolha do perfil do Chrome…",
+            MENU_CHROME_ACCESS,
+        ),
+    ]
+}
+
+fn pick_profile(state: &mut TrayState, id: &str, profiles: &Profiles) {
     state.menu_provider = Some(id.to_owned());
     let heading = if state.language == "pt-BR" {
         format!("Perfil do Chrome de {}", entry_title(state, id))
@@ -1952,7 +1984,10 @@ fn pick_profile(state: &mut TrayState, id: &str, profiles: &[Profile]) {
         format!("Chrome profile for {}", entry_title(state, id))
     };
     let mut lines = vec![MenuLine::Heading(heading)];
-    lines.extend(profile_lines(state, profiles, None));
+    match profiles {
+        Profiles::Listed(profiles) => lines.extend(profile_lines(state, profiles, None)),
+        Profiles::Blocked(_) => lines.extend(blocked_lines(state.language == "pt-BR")),
+    }
     state.provider_items.show_menu_at_mouse(&lines);
 }
 

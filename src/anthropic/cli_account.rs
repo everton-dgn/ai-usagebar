@@ -134,11 +134,12 @@ pub fn account_uuid_in(claude_json: &Path) -> Option<String> {
 
 /// The e-mail recorded alongside it, for display only.
 pub fn account_email_in(claude_json: &Path) -> Option<String> {
-    oauth_account_in(claude_json)?
-        .get("emailAddress")?
-        .as_str()
-        .filter(|email| !email.is_empty())
-        .map(str::to_string)
+    email_of(&oauth_account_in(claude_json)?)
+}
+
+fn email_of(marker: &Value) -> Option<String> {
+    let email = marker.get("emailAddress")?.as_str()?;
+    (!email.is_empty()).then(|| email.to_owned())
 }
 
 /// This app's record of which account a label is, beside the account's
@@ -195,22 +196,18 @@ pub fn account_identity(account: &AnthropicAccount) -> Option<String> {
 
 /// The e-mail of the account `account` is, for display only.
 pub fn account_email(account: &AnthropicAccount) -> Option<String> {
-    account_marker(account)?
-        .get("emailAddress")?
-        .as_str()
-        .filter(|email| !email.is_empty())
-        .map(str::to_string)
+    email_of(&account_marker(account)?)
 }
 
 /// Who last signed in for `account`, when that was someone else: the account id
 /// and the e-mail. Whose the saved login is, only its credential says.
 pub fn other_sign_in(account: &AnthropicAccount) -> Option<(String, String)> {
-    let marker = marker_path(&account.config_dir());
-    let signed_in = account_uuid_in(&marker)?;
+    let marker = oauth_account_in(&marker_path(&account.config_dir()))?;
+    let signed_in = uuid_of(&marker)?;
     if account_identity(account)? == signed_in {
         return None;
     }
-    Some((signed_in, account_email_in(&marker)?))
+    Some((signed_in.to_owned(), email_of(&marker)?))
 }
 
 /// Record the identity of every account that has none yet, from the marker in

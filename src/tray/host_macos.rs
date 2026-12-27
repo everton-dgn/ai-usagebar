@@ -649,9 +649,10 @@ fn other_sign_ins(config: &Config, owner: impl Fn(&str) -> Option<String>) -> Em
         .collect()
 }
 
-/// Whose the login is that the entry of the Claude Code account `label` reads.
-fn saved_login_owner(config: &Config, label: &str) -> Option<String> {
-    let (target, _) = config.anthropic.account_target(label).ok()?;
+/// Whose the login is that the entry of the Claude Code account `label` reads,
+/// with the account `active` in use.
+fn saved_login_owner(config: &Config, label: &str, active: Option<&str>) -> Option<String> {
+    let (target, _) = config.anthropic.account_target_with(label, active).ok()?;
     let (login, _) = crate::anthropic::creds::resolve(&target).ok()?;
     login.claude_ai_oauth.account_uuid
 }
@@ -695,29 +696,20 @@ impl AccountReading {
             .find(|fact| fact.vendor == "anthropic")
             .and_then(|fact| fact.active.as_deref());
         default_card_follows_the_live_login(&mut account_emails, active);
+        let owner = |label: &str| saved_login_owner(config, label, active);
+        let other_sign_ins = other_sign_ins(config, owner);
         Self {
             accounts,
             account_emails,
             desktop_emails,
-            other_sign_ins: other_sign_ins(config, |label| saved_login_owner(config, label)),
+            other_sign_ins,
             sign_in_ids: sign_in::entry_ids(config),
         }
     }
 
     /// Replace identities and account facts, preserving pending switches/errors.
     fn put(self, f: &mut HostFacts) {
-        // The card of the default login passes to another account with it, and a
-        // sign-in that failed was not this one's.
-        for fact in &self.accounts {
-            let known = f.accounts.iter().find(|old| old.vendor == fact.vendor);
-            let failed = matches!(
-                f.sign_ins.get(&fact.vendor),
-                Some(SignInFact::Failed(_) | SignInFact::WrongAccount(_))
-            );
-            if failed && known.is_some_and(|old| old.active != fact.active) {
-                f.sign_ins.remove(&fact.vendor);
-            }
-        }
+        let before = ["anthropic", "openai"].map(|id| (id, whose_card(f, id)));
         f.account_emails = self.account_emails;
         f.desktop_emails = self.desktop_emails;
         f.other_sign_ins = self.other_sign_ins;
@@ -734,7 +726,25 @@ impl AccountReading {
                 fact
             })
             .collect();
+        for (id, whose) in before {
+            let failed = matches!(
+                f.sign_ins.get(id),
+                Some(SignInFact::Failed(_) | SignInFact::WrongAccount(_))
+            );
+            if failed && whose_card(f, id) != whose {
+                f.sign_ins.remove(id);
+            }
+        }
     }
+}
+
+/// The account that the card `id` is for: its label, when it has one, and its
+/// e-mail. The card of a default login passes to another account with it, and
+/// what went wrong with a sign-in was not that one's.
+fn whose_card(f: &HostFacts, id: &str) -> (Option<String>, Option<String>) {
+    let fact = f.accounts.iter().find(|fact| fact.vendor == id);
+    let label = fact.and_then(|fact| fact.active.clone());
+    (label, f.account_emails.get(id).cloned())
 }
 
 fn refresh_account_facts(facts: &SharedFacts) {
@@ -1879,8 +1889,8 @@ fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page
         let id = id.to_owned();
         let (facts, proxy) = (state.facts.clone(), state.proxy.clone());
         state.sign_ins.start(&id.clone(), move |attempt| {
-            let email = facts_snapshot(&facts).account_emails.get(&id).cloned();
-            let result = match sign_in::run(&id, &page, email.as_deref(), &attempt) {
+            let whose = whose_card(&facts_snapshot(&facts), &id);
+            let result = match sign_in::run(&id, &page, whose.1.as_deref(), &attempt) {
                 Ok(sign_in::Outcome::PickProfile(profiles)) => {
                     let _ = proxy.send_event(UserEvent::PickProfile {
                         id,
@@ -1892,6 +1902,9 @@ fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page
                 Ok(sign_in::Outcome::SignedIn) => {
                     refresh_account_facts(&facts);
                     Ok(())
+                }
+                Err(_) if whose_card(&facts_snapshot(&facts), &id) != whose => {
+                    Err(sign_in::Failure::Canceled)
                 }
                 Err(failure) => Err(failure),
             };
@@ -3614,33 +3627,41 @@ mod tests {
 
     #[test]
     fn a_failed_sign_in_stays_with_the_account_it_was_for() {
-        let reading = |active: &str| AccountReading {
-            accounts: vec![AccountSwitchFact {
-                vendor: "openai".into(),
-                active: Some(active.into()),
-                ..Default::default()
-            }],
-            account_emails: Emails::new(),
+        let reading = |label: Option<&str>, email: &str| AccountReading {
+            accounts: label
+                .map(|label| AccountSwitchFact {
+                    vendor: "openai".into(),
+                    active: Some(label.into()),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+            account_emails: [("openai".to_owned(), email.to_owned())].into(),
             desktop_emails: Emails::new(),
             other_sign_ins: Emails::new(),
             sign_in_ids: Default::default(),
         };
         let wrong = SignInFact::WrongAccount(None);
-        for (fact, follows) in [
-            (wrong.clone(), false),
-            (SignInFact::Failed("No."), false),
-            (SignInFact::Waiting, true),
-            (SignInFact::Done, true),
-        ] {
-            let mut facts = HostFacts::default();
-            reading("home").put(&mut facts);
-            facts.sign_ins.insert("openai".into(), fact.clone());
-            facts.sign_ins.insert("openai@home".into(), wrong.clone());
-            reading("home").put(&mut facts);
-            assert_eq!(facts.sign_ins.get("openai"), Some(&fact));
-            reading("work").put(&mut facts);
-            assert_eq!(facts.sign_ins.contains_key("openai"), follows, "{fact:?}");
-            assert_eq!(facts.sign_ins.get("openai@home"), Some(&wrong));
+        // Two accounts can share an e-mail, and one that is not kept has no label.
+        let kept = [(Some("home"), "me@x.test"), (Some("work"), "me@x.test")];
+        let loose = [(None, "me@x.test"), (None, "other@x.test")];
+        for [(label, email), (next_label, next_email)] in [kept, loose] {
+            for (fact, follows) in [
+                (wrong.clone(), false),
+                (SignInFact::Failed("No."), false),
+                (SignInFact::Waiting, true),
+                (SignInFact::Done, true),
+            ] {
+                let mut facts = HostFacts::default();
+                reading(label, email).put(&mut facts);
+                facts.sign_ins.insert("openai".into(), fact.clone());
+                facts.sign_ins.insert("openai@home".into(), wrong.clone());
+                reading(label, email).put(&mut facts);
+                assert_eq!(facts.sign_ins.get("openai"), Some(&fact));
+                reading(next_label, next_email).put(&mut facts);
+                assert_eq!(facts.sign_ins.contains_key("openai"), follows, "{fact:?}");
+                assert_eq!(facts.sign_ins.get("openai@home"), Some(&wrong));
+            }
         }
     }
 

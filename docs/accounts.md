@@ -80,7 +80,8 @@ quando o provedor o informa. O próximo clique pergunta o perfil, se o aplicativ
 puder listar mais de um. No Claude, o e-mail vem do `.claude.json` da pasta da
 conta e só aparece se for da mesma conta que o identificador gravado na sessão.
 
-A conta em uso no Claude Code é exceção: o login errado passa a valer nos
+A conta em uso no Claude Code é exceção quando a sessão dela está no local padrão,
+como fica depois de uma troca pelo painel: o login errado passa a valer nos
 terminais, e o cartão dela mostra **Sem sessão salva**, sem o e-mail.
 
 A espera termina em dez minutos, ou quando o aplicativo é fechado. Clicar de

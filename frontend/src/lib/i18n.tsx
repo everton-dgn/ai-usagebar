@@ -148,7 +148,6 @@ const portuguese: Record<string, string> = {
   "Saved sign-in names no account": "A sessão salva não informa a conta",
   "Account not identified": "Conta sem identidade registrada",
   "Sign in again": "Entrar de novo",
-  "Open the page again": "Abrir a página de novo",
   "Sign in again to update this account.": "Entre de novo para atualizar esta conta.",
   "Finish the sign-in in the browser. This account then updates by itself.": "Termine o login no navegador. Depois a conta se atualiza sozinha.",
   "Claude Code wasn't found on this Mac.": "O Claude Code não foi encontrado neste Mac.",

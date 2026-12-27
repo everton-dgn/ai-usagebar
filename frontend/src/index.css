@@ -651,12 +651,9 @@ body:has(.mac-panel) {
 
 .mac-header-sign-in {
   align-self: center;
-  min-width: 0;
   height: 29px;
   margin: 0;
   padding-block: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

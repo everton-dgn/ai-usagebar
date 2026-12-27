@@ -404,7 +404,7 @@ try {
     }
     for (const html of views(signInCard(entry, { 'anthropic@work': { waiting: true, error: '' } }))) {
       assert.match(html, /<p role="status">Termine o login no navegador\./);
-      assert.match(html, /<button[^>]*>Abrir a página de novo<\/button>/);
+      assert.match(html, /<button[^>]*>Entrar de novo<\/button>/);
     }
     for (const html of views(signInCard(entry, { 'anthropic@work': { waiting: false, error: 'The sign-in took too long.' } }))) {
       assert.match(html, /<p role="alert">O login demorou demais\.<\/p>/);

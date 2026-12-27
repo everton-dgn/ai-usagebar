@@ -51,7 +51,7 @@ export function MacPanelHeader({ focusId, signIn, view, pinned, onView, onPin, o
         <h1>AI Usage</h1>
         <p>{t("Usage and balance")}</p>
       </div> : null}
-      {focusId && signIn ? <SignInButton className="mac-header-sign-in" id={focusId} signIn={signIn} /> : null}
+      {focusId && signIn ? <SignInButton className="mac-header-sign-in" id={focusId} /> : null}
       <div className="mac-dashboard-actions">
         {!focusId ? (
           <div className="mac-view-switch" role="group" aria-label={t("Panel View")}>

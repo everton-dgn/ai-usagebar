@@ -6,19 +6,17 @@ import { sendCommand } from "../model.js";
 interface SignInButtonProps {
   className?: string;
   id: string;
-  signIn: SignIn;
 }
 
 /**
  * The host opens the page in the Chrome profile that the account uses. The button stays while
  * the host waits, since the page may be closed.
  */
-export function SignInButton({ className, id, signIn }: SignInButtonProps) {
+export function SignInButton({ className, id }: SignInButtonProps) {
   const { t } = useI18n();
-  const label = t(signIn.waiting ? "Open the page again" : "Sign in again");
   return (
-    <button type="button" className={cn("mac-retry-button", className)} title={label} onClick={() => sendCommand("sign-in", { id })}>
-      {label}
+    <button type="button" className={cn("mac-retry-button", className)} onClick={() => sendCommand("sign-in", { id })}>
+      {t("Sign in again")}
     </button>
   );
 }
@@ -43,7 +41,7 @@ export function SignInAgain({ className, id, signIn, noteOnly }: SignInAgainProp
       ) : signIn.waiting ? (
         <p role="status">{t("Finish the sign-in in the browser. This account then updates by itself.")}</p>
       ) : null}
-      {noteOnly ? null : <SignInButton id={id} signIn={signIn} />}
+      {noteOnly ? null : <SignInButton id={id} />}
     </div>
   );
 }

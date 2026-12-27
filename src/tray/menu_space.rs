@@ -272,11 +272,28 @@ fn menu_end(
 fn children(element: &AXUIElement, timeout: f32) -> Option<Vec<CFRetained<AXUIElement>>> {
     // SAFETY: a plain setter on a live element.
     unsafe { element.set_messaging_timeout(timeout) };
-    let array = attribute(element, "AXChildren")
-        .ok()?
-        .downcast::<CFArray>()
-        .ok()?;
-    // SAFETY: an AXChildren value is an array of AXUIElements.
+    elements(element, "AXChildren", timeout)
+}
+
+/// How many children `element` has.
+fn count(element: &AXUIElement) -> Option<usize> {
+    let name = CFString::from_static_str("AXChildren");
+    let mut count = 0;
+    // SAFETY: `count` is a valid out-pointer for an integer.
+    let error = unsafe { element.attribute_value_count(&name, NonNull::from(&mut count)) };
+    (error == AXError::Success)
+        .then(|| usize::try_from(count).ok())
+        .flatten()
+}
+
+/// The elements in `element`'s attribute `name`, each to answer within `timeout`.
+fn elements(
+    element: &AXUIElement,
+    name: &'static str,
+    timeout: f32,
+) -> Option<Vec<CFRetained<AXUIElement>>> {
+    let array = attribute(element, name).ok()?.downcast::<CFArray>().ok()?;
+    // SAFETY: AXChildren and AXWindows are arrays of AXUIElements.
     let array: CFRetained<CFArray<AXUIElement>> = unsafe { CFRetained::cast_unchecked(array) };
     Some(
         array
@@ -491,6 +508,14 @@ impl AppExtras {
         self.refused || self.failures >= STALLED_AFTER
     }
 
+    /// Some app has a new item. One without any can be it, and need not wait for
+    /// its next turn.
+    fn may_have_one_now(&mut self) {
+        if self.boundary == StatusBoundary::Empty && !self.silent() {
+            self.retry_after = None;
+        }
+    }
+
     /// The items moved. A host that was not answering still is not, and asking
     /// it again would only keep the scan waiting.
     fn forget_place(&mut self) {
@@ -561,6 +586,8 @@ trait Bar {
     /// Whether it is an app that finished launching.
     fn launched(&self, pid: i32) -> bool;
     fn extras(&self, pid: i32) -> ExtrasRead;
+    /// How many status items the system draws, or `None` when it does not say.
+    fn drawn(&self) -> Option<usize>;
     /// Whether the bar is empty right before `right`.
     fn clear_gap(&self, right: f64) -> bool;
 }
@@ -616,6 +643,10 @@ impl Bar for MenuBar {
         app_extras(pid, self.width, self.height)
     }
 
+    fn drawn(&self) -> Option<usize> {
+        drawn_items()
+    }
+
     fn clear_gap(&self, right: f64) -> bool {
         clear_menu_gap(self.owner, right, self.height)
     }
@@ -626,6 +657,8 @@ pub struct StatusItems {
     apps: HashMap<i32, AppExtras>,
     display_epoch: u64,
     menu_owner: Option<i32>,
+    /// How many items the system drew when it last said.
+    drawn: Option<usize>,
 }
 
 impl StatusItems {
@@ -677,6 +710,13 @@ impl StatusItems {
                 .map(|pid| (pid, known.remove(&pid).unwrap_or_else(|| new(pid))))
                 .collect();
         }
+        // Before the apps: an item that comes up meanwhile counts next time.
+        if let Some(drawn) = bar.drawn()
+            && let Some(before) = self.drawn.replace(drawn)
+            && drawn > before
+        {
+            self.apps.values_mut().for_each(AppExtras::may_have_one_now);
+        }
         for (&pid, extras) in &mut self.apps {
             if (owner_changed && pid == owner)
                 || extras.retry_after.is_none_or(|time| Instant::now() >= time)
@@ -700,6 +740,22 @@ impl StatusItems {
         });
         checked_status_boundary(self.apps.values(), own_start, |right| bar.clear_gap(right))
     }
+}
+
+/// One process draws every app's status items as of macOS 27. It alone is asked,
+/// and only for a count, which takes about a millisecond and has a new item
+/// within a tenth of a second.
+fn drawn_items() -> Option<usize> {
+    let id = ns_string!("com.apple.MenuBarAgent");
+    let agents = NSRunningApplication::runningApplicationsWithBundleIdentifier(id);
+    let pid = agents.firstObject()?.processIdentifier();
+    // SAFETY: any pid is accepted; a gone process makes later calls fail.
+    let agent = unsafe { AXUIElement::new_application(pid) };
+    // SAFETY: a plain setter on a live element.
+    unsafe { agent.set_messaging_timeout(EXTRAS_TIMEOUT) };
+    let windows = elements(&agent, "AXWindows", EXTRAS_TIMEOUT)?;
+    // One for each display, with an item for each app's.
+    windows.iter().map(|window| count(window)).sum()
 }
 
 fn app_extras(pid: i32, bar_width: f64, bar_height: f64) -> ExtrasRead {
@@ -1192,6 +1248,7 @@ mod tests {
         asked: RefCell<Vec<i32>>,
         listings: Cell<u8>,
         probed: Cell<Option<f64>>,
+        drawn: Cell<Option<usize>>,
     }
 
     impl FakeBar {
@@ -1238,6 +1295,10 @@ mod tests {
             read
         }
 
+        fn drawn(&self) -> Option<usize> {
+            self.drawn.get()
+        }
+
         fn clear_gap(&self, right: f64) -> bool {
             self.probed.set(Some(right));
             true
@@ -1274,6 +1335,52 @@ mod tests {
         bar.asked();
         items.scan(&bar, 2, None).unwrap();
         assert_eq!(bar.asked(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_new_item_has_the_apps_without_one_read_at_once() {
+        let item = |x| ExtrasRead::Complete(Some(x));
+        let (absent, hung) = (ExtrasRead::Absent, ExtrasRead::Incomplete(None));
+        let bar = FakeBar::default();
+        let mut items = StatusItems::default();
+        let mut scan = |drawn, second, third| {
+            bar.drawn.set(drawn);
+            bar.apps
+                .replace(vec![(1, item(1250.0)), (2, second), (3, third)]);
+            (items.scan(&bar, 9, None), bar.asked())
+        };
+        // The first count says nothing about what is new.
+        assert_eq!(
+            scan(Some(4), absent, hung),
+            (Err(UnreadStatusItems::Partial(Some(1250.0))), vec![1, 2, 3])
+        );
+        let free = || Ok(Some(1190.0));
+        assert_eq!(scan(Some(4), absent, hung).1, [1, 3]);
+        assert_eq!(scan(Some(4), absent, hung), (free(), vec![1, 3]));
+        // Neither does one that shrank or stayed, nor no answer at all.
+        for drawn in [Some(3), Some(3), None] {
+            assert_eq!(scan(drawn, item(1100.0), hung), (free(), vec![1]));
+        }
+        // An app that hangs would only keep the scan waiting.
+        assert_eq!(
+            scan(Some(4), item(1100.0), hung),
+            (Ok(Some(1040.0)), vec![1, 2])
+        );
+    }
+
+    #[test]
+    fn a_new_item_of_another_app_costs_one_more_look() {
+        let bar = FakeBar::default();
+        let mut items = StatusItems::default();
+        bar.apps.replace(vec![
+            (1, ExtrasRead::Complete(Some(1250.0))),
+            (2, ExtrasRead::Absent),
+        ]);
+        for (drawn, asked) in [(4, vec![1, 2]), (5, vec![1, 2]), (5, vec![1])] {
+            bar.drawn.set(Some(drawn));
+            assert_eq!(items.scan(&bar, 9, None), Ok(Some(1250.0)));
+            assert_eq!(bar.asked(), asked, "{drawn} items");
+        }
     }
 
     #[test]

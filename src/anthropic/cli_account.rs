@@ -744,11 +744,21 @@ pub fn store_sign_in(
             }
             account_identity(account)
         }
-        None => live_id.clone().or_else(|| {
+        None => {
             let file = home_claude_json.with_file_name(".claude/.credentials.json");
-            let (login, _) = read_default_with(&file, || Ok(live.clone())).ok()?;
-            login.claude_ai_oauth.account_uuid
-        }),
+            match read_default_with(&file, || Ok(live.clone())) {
+                Ok((login, _)) => login
+                    .claude_ai_oauth
+                    .account_uuid
+                    .filter(|id| !id.is_empty()),
+                Err(AppError::Io { path, source })
+                    if source.kind() != std::io::ErrorKind::NotFound =>
+                {
+                    return Err(storage(AppError::Io { path, source }));
+                }
+                Err(_) => live_id.clone(),
+            }
+        }
     };
     let is_managed = |id: &str| {
         let mut others = accounts.iter();
@@ -784,43 +794,47 @@ pub fn store_sign_in(
     let files: Vec<_> = home.into_iter().chain(own_marker).collect();
     let marked = |file: &Path| {
         let existing = read_optional(file)?;
-        let marker = marker
-            .clone()
-            .or_else(|| oauth_account_in(file).filter(of_the_account))
+        // The new marker can say less than the one there, such as no e-mail.
+        let mut account = oauth_account_in(file)
+            .filter(of_the_account)
             .unwrap_or_else(|| serde_json::json!({ "accountUuid": id }));
-        merge_oauth_account(existing.as_deref().unwrap_or_default(), Some(&marker))
+        if let (Some(account), Some(Value::Object(new))) = (account.as_object_mut(), &marker) {
+            account.extend(new.clone());
+        }
+        merge_oauth_account(existing.as_deref().unwrap_or_default(), Some(&account))
     };
     // A file that cannot be read fails before any write.
     for file in &files {
         marked(file)?;
     }
 
-    let (beside, held) = match (&own_dir, label) {
+    let held = match (&own_dir, label) {
         (Some(dir), Some(label)) => {
-            // What is beside a session belongs to the directory, and stays when
-            // the session goes home.
-            let beside = store.read_named(dir).map_err(storage)?;
-            rehome_misfiled(&accounts, store, active.as_deref());
             let held = store.read_named(dir).map_err(storage)?;
-            let live_owner = active.as_deref();
-            if let Some(owner) =
-                only_login_of_another(held.as_deref(), label, &accounts, live_owner, store)
+            // Another account can have its only session here. It goes home, and
+            // what is beside it stays with the directory.
+            if let Some(held) = held.as_deref()
+                && let Some(owner) =
+                    only_login_of_another(Some(held), label, &accounts, active.as_deref(), store)
             {
-                return Err(storage(AppError::Credentials(format!(
-                    "the slot of {label:?} holds the only login of {:?}",
-                    owner.label
-                ))));
+                let home = owner.config_dir();
+                // A slot that cannot be read is never written.
+                store.read_named(&home).map_err(storage)?;
+                let held: Value = serde_json::from_str(held)?;
+                let session = serde_json::json!({ "claudeAiOauth": held["claudeAiOauth"] });
+                store
+                    .write_named(&home, &session.to_string())
+                    .map_err(storage)?;
             }
-            (beside, held)
+            held
         }
-        _ => (live.clone(), live),
+        _ => live,
     };
-
     let put = |login: Option<&str>| match &own_dir {
         Some(dir) => restore_named(store, dir, login),
         None => restore_default(store, login),
     };
-    let login = new_document(&login, &id, beside.as_deref())?;
+    let login = new_document(&login, &id, held.as_deref())?;
     put(Some(&login))
         .and_then(|()| {
             let mut files = files.iter();
@@ -2001,14 +2015,24 @@ pub(crate) mod tests {
         *f.store.default.borrow_mut() = None;
         let file = f.home.with_file_name(".claude/.credentials.json");
         write(&file, &blob("uuid-personal", "old"));
-        // Signing out can leave the item with no session in it.
-        for live in [None, Some(r#"{"mcpOAuth":{}}"#)] {
+        // Signing out can leave the item with no session in it, and the report
+        // reads the file then.
+        let unusable = r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"",
+            "expiresAt":0,"accountUuid":"uuid-stranger"}}"#;
+        for live in [None, Some(r#"{"mcpOAuth":{}}"#), Some(unusable)] {
             *f.store.default.borrow_mut() = live.map(str::to_string);
             let refused = refusal(signs_in(&f, None, "uuid-stranger"));
             assert_eq!(refused, AccountFailure::WrongAccount);
         }
         signs_in(&f, None, "uuid-personal").unwrap();
         assert_eq!(secret(f.store.read_default().unwrap()), "new");
+
+        // Not the same as no file.
+        *f.store.default.borrow_mut() = None;
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let unread = refusal(signs_in(&f, None, "uuid-stranger"));
+        assert_eq!(unread, AccountFailure::StorageUnavailable);
     }
 
     #[test]
@@ -2041,6 +2065,16 @@ pub(crate) mod tests {
         let kept = f.store.read_named(&own).unwrap().unwrap();
         assert!(kept.contains(r#""mcpOAuth":{"server":1}"#), "{kept}");
         assert_eq!(secret(Some(kept)), "new");
+        let sent = f.store.read_named(&home).unwrap().unwrap();
+        assert!(!sent.contains("mcpOAuth"), "{sent}");
+        assert_eq!(blob_account_uuid(&sent).as_deref(), Some("uuid-home"));
+        assert_eq!(secret(Some(sent)), "only one");
+
+        // The slots of the others are not this login's to repair.
+        f.store.delete_named(&own).unwrap();
+        let strays = strays.replace("uuid-home", "uuid-work");
+        f.store.write_named(&home, &strays).unwrap();
+        signs_in(&f, Some("work"), "uuid-work").unwrap();
         assert_eq!(f.store.read_named(&home).unwrap(), Some(strays));
     }
 
@@ -2097,12 +2131,15 @@ pub(crate) mod tests {
         let identity = account_identity(&f.accounts[0]);
         assert_eq!(identity.as_deref(), Some("uuid-stranger"));
 
-        // It takes nothing from a marker of the same account.
+        // Nor does one that says less take anything from the marker there.
         let own = marker_path(&f.accounts[0].config_dir());
         write(&own, &marker("uuid-stranger", "me@stranger.test"));
-        store().unwrap();
-        let email = account_email_in(&own);
-        assert_eq!(email.as_deref(), Some("me@stranger.test"));
+        for less in ["{}", r#"{"oauthAccount":{"accountUuid":"uuid-stranger"}}"#] {
+            write(&made_in.join(CLAUDE_JSON), less);
+            store().unwrap();
+            let email = account_email_in(&own);
+            assert_eq!(email.as_deref(), Some("me@stranger.test"));
+        }
     }
 
     #[test]

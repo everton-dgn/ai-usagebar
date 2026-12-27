@@ -1031,7 +1031,7 @@ impl CredentialStore for KeychainStore {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -1052,6 +1052,8 @@ pub(crate) mod tests {
         pub(crate) refuse_delete_named: RefCell<Option<PathBuf>>,
         /// Reading this slot reports an error.
         fail_read_named: RefCell<Option<PathBuf>>,
+        /// Only the first of those reads does.
+        read_recovers: Cell<bool>,
     }
 
     impl CredentialStore for FakeStore {
@@ -1068,6 +1070,9 @@ pub(crate) mod tests {
         }
         fn read_named(&self, config_dir: &Path) -> Result<Option<String>> {
             if self.fail_read_named.borrow().as_deref() == Some(config_dir) {
+                if self.read_recovers.get() {
+                    *self.fail_read_named.borrow_mut() = None;
+                }
                 return Err(AppError::Other("injected read failure".into()));
             }
             Ok(self.named.borrow().get(config_dir).cloned())
@@ -2071,6 +2076,16 @@ pub(crate) mod tests {
         assert!(!sent.contains("mcpOAuth"), "{sent}");
         assert_eq!(blob_account_uuid(&sent).as_deref(), Some("uuid-home"));
         assert_eq!(secret(Some(sent)), "only one");
+
+        // Its slot turns out to hold a login once it can be read again.
+        let theirs = blob("uuid-home", "theirs");
+        f.store.write_named(&home, &theirs).unwrap();
+        f.store.write_named(&own, &strays).unwrap();
+        *f.store.fail_read_named.borrow_mut() = Some(home.clone());
+        f.store.read_recovers.set(true);
+        signs_in(&f, Some("work"), "uuid-work").unwrap();
+        assert_eq!(f.store.read_named(&home).unwrap(), Some(theirs));
+        assert_eq!(secret(f.store.read_named(&own).unwrap()), "new");
 
         // The slots of the others are not this login's to repair.
         f.store.delete_named(&own).unwrap();

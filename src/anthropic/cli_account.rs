@@ -202,6 +202,16 @@ pub fn account_email(account: &AnthropicAccount) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The e-mail of whoever last signed in for `account`, when that was someone
+/// else. For display only: whose the saved login is, its credential says.
+pub fn other_sign_in_email(account: &AnthropicAccount) -> Option<String> {
+    let marker = marker_path(&account.config_dir());
+    let signed_in = account_uuid_in(&marker)?;
+    (account_identity(account)? != signed_in)
+        .then(|| account_email_in(&marker))
+        .flatten()
+}
+
 /// Record the identity of every account that has none yet, from the marker in
 /// its directory.
 ///
@@ -1619,11 +1629,16 @@ mod tests {
     fn a_label_keeps_its_account_after_a_sign_in_rewrites_its_marker() {
         let f = fixture();
         record_identities(&f.accounts);
+        assert_eq!(other_sign_in_email(&f.accounts[0]), None);
         // A sign-in in `work`'s directory that the browser authorized as
         // `personal`.
         write(
             &f.accounts[0].config_dir().join(CLAUDE_JSON),
             &marker("uuid-personal", "me@personal.test"),
+        );
+        assert_eq!(
+            other_sign_in_email(&f.accounts[0]).as_deref(),
+            Some("me@personal.test")
         );
 
         assert_eq!(

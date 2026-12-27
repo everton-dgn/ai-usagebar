@@ -14,7 +14,7 @@ import { Chip } from "@/components/Chip";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { ResetPopover } from "@/components/ResetPopover";
 import { RowMenu, type RowAction } from "@/components/RowMenu";
-import { SignInAgain } from "@/components/SignInAgain";
+import { SignedInAs, SignInAgain } from "@/components/SignInAgain";
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type {
@@ -162,7 +162,7 @@ export function ProviderSection({
           className="mb-[2px] border-b border-border px-[var(--card-pad)] pt-[3px] pb-[7px] text-[length:var(--sz-badge)] leading-[1.35] text-label-2"
         />
         {card.errorTitle ? (
-          <ErrorRow explained={{ title: card.errorTitle, hint: card.errorHint, action: card.errorAction }} />
+          <ErrorRow explained={{ title: card.errorTitle, hint: card.errorHint, action: card.errorAction }} signedInAs={card.signedInAs} />
         ) : null}
         {alwaysRows.map((row, index) => renderRow(row, index, condensedAlways, false))}
         {showExpander ? (
@@ -512,6 +512,7 @@ function TextRow({ condensedTop, demand, row }: TextRowProps) {
 
 interface ErrorRowProps {
   explained: ExplainedError;
+  signedInAs?: string;
 }
 
 /**
@@ -519,11 +520,12 @@ interface ErrorRowProps {
  * command — a small action button. Fixes outside this app (API keys) and waits (429) get no button; a
  * session that ended gets its own (SignInAgain).
  */
-export function ErrorRow({ explained }: ErrorRowProps) {
+export function ErrorRow({ explained, signedInAs }: ErrorRowProps) {
   const { t } = useI18n();
   return (
     <div className="flex flex-col gap-[3px] px-[var(--card-pad)] py-[var(--pad-text-row)]">
       <span className="text-[length:var(--sz-support)] font-semibold">{t(explained.title || "Couldn't update")}</span>
+      <SignedInAs className="text-[length:var(--sz-badge)] leading-[1.35] text-label-2" email={signedInAs} />
       {explained.hint ? (
         <span className="text-[length:var(--sz-badge)] leading-[1.35] text-label-2">{t(explained.hint)}</span>
       ) : null}

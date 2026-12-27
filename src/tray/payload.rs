@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::icon::Severity;
 use crate::display::sanitize_untrusted_field;
+use crate::identity::AccountEmail;
 
 /// Default poll interval when `[tray] refresh_minutes` is unset. The provider
 /// cache TTL stays 60 s; the tray just asks less often. The live value is
@@ -34,6 +35,8 @@ pub struct HostFacts {
     /// The same for the entries that show a login of the Claude Desktop app. An
     /// account of Claude Code may go by the same label.
     pub desktop_emails: std::collections::BTreeMap<String, String>,
+    /// Who last signed in for each entry whose account is someone else.
+    pub other_sign_ins: std::collections::BTreeMap<String, String>,
     /// How often a switch of each vendor's account began or ended: odd while one
     /// goes on. Apart from `accounts`, which a reading can leave empty.
     pub turns: std::collections::BTreeMap<String, u64>,
@@ -45,14 +48,20 @@ pub struct HostFacts {
 }
 
 /// Where a sign-in stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignInFact {
     /// The page is on its way or waits for the person.
     Waiting,
     /// The session is saved, and the entry not reported since.
     Done,
     Failed(&'static str),
+    /// The browser signed another account in, and nothing was saved: this one,
+    /// when the login says.
+    WrongAccount(Option<AccountEmail>),
 }
+
+pub(crate) const WRONG_ACCOUNT: &str =
+    "That was another account. Try again in this one's Chrome profile.";
 
 /// One vendor's switchable logins, as the popover renders them beside each
 /// account's card.
@@ -89,6 +98,8 @@ impl HostFacts {
             .retain(|id, email| current.account_emails.get(id) == Some(email));
         self.desktop_emails
             .retain(|id, email| current.desktop_emails.get(id) == Some(email));
+        self.other_sign_ins
+            .retain(|id, email| current.other_sign_ins.get(id) == Some(email));
     }
 
     pub(crate) fn begin_switch(&mut self, vendor: &str, label: &str) {
@@ -129,6 +140,7 @@ impl Default for HostFacts {
             accounts: Vec::new(),
             account_emails: Default::default(),
             desktop_emails: Default::default(),
+            other_sign_ins: Default::default(),
             turns: Default::default(),
             sign_in_ids: Default::default(),
             sign_ins: Default::default(),
@@ -180,9 +192,13 @@ pub fn wrap_report(
         .map(|(id, fact)| {
             let error = match fact {
                 SignInFact::Failed(error) => error,
+                SignInFact::WrongAccount(_) => WRONG_ACCOUNT,
                 SignInFact::Waiting | SignInFact::Done => "",
             };
-            let state = json!({ "waiting": error.is_empty(), "error": error });
+            let mut state = json!({ "waiting": error.is_empty(), "error": error });
+            if let SignInFact::WrongAccount(Some(email)) = fact {
+                state["signed_in_as"] = json!(email.as_str());
+            }
             (sanitize_untrusted_field(id), state)
         })
         .collect();
@@ -235,6 +251,7 @@ pub fn wrap_report(
 pub(crate) fn attach_host_facts(entry: &mut Value, facts: &HostFacts) {
     attach_sign_in_hint(entry);
     attach_account_email(entry, facts);
+    attach_other_sign_in(entry, facts);
     // A sign-in to Claude Code does nothing for the Desktop app's login.
     let id = entry["id"].as_str().filter(|_| entry["desktop"] != true);
     if let Some(id) = id.filter(|id| facts.sign_in_ids.contains(*id))
@@ -352,6 +369,20 @@ fn attach_account_email(entry: &mut Value, facts: &HostFacts) {
         .and_then(|email| crate::identity::AccountEmail::parse(&email))
     {
         entry["email"] = json!(email.as_str());
+    }
+}
+
+/// Name who signed in instead, for an entry that shows no usage because of it.
+fn attach_other_sign_in(entry: &mut Value, facts: &HostFacts) {
+    if entry["desktop"] == true || !holds_another_account(entry) {
+        return;
+    }
+    let email = entry["id"]
+        .as_str()
+        .and_then(|id| facts.other_sign_ins.get(id))
+        .and_then(|email| AccountEmail::parse(email));
+    if let Some(email) = email {
+        entry["signed_in_as"] = json!(email.as_str());
     }
 }
 
@@ -783,6 +814,42 @@ mod tests {
         assert!(entry.get("email").is_none());
     }
 
+    #[test]
+    fn only_a_card_that_holds_another_account_says_who_signed_in() {
+        use crate::anthropic::fetch;
+        let mut host = facts("1", false);
+        let id = "anthropic@work";
+        host.other_sign_ins
+            .insert(id.into(), "other@example.test".into());
+        let said = |entry: Value, host: &HostFacts| {
+            let report = json!({ "entries": [entry] }).to_string();
+            wrap_report(&report, host, 0, None)["entries"][0]["signed_in_as"].clone()
+        };
+        let held = json!({"id": id, "error": fetch::WRONG_ACCOUNT_MESSAGE});
+        assert_eq!(said(held.clone(), &host), "other@example.test");
+        // The account signed in again since, or another entry has the error.
+        for other in [
+            json!({"id": id, "error": null}),
+            json!({"id": id, "error": "HTTP 401: authentication rejected"}),
+            json!({"id": "anthropic@home", "error": fetch::WRONG_ACCOUNT_MESSAGE}),
+            json!({"id": id, "error": fetch::WRONG_ACCOUNT_MESSAGE, "desktop": true}),
+        ] {
+            assert!(said(other.clone(), &host).is_null(), "{other}");
+        }
+        // Nor does it name one that changed while the report was made.
+        let mut later = host.clone();
+        later
+            .other_sign_ins
+            .insert(id.into(), "third@example.test".into());
+        let mut kept = host.clone();
+        kept.retain_stable_emails(&host);
+        assert_eq!(said(held.clone(), &kept), "other@example.test");
+        kept.retain_stable_emails(&later);
+        assert!(said(held.clone(), &kept).is_null());
+        host.other_sign_ins.insert(id.into(), "<b>@x".into());
+        assert!(said(held, &host).is_null());
+    }
+
     fn needs_sign_in(entry: Value) -> bool {
         let mut host = facts("1", false);
         host.sign_in_ids
@@ -1008,6 +1075,11 @@ mod tests {
         host.sign_ins.insert("a".into(), SignInFact::Waiting);
         host.sign_ins.insert("b".into(), SignInFact::Done);
         host.sign_ins.insert("c".into(), SignInFact::Failed("No."));
+        let other = AccountEmail::parse("other@example.test");
+        host.sign_ins
+            .insert("d".into(), SignInFact::WrongAccount(other));
+        host.sign_ins
+            .insert("e".into(), SignInFact::WrongAccount(None));
         let payload = wrap_report("{}", &host, 0, None);
         assert_eq!(
             payload["sign_ins"],
@@ -1015,6 +1087,8 @@ mod tests {
                 "a": {"waiting": true, "error": ""},
                 "b": {"waiting": true, "error": ""},
                 "c": {"waiting": false, "error": "No."},
+                "d": {"waiting": false, "error": WRONG_ACCOUNT, "signed_in_as": "other@example.test"},
+                "e": {"waiting": false, "error": WRONG_ACCOUNT},
             })
         );
     }

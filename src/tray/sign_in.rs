@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::chrome::{self, Profile, Profiles};
-use super::payload::{HostFacts, SignInFact, offers_sign_in};
+use super::payload::{HostFacts, SignInFact, WRONG_ACCOUNT, offers_sign_in};
 use super::process_group::{GaveUp, POLL, ProcessGroup};
 use crate::anthropic::creds::CredsTarget;
 use crate::config::Config;
 use crate::core::accounts::Provider;
 use crate::error::{AccountFailure, AppError};
+use crate::identity::AccountEmail;
 
 /// How long the person has to finish in the browser.
 const PATIENCE: Duration = Duration::from_secs(10 * 60);
@@ -40,7 +41,7 @@ const BROWSER_PROFILE: &str = "AI_USAGEBAR_SIGN_IN_PROFILE";
 
 /// Why a sign-in did not end in a session. `Canceled` is this app's doing and
 /// is not shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Failure {
     Canceled,
     MissingClaudeCode,
@@ -50,12 +51,13 @@ pub(crate) enum Failure {
     NoBrowser,
     NotFinished,
     TimedOut,
-    WrongAccount,
+    /// The browser signed another account in: this one, when the login says.
+    WrongAccount(Option<AccountEmail>),
     NotSaved,
 }
 
 impl Failure {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) fn message(&self) -> &'static str {
         match self {
             Self::Canceled => "",
             Self::MissingClaudeCode => "Claude Code wasn't found on this Mac.",
@@ -65,16 +67,14 @@ impl Failure {
             Self::NoBrowser => "Couldn't open the browser.",
             Self::NotFinished => "The sign-in didn't finish.",
             Self::TimedOut => "The sign-in took too long.",
-            Self::WrongAccount => {
-                "That was another account. Try again in this one's Chrome profile."
-            }
+            Self::WrongAccount(_) => WRONG_ACCOUNT,
             Self::NotSaved => "Couldn't save the new session.",
         }
     }
 
     /// Whether the person may be left waiting: no page opened, or it said that
     /// all went well. One who gave up knows.
-    pub(crate) fn needs_telling(self) -> bool {
+    pub(crate) fn needs_telling(&self) -> bool {
         !matches!(self, Self::Canceled | Self::TimedOut)
     }
 }
@@ -310,14 +310,21 @@ fn sign_in(
             };
             let login = codex(&cli, &path, open, canceled, PATIENCE)?;
             crate::openai::account::store_sign_in(&config.openai, account.label.as_deref(), &login)
-                .map_err(|error| match error {
-                    AppError::Account {
-                        kind: AccountFailure::WrongAccount,
-                        ..
-                    } => Failure::WrongAccount,
-                    _ => Failure::NotSaved,
-                })
+                .map_err(|error| not_stored(&error, &login))
         }
+    }
+}
+
+/// Why the `login` that Codex made was not kept.
+fn not_stored(error: &AppError, login: &[u8]) -> Failure {
+    match error {
+        AppError::Account {
+            kind: AccountFailure::WrongAccount,
+            ..
+        } => Failure::WrongAccount(
+            crate::openai::account::email_of(login).and_then(|email| AccountEmail::parse(&email)),
+        ),
+        _ => Failure::NotSaved,
     }
 }
 
@@ -783,7 +790,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ends = |name: &str, body: String, opened: Result<(), Failure>| {
             let cli = script(dir.path(), name, &body);
-            codex(&cli, system_path(), |_, _| opened, &going(), SOON).unwrap_err()
+            codex(&cli, system_path(), |_, _| opened.clone(), &going(), SOON).unwrap_err()
         };
         let completed = |success: bool| {
             format!(
@@ -801,6 +808,30 @@ mod tests {
         ] {
             assert_eq!(ends(name, body, opened), failure, "{name}");
         }
+    }
+
+    #[test]
+    fn a_codex_login_of_another_account_says_whose_it_is() {
+        use base64::Engine;
+        let login = |claims: &str| {
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+            json!({"tokens": {"id_token": format!("x.{claims}.x")}}).to_string()
+        };
+        let refused = |kind| AppError::Credentials("x".into()).for_account(kind);
+        let wrong = refused(AccountFailure::WrongAccount);
+        let named = login(r#"{"email":"other@example.test"}"#);
+        assert_eq!(
+            not_stored(&wrong, named.as_bytes()),
+            Failure::WrongAccount(AccountEmail::parse("other@example.test"))
+        );
+        for unknown in [login("{}"), login(r#"{"email":"<b>@x"}"#), String::new()] {
+            assert_eq!(
+                not_stored(&wrong, unknown.as_bytes()),
+                Failure::WrongAccount(None)
+            );
+        }
+        let unsaved = refused(AccountFailure::StorageUnavailable);
+        assert_eq!(not_stored(&unsaved, named.as_bytes()), Failure::NotSaved);
     }
 
     #[test]
@@ -914,7 +945,7 @@ mod tests {
             Failure::NoBrowser,
             Failure::NotFinished,
             Failure::TimedOut,
-            Failure::WrongAccount,
+            Failure::WrongAccount(None),
             Failure::NotSaved,
         ] {
             let key = format!("\n  \"{}\": \"", failure.message());

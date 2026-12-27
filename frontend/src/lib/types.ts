@@ -149,6 +149,8 @@ export interface SignIn {
   waiting: boolean;
   /** Why the last one failed, or "". */
   error: string;
+  /** Who the browser signed in instead, or "". */
+  signedInAs: string;
 }
 
 export interface Card {
@@ -166,6 +168,8 @@ export interface Card {
   rows: Row[];
   /** Set while the account needs a new sign-in that the host can start. */
   signIn?: SignIn | null;
+  /** Whose the saved session is when it is not this account's, or "". */
+  signedInAs?: string;
   stale: boolean;
   title: string;
   warning: CardWarning | null;
@@ -208,6 +212,7 @@ export interface Entry {
   sections: Section[];
   shortName: string;
   signInNeeded?: boolean;
+  signedInAs?: string;
   stale: boolean;
   status: string;
 }

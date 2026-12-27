@@ -21,6 +21,20 @@ export function SignInButton({ className, id }: SignInButtonProps) {
   );
 }
 
+interface SignedInAsProps {
+  className?: string;
+  email?: string;
+}
+
+/**
+ * Which account the browser signed in instead, if known. The address breaks anywhere: only a whole
+ * one tells accounts apart.
+ */
+export function SignedInAs({ className, email }: SignedInAsProps) {
+  const { t } = useI18n();
+  return email ? <span className={cn("block [overflow-wrap:anywhere]", className)}>{`${t("Signed in as")} ${email}`}</span> : null;
+}
+
 interface SignInAgainProps {
   className?: string;
   id: string;
@@ -37,7 +51,10 @@ export function SignInAgain({ className, id, signIn, noteOnly }: SignInAgainProp
   return (
     <div className={cn("sign-in-again", className)}>
       {signIn.error ? (
-        <p role="alert">{t(signIn.error)}</p>
+        <p role="alert">
+          {t(signIn.error)}
+          <SignedInAs email={signIn.signedInAs} />
+        </p>
       ) : signIn.waiting ? (
         <p role="status">{t("Finish the sign-in in the browser. This account then updates by itself.")}</p>
       ) : null}

@@ -10,7 +10,7 @@ import MdiTab from "~icons/mdi/tab";
 import MdiViewAgendaOutline from "~icons/mdi/view-agenda-outline";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { AccountControl, AccountSwitchFailure, ProviderLinks } from "@/components/ProviderSection";
-import { SignInAgain, SignInButton } from "@/components/SignInAgain";
+import { SignedInAs, SignInAgain, SignInButton } from "@/components/SignInAgain";
 import { translateUsage, useI18n } from "@/lib/i18n";
 import type { Card, Layout, MetricRow, PanelView, Payload, Row } from "@/lib/types";
 import { accountSwitchFor, cardHasExtras, headlineLabel, nextUpdateLabel, prefsForCard, providerIconId, providerLinks, resetText, sendCommand, usageColor, usageGoal, visibleRowsFor } from "../model.js";
@@ -356,6 +356,7 @@ export function MacDashboard({ cards, layout, nowMs, payload, focusId, onOpenCus
               ) : selected.error ? (
                 <div className="mac-empty-state">
                   <strong>{t(selected.errorTitle || "Usage unavailable")}</strong>
+                  <SignedInAs email={selected.signedInAs} />
                   <p>{t(selected.errorHint || selected.error)}</p>
                 </div>
               ) : (

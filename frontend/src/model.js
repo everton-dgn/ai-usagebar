@@ -140,7 +140,11 @@ function normalizeSignIns(value) {
   if (!isPlainObject(value)) return out;
   for (const [id, raw] of Object.entries(value).slice(0, MAX_ENTRIES)) {
     if (!isPlainObject(raw)) continue;
-    out[clean(id, MAX_ENTRY_ID).trim()] = { waiting: raw.waiting === true, error: clean(raw.error, 300) };
+    out[clean(id, MAX_ENTRY_ID).trim()] = {
+      waiting: raw.waiting === true,
+      error: clean(raw.error, 300),
+      signedInAs: clean(raw.signed_in_as, 254),
+    };
   }
   return out;
 }
@@ -244,6 +248,8 @@ function normalizeEntry(raw) {
     id,
     displayName: clean(raw.display_name || raw.name, 240),
     email: clean(raw.email, 254),
+    // Who the browser signed in instead of this account.
+    signedInAs: clean(raw.signed_in_as, 254),
     shortName: clean(raw.short_name, 24),
     plan: clean(raw.plan, 240),
     resetCredits: normalizeResetCredits(raw.reset_credits),
@@ -745,8 +751,9 @@ export function projectCards(payload, nowMs) {
       rows,
       warning,
       signIn: entry.signInNeeded
-        ? (Object.hasOwn(payload.signIns || {}, entry.id) && payload.signIns[entry.id]) || { waiting: false, error: "" }
+        ? (Object.hasOwn(payload.signIns || {}, entry.id) && payload.signIns[entry.id]) || { waiting: false, error: "", signedInAs: "" }
         : null,
+      signedInAs: entry.signedInAs,
       resetCredits: entry.resetCredits || null,
     });
   }

@@ -68,8 +68,12 @@ pub fn account_id_in(auth_path: &Path) -> Option<String> {
 /// Display identity for the tray, decoded locally without refreshing a login.
 /// This never enters the usage snapshot or its on-disk cache.
 pub fn account_email_in(auth_path: &Path) -> Option<String> {
-    let raw = std::fs::read(auth_path).ok()?;
-    let value: Value = serde_json::from_slice(&raw).ok()?;
+    email_of(&std::fs::read(auth_path).ok()?)
+}
+
+/// The e-mail of the account that a Codex login was made for, for display only.
+pub(crate) fn email_of(raw: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(raw).ok()?;
     let claims = crate::jwt::claims(value.get("tokens")?.get("id_token")?.as_str()?)?;
     claims
         .get("email")?

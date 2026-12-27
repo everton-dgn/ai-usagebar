@@ -529,6 +529,7 @@ fn host_facts(config: &Config) -> HostFacts {
     facts.accounts = account_facts(config, false);
     let home = crate::anthropic::cli_account::home_claude_json().ok();
     (facts.account_emails, facts.desktop_emails) = account_emails(config, home.as_deref());
+    facts.other_sign_ins = other_sign_ins(config);
     facts
 }
 
@@ -630,6 +631,22 @@ fn account_emails(config: &Config, home: Option<&Path>) -> (Emails, Emails) {
     (emails, desktop)
 }
 
+/// Who last signed in for each Claude Code account that is someone else. Codex
+/// logins are checked before they are saved.
+fn other_sign_ins(config: &Config) -> Emails {
+    if !config.anthropic.enabled {
+        return Emails::new();
+    }
+    let accounts = config.anthropic.all_accounts();
+    accounts
+        .iter()
+        .filter_map(|account| {
+            let email = crate::anthropic::cli_account::other_sign_in_email(account)?;
+            Some((format!("anthropic@{}", account.label), email))
+        })
+        .collect()
+}
+
 /// Give the default login's card the e-mail of the account its credential
 /// belongs to (`active`).
 ///
@@ -655,6 +672,7 @@ struct AccountReading {
     accounts: Vec<AccountSwitchFact>,
     account_emails: Emails,
     desktop_emails: Emails,
+    other_sign_ins: Emails,
     sign_in_ids: std::collections::BTreeSet<String>,
 }
 
@@ -672,6 +690,7 @@ impl AccountReading {
             accounts,
             account_emails,
             desktop_emails,
+            other_sign_ins: other_sign_ins(config),
             sign_in_ids: sign_in::entry_ids(config),
         }
     }
@@ -680,6 +699,7 @@ impl AccountReading {
     fn put(self, f: &mut HostFacts) {
         f.account_emails = self.account_emails;
         f.desktop_emails = self.desktop_emails;
+        f.other_sign_ins = self.other_sign_ins;
         f.sign_in_ids = self.sign_in_ids;
         f.accounts = self
             .accounts
@@ -1825,10 +1845,9 @@ fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page
     else {
         return;
     };
-    let other_account = SignInFact::Failed(sign_in::Failure::WrongAccount.message());
     let page = match picked {
         Some(page) => page,
-        None if facts.sign_ins.get(id) == Some(&other_account)
+        None if matches!(facts.sign_ins.get(id), Some(SignInFact::WrongAccount(_)))
             || super::payload::holds_another_account(entry) =>
         {
             sign_in::Page::Ask
@@ -1894,9 +1913,10 @@ fn finish_sign_in(
     attempt: &Attempt,
     result: Result<(), sign_in::Failure>,
 ) {
-    let fact = match result {
+    let fact = match &result {
         Ok(()) => Some(SignInFact::Done),
         Err(sign_in::Failure::Canceled) => None,
+        Err(sign_in::Failure::WrongAccount(email)) => Some(SignInFact::WrongAccount(email.clone())),
         Err(failure) => Some(SignInFact::Failed(failure.message())),
     };
     if !end_sign_in(state, id, attempt, fact) {
@@ -1931,6 +1951,7 @@ fn forget_settled_sign_ins(state: &mut TrayState, reported: Option<&str>) {
             SignInFact::Failed(why) => {
                 needed.contains(id) && *why != sign_in::Failure::Switching.message()
             }
+            SignInFact::WrongAccount(_) => needed.contains(id),
         });
     });
 }
@@ -3524,9 +3545,11 @@ mod tests {
             }],
             account_emails: cli.clone(),
             desktop_emails: desktop.clone(),
+            other_sign_ins: one("anthropic@work", "other@example.test"),
             sign_in_ids: ["anthropic".into()].into(),
         }
         .put(&mut facts);
+        assert_eq!(facts.other_sign_ins["anthropic@work"], "other@example.test");
         assert_eq!((facts.account_emails, facts.desktop_emails), (cli, desktop));
         assert!(facts.sign_in_ids.contains("anthropic"));
         let [fact] = &facts.accounts[..] else {
@@ -3537,6 +3560,31 @@ mod tests {
             fact.switching && fact.target == "work",
             "the switch goes on"
         );
+    }
+
+    #[test]
+    fn an_account_that_someone_else_signed_in_to_says_who() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.anthropic.accounts_dir = Some(dir.path().to_owned());
+        let account = |uuid: &str| json!({"accountUuid": uuid, "emailAddress": format!("{uuid}@example.test")});
+        for (label, recorded, signed_in) in [("work", "work", "home"), ("home", "home", "home")] {
+            let own = dir.path().join(label);
+            std::fs::create_dir(&own).unwrap();
+            for (file, body) in [
+                (
+                    ".ai-usagebar-identity.json",
+                    json!({"oauth_account": account(recorded)}),
+                ),
+                (".claude.json", json!({"oauthAccount": account(signed_in)})),
+            ] {
+                std::fs::write(own.join(file), body.to_string()).unwrap();
+            }
+        }
+        let other = [("anthropic@work".to_owned(), "home@example.test".to_owned())];
+        assert_eq!(other_sign_ins(&config), other.into());
+        config.anthropic.enabled = false;
+        assert!(other_sign_ins(&config).is_empty());
     }
 
     #[test]

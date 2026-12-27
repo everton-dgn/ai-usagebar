@@ -75,7 +75,10 @@ Quem conduz o login é o próprio Claude Code ou Codex instalado no Mac; o
 aplicativo não recebe a senha. O Claude Code grava a sessão no lugar em que o
 aplicativo lê a conta. O Codex faz o login numa pasta temporária, e o aplicativo
 só guarda a sessão se ela estiver completa e for da mesma conta. Se o navegador
-autorizar outra conta, o cartão avisa e o próximo clique pergunta o perfil.
+autorizar outra conta, o cartão avisa, mostra o e-mail com que o login foi feito,
+quando o provedor o informa, e o próximo clique pergunta o perfil. No Claude, esse
+e-mail vem do `.claude.json` da pasta da conta e serve só para exibição: de quem é
+a sessão continua sendo decidido pelo identificador gravado nela.
 
 A espera termina em dez minutos, ou quando o aplicativo é fechado. Clicar de
 novo abre outra página e abandona a anterior. O Codex aceita um login por vez.
@@ -107,7 +110,7 @@ rótulo o token pertence é o identificador gravado nele.
 | --- | --- |
 | A sessão em uso pertence a outra conta cadastrada | A troca guarda essa sessão na conta dona dela, nunca na que o arquivo apontava |
 | Uma sessão salva está na pasta de outra conta | Na próxima troca ela volta para a conta dona, desde que essa conta esteja sem sessão |
-| A sessão salva de uma conta pertence a outra e não tem para onde ir | O cartão informa que a sessão é de outra conta e não mostra consumo; a troca para essa conta é recusada |
+| A sessão salva de uma conta pertence a outra e não tem para onde ir | O cartão informa que a sessão é de outra conta, com o e-mail do último login feito naquela pasta, e não mostra consumo; a troca para essa conta é recusada |
 | A sessão em uso não informa a conta | A estrela não aparece e a troca é cancelada, sem substituir essa sessão. Uma sessão salva na pasta errada ainda pode voltar para a conta dona |
 | A sessão salva de uma conta não informa a conta | O cartão avisa e não mostra consumo; a troca para essa conta é recusada |
 | Dois rótulos apontam a mesma conta | Nenhum dos dois é tratado como dono até a duplicidade ser desfeita |

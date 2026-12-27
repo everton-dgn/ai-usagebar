@@ -145,6 +145,7 @@ const portuguese: Record<string, string> = {
   "Sign-in expired": "Sessão expirada",
   "No saved sign-in": "Sem sessão salva",
   "Saved sign-in is for another account": "A sessão salva é de outra conta",
+  "Signed in as": "Login feito com",
   "Saved sign-in names no account": "A sessão salva não informa a conta",
   "Account not identified": "Conta sem identidade registrada",
   "Sign in again": "Entrar de novo",

@@ -425,6 +425,20 @@ try {
       assert.doesNotMatch(other, /Entrar de novo|sign-in-again/, 'another account has the button');
     }
   }
+  // The saved session of another account, and a sign-in that ended in one, say which.
+  const other = 'other@example.test';
+  const strayed = { status: 'error', error: 'the Claude Code login saved for this account belongs to another account', sections: [] };
+  for (const html of views(signInCard({ ...strayed, signed_in_as: other }))) {
+    assert.match(html, /A sessão salva é de outra conta<\/(strong|span)><span[^>]*>Login feito com other@example\.test<\/span>/);
+  }
+  const refused = { 'anthropic@work': { waiting: false, error: "That was another account. Try again in this one's Chrome profile." } };
+  const refusedAs = { 'anthropic@work': { ...refused['anthropic@work'], signed_in_as: other } };
+  for (const html of views(signInCard(failed, refusedAs))) {
+    assert.match(html, /<p role="alert">O login foi de outra conta\.[^<]*<span[^>]*>Login feito com other@example\.test<\/span><\/p>/);
+  }
+  for (const html of [...views(signInCard(strayed)), ...views(signInCard(failed, refused))]) {
+    assert.doesNotMatch(html, /Login feito com/, 'nobody is named without an address');
+  }
   const fresh = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' },
     React.createElement(MacDashboard, { cards: [card], layout: emptyLayout(), nowMs, payload, focusId: 'anthropic', onOpenCustomize() {} })));
   assert.doesNotMatch(fresh, /mac-cached-note/);

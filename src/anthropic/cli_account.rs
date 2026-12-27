@@ -767,9 +767,8 @@ pub fn store_sign_in(
         Some(_) => None,
         None => default_account(home_claude_json, live.as_deref()).map_err(storage)?,
     };
-    let moved = in_default
-        .as_deref()
-        .is_some_and(|id| label_of(id) != in_use);
+    let default_owner = in_default.as_deref().and_then(label_of);
+    let moved = in_default.is_some() && default_owner != in_use;
     let label = label.or(in_use.filter(|_| moved));
     let account = label.map(|label| config.account(label)).transpose()?;
     let known = match &account {
@@ -812,6 +811,8 @@ pub fn store_sign_in(
     let active = match (label, &known) {
         // This login makes the label the account that is in use already.
         (Some(label), None) if live_id.as_deref() == Some(id.as_str()) => Some(label.to_owned()),
+        // The item can still name an account that signed out.
+        _ if moved => default_owner.map(str::to_owned),
         _ => resolve_active_label(live.as_deref(), &accounts),
     };
     let own_dir = match label {
@@ -1061,7 +1062,9 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
 /// Whether something is at `path` and what it says cannot be known.
 fn is_unreadable(path: &Path) -> bool {
     match read_optional(path) {
-        Ok(Some(bytes)) => serde_json::from_slice::<Value>(&bytes).is_err(),
+        Ok(Some(bytes)) => {
+            !bytes.trim_ascii().is_empty() && serde_json::from_slice::<Value>(&bytes).is_err()
+        }
         Ok(None) => false,
         Err(_) => true,
     }
@@ -2086,7 +2089,12 @@ pub(crate) mod tests {
         let file = f.home.with_file_name(".claude/.credentials.json");
         write(&file, &blob("uuid-personal", "old"));
         assert_eq!(in_use().as_deref(), Some("personal"));
-        // What the item still says does not send the login elsewhere.
+        // What the item still says does not send the login elsewhere, nor over
+        // the one that took the place of its account's.
+        let own = f.accounts[0].config_dir();
+        signs_in_since(&f, None, Some("work"), "uuid-work").unwrap();
+        assert_eq!(secret(f.store.read_named(&own).unwrap()), "new");
+        assert_eq!(f.store.read_default().unwrap(), Some(ended("uuid-work")));
         signs_in_since(&f, None, Some("personal"), "uuid-personal").unwrap();
         assert_eq!(secret(f.store.read_default().unwrap()), "new");
     }
@@ -2133,6 +2141,8 @@ pub(crate) mod tests {
                 None => std::fs::rename(&file, file.with_extension("old")).unwrap(),
             }
         }
+        // An empty file says that there is nothing to know.
+        write(&marker_path(&other), "");
         signs_in(&f, Some("work"), "uuid-stranger").unwrap();
         let identity = account_identity(&f.accounts[0]);
         assert_eq!(identity.as_deref(), Some("uuid-stranger"));

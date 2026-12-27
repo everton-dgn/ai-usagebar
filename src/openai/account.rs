@@ -447,7 +447,9 @@ pub fn store_sign_in(
     let read = |path| {
         read_optional(path).map_err(|error| error.for_account(AccountFailure::StorageUnavailable))
     };
-    let live = read(&default_path)?.and_then(|raw| account_id_of(&raw));
+    let live = read(&default_path)?;
+    let signed_out = live.is_none();
+    let live = live.and_then(|raw| account_id_of(&raw));
     let moved = live.is_some()
         && resolve_active_label(&default_path, &config.accounts).as_deref() != in_use;
     let label = label.or(in_use.filter(|_| moved));
@@ -456,7 +458,11 @@ pub fn store_sign_in(
     let known = match label {
         Some(label) => own.or(marker_account_id(find(&config.accounts, label)?)),
         // Signing out in a terminal meanwhile does not make the slot anybody's.
-        None => own.or_else(|| identity(find(&config.accounts, in_use?).ok()?)),
+        // An API key there is another way to sign in, and stays.
+        None => own.or_else(|| {
+            let account = in_use.filter(|_| signed_out)?;
+            identity(find(&config.accounts, account).ok()?)
+        }),
     };
     // Nor may an account whose files cannot be read: the login can be its.
     let unread = |account: &&OpenAiAccount| {
@@ -1164,6 +1170,11 @@ mod tests {
         assert_eq!(refused, AccountFailure::WrongAccount);
         store("acct-main", "newest").unwrap();
         assert_eq!(Fixture::refresh_token_at(&fx.default), "newest");
+
+        let key = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"k"}"#;
+        std::fs::write(&fx.default, key).unwrap();
+        store("acct-main", "late").unwrap_err();
+        assert_eq!(std::fs::read_to_string(&fx.default).unwrap(), key);
     }
 
     #[test]

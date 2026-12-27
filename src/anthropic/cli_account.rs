@@ -818,13 +818,15 @@ pub fn store_sign_in(
                     only_login_of_another(Some(held), label, &accounts, active.as_deref(), store)
             {
                 let home = owner.config_dir();
-                // A slot that cannot be read is never written.
-                store.read_named(&home).map_err(storage)?;
-                let held: Value = serde_json::from_str(held)?;
-                let session = serde_json::json!({ "claudeAiOauth": held["claudeAiOauth"] });
-                store
-                    .write_named(&home, &session.to_string())
-                    .map_err(storage)?;
+                // A slot that cannot be read is never written, nor is one that
+                // turns out to hold a login.
+                if store.read_named(&home).map_err(storage)?.is_none() {
+                    let held: Value = serde_json::from_str(held)?;
+                    let session = serde_json::json!({ "claudeAiOauth": held["claudeAiOauth"] });
+                    store
+                        .write_named(&home, &session.to_string())
+                        .map_err(storage)?;
+                }
             }
             held
         }

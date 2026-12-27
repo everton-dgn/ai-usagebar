@@ -50,8 +50,8 @@ quando não há outra para mostrar.
 
 Há dois caminhos para o login, e os dois abrem a página no navegador:
 
-- no painel, o botão **Entrar de novo**: no topo quando o painel mostra só a conta,
-  e no cartão dela quando mostra todas;
+- no painel, o botão **Entrar de novo**: no topo do painel que o clique no item da
+  conta abre, e no cartão da conta no painel geral;
 - na barra, o clique direito no item da conta, que mostra o nome do perfil do
   Chrome e permite escolher outro em **Entrar em outro perfil**.
 
@@ -116,7 +116,7 @@ rótulo o token pertence é o identificador gravado nele.
 | O Chaves nega a leitura da sessão de uma conta que não participa da troca | A troca entre as outras contas segue; o reparo daquela sessão fica para uma troca seguinte. A troca só é recusada se ela fosse gravar por cima da única cópia conhecida da sessão de outra conta |
 
 Uma conta sem sessão própria precisa de um novo login: use **Entrar de novo** no
-cartão dela. Para um rótulo passar a representar outra conta, cadastre um rótulo
+painel. Para um rótulo passar a representar outra conta, cadastre um rótulo
 novo: o registro existente mantém o rótulo antigo na conta original. Se o
 registro tiver sido criado a partir de um login já errado, feche o aplicativo,
 entre na conta certa pelo Claude Code usando a pasta desse rótulo, remova o arquivo

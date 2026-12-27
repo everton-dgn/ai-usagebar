@@ -12,7 +12,7 @@ import { ProviderIcon } from "@/components/ProviderIcon";
 import { AccountControl, AccountSwitchFailure, ProviderLinks } from "@/components/ProviderSection";
 import { SignInAgain, SignInButton } from "@/components/SignInAgain";
 import { translateUsage, useI18n } from "@/lib/i18n";
-import type { Card, Layout, MetricRow, PanelView, Payload, Row, SignIn } from "@/lib/types";
+import type { Card, Layout, MetricRow, PanelView, Payload, Row } from "@/lib/types";
 import { accountSwitchFor, cardHasExtras, headlineLabel, nextUpdateLabel, prefsForCard, providerIconId, providerLinks, resetText, sendCommand, usageColor, usageGoal, visibleRowsFor } from "../model.js";
 
 interface MacDashboardProps {
@@ -28,9 +28,8 @@ interface MacDashboardProps {
 }
 
 interface MacPanelHeaderProps {
+  cards: Card[];
   focusId?: string;
-  /** Set while the provider in `focusId` needs a new sign-in. */
-  signIn?: SignIn | null;
   view: PanelView;
   pinned: boolean;
   onView: (view: PanelView) => void;
@@ -39,8 +38,9 @@ interface MacPanelHeaderProps {
 }
 
 /** Provider clicks refresh just that account; the overview refreshes all. */
-export function MacPanelHeader({ focusId, signIn, view, pinned, onView, onPin, onOpenSettings }: MacPanelHeaderProps) {
+export function MacPanelHeader({ cards, focusId, view, pinned, onView, onPin, onOpenSettings }: MacPanelHeaderProps) {
   const { t } = useI18n();
+  const focused = focusId ? cards.find((card) => card.id === focusId) : undefined;
   const views: [PanelView, string, typeof MdiTab][] = [
     ["list", t("List"), MdiViewAgendaOutline],
     ["tabs", t("Tabs"), MdiTab],
@@ -51,7 +51,7 @@ export function MacPanelHeader({ focusId, signIn, view, pinned, onView, onPin, o
         <h1>AI Usage</h1>
         <p>{t("Usage and balance")}</p>
       </div> : null}
-      {focusId && signIn ? <SignInButton className="mac-header-sign-in" id={focusId} /> : null}
+      {focused?.signIn ? <SignInButton className="mac-header-sign-in" id={focused.id} /> : null}
       <div className="mac-dashboard-actions">
         {!focusId ? (
           <div className="mac-view-switch" role="group" aria-label={t("Panel View")}>

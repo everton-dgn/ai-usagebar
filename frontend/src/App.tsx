@@ -380,8 +380,8 @@ export default function App() {
 
   const macHeader = (
     <MacPanelHeader
+      cards={cards}
       focusId={focusId}
-      signIn={cards.find((card) => card.id === focusId)?.signIn}
       view={layout.panelView}
       pinned={layout.pinned}
       onView={(panelView) => commit({ ...layout, panelView })}

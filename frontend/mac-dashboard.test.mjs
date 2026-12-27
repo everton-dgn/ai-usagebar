@@ -68,7 +68,7 @@ try {
   assert.doesNotMatch(identity, /Uso atual/);
   for (const pinned of [false, true]) {
     const header = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' },
-      React.createElement(MacPanelHeader, { focusId: 'anthropic', pinned, onPin() {}, onOpenSettings() {} })));
+      React.createElement(MacPanelHeader, { cards: [card], focusId: 'anthropic', pinned, onPin() {}, onOpenSettings() {} })));
     assert.equal((header.match(/<button/g) || []).length, 4);
     assert.doesNotMatch(header, /AI Usage|mac-view-switch/);
     assert.match(header, /mac-pin-button/);
@@ -76,7 +76,7 @@ try {
     assert.match(header, /aria-label="Redefinir tamanho do painel"/);
   }
   const overviewHeader = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' },
-    React.createElement(MacPanelHeader, { view: 'list', pinned: true, onView() {}, onPin() {}, onOpenSettings() {} })));
+    React.createElement(MacPanelHeader, { cards: [card], view: 'list', pinned: true, onView() {}, onPin() {}, onOpenSettings() {} })));
   assert.match(overviewHeader, /AI Usage/);
   assert.match(overviewHeader, /aria-label="Lista" aria-pressed="true"/);
   assert.match(overviewHeader, /aria-label="Abas" aria-pressed="false"/);
@@ -386,10 +386,12 @@ try {
     { type: 'text', label: 'HTTP 400', value: 'Refresh token expired' },
   ] };
   const failed = { status: 'error', error: 'HTTP 401: authentication rejected', sections: [] };
+  const waiting = { 'anthropic@work': { waiting: true, error: '' } };
+  const gaveUp = { 'anthropic@work': { waiting: false, error: 'The sign-in took too long.' } };
   // A provider's own panel has the button in its header, not under the meters.
-  const ownPanel = (shown) => React.createElement(React.Fragment, {},
-    React.createElement(MacPanelHeader, { focusId: shown.id, signIn: shown.signIn, onPin() {}, onOpenSettings() {} }),
-    React.createElement(MacDashboard, { cards: [shown], layout: emptyLayout(), nowMs, payload, focusId: shown.id, onOpenCustomize() {} }));
+  const ownPanel = (shown, focusId = shown.id) => React.createElement(React.Fragment, {},
+    React.createElement(MacPanelHeader, { cards: [card, shown], focusId, onPin() {}, onOpenSettings() {} }),
+    React.createElement(MacDashboard, { cards: [card, shown], layout: emptyLayout(), nowMs, payload, focusId, onOpenCustomize() {} }));
   const views = (shown) => [
     ownPanel(shown),
     React.createElement(MacDashboard, { cards: [shown], layout: emptyLayout(), nowMs, payload, onOpenCustomize() {} }),
@@ -402,22 +404,25 @@ try {
       assert.match(html, /Entre de novo para atualizar esta conta\./);
       assert.doesNotMatch(html, /role="(status|alert)"/);
     }
-    for (const html of views(signInCard(entry, { 'anthropic@work': { waiting: true, error: '' } }))) {
+    for (const html of views(signInCard(entry, waiting))) {
       assert.match(html, /<p role="status">Termine o login no navegador\./);
-      assert.match(html, /<button[^>]*>Entrar de novo<\/button>/);
+      assert.equal(html.match(/<button[^>]*>Entrar de novo<\/button>/g)?.length, 1);
     }
-    for (const html of views(signInCard(entry, { 'anthropic@work': { waiting: false, error: 'The sign-in took too long.' } }))) {
+    for (const html of views(signInCard(entry, gaveUp))) {
       assert.match(html, /<p role="alert">O login demorou demais\.<\/p>/);
-      assert.match(html, /<button[^>]*>Entrar de novo<\/button>/);
+      assert.equal(html.match(/<button[^>]*>Entrar de novo<\/button>/g)?.length, 1);
     }
-    for (const html of views(signInCard({ ...entry, sign_in_needed: false }, { 'anthropic@work': { waiting: true, error: '' } }))) {
+    for (const html of views(signInCard({ ...entry, sign_in_needed: false }, waiting))) {
       assert.doesNotMatch(html, /sign-in-again|mac-header-sign-in/);
     }
-    for (const signIns of [undefined, { 'anthropic@work': { waiting: true, error: '' } }]) {
-      const [own] = views(signInCard(entry, signIns));
+    for (const signIns of [undefined, waiting, gaveUp]) {
+      const shown = signInCard(entry, signIns);
+      const [own] = views(shown);
       const button = own.search(/<button[^>]*mac-header-sign-in/);
       assert.ok(button >= 0 && button < own.indexOf('mac-pin-button'));
       assert.equal(own.includes('sign-in-again'), !!signIns, 'the card only says how the sign-in goes');
+      const other = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' }, ownPanel(shown, card.id)));
+      assert.doesNotMatch(other, /Entrar de novo|sign-in-again/, 'another account has the button');
     }
   }
   const fresh = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' },

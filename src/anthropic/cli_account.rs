@@ -808,24 +808,24 @@ pub fn store_sign_in(
         marked(file)?;
     }
 
+    // The slot that got a session back, and what it held before.
+    let mut sent_home = None;
     let held = match (&own_dir, label) {
         (Some(dir), Some(label)) => {
             let held = store.read_named(dir).map_err(storage)?;
             // Another account can have its only session here. It goes home, and
             // what is beside it stays with the directory.
-            if let Some(held) = held.as_deref()
+            if let Some(session) = held.as_deref()
                 && let Some(owner) =
-                    only_login_of_another(Some(held), label, &accounts, active.as_deref(), store)
+                    blob_account_uuid(session).and_then(|id| owner_of(&id, &accounts))
+                && owner.label != label
+                && active.as_deref() != Some(owner.label.as_str())
             {
                 let home = owner.config_dir();
-                // A slot that cannot be read is never written, nor is one that
-                // turns out to hold a login.
-                if store.read_named(&home).map_err(storage)?.is_none() {
-                    let held: Value = serde_json::from_str(held)?;
-                    let session = serde_json::json!({ "claudeAiOauth": held["claudeAiOauth"] });
-                    store
-                        .write_named(&home, &session.to_string())
-                        .map_err(storage)?;
+                let there = store.read_named(&home).map_err(storage)?;
+                if let Some(document) = back_home(session, there.as_deref(), &id) {
+                    store.write_named(&home, &document).map_err(storage)?;
+                    sent_home = Some((home, there));
                 }
             }
             held
@@ -842,7 +842,30 @@ pub fn store_sign_in(
             let mut files = files.iter();
             files.try_for_each(|file| crate::cache::atomic_write(file, &marked(file)?))
         })
-        .map_err(|error| with_rollback(error, put(held.as_deref())))
+        .map_err(|error| {
+            // The other session leaves its own slot only once it is back here.
+            let undone = put(held.as_deref()).and_then(|()| match &sent_home {
+                Some((home, there)) => restore_named(store, home, there.as_deref()),
+                None => Ok(()),
+            });
+            with_rollback(error, undone)
+        })
+}
+
+/// The document of a slot that holds `there`, once the `session` of its own
+/// account is back in it. None while a login is there, unless it is an old one
+/// of the account `id`, which has just signed in again.
+fn back_home(session: &str, there: Option<&str>, id: &str) -> Option<String> {
+    let mut document: Map<String, Value> = match there {
+        Some(there) => serde_json::from_str(there).ok()?,
+        None => Map::new(),
+    };
+    if document.contains_key("claudeAiOauth") && blob_account_uuid(there?).as_deref() != Some(id) {
+        return None;
+    }
+    let mut session: Map<String, Value> = serde_json::from_str(session).ok()?;
+    document.insert("claudeAiOauth".into(), session.remove("claudeAiOauth")?);
+    serde_json::to_string(&document).ok()
 }
 
 /// The document of a new `login` of the account `id`, with what the one `held`
@@ -1031,7 +1054,7 @@ impl CredentialStore for KeychainStore {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
@@ -1052,8 +1075,6 @@ pub(crate) mod tests {
         pub(crate) refuse_delete_named: RefCell<Option<PathBuf>>,
         /// Reading this slot reports an error.
         fail_read_named: RefCell<Option<PathBuf>>,
-        /// Only the first of those reads does.
-        read_recovers: Cell<bool>,
     }
 
     impl CredentialStore for FakeStore {
@@ -1070,9 +1091,6 @@ pub(crate) mod tests {
         }
         fn read_named(&self, config_dir: &Path) -> Result<Option<String>> {
             if self.fail_read_named.borrow().as_deref() == Some(config_dir) {
-                if self.read_recovers.get() {
-                    *self.fail_read_named.borrow_mut() = None;
-                }
                 return Err(AppError::Other("injected read failure".into()));
             }
             Ok(self.named.borrow().get(config_dir).cloned())
@@ -2077,15 +2095,27 @@ pub(crate) mod tests {
         assert_eq!(blob_account_uuid(&sent).as_deref(), Some("uuid-home"));
         assert_eq!(secret(Some(sent)), "only one");
 
-        // Its slot turns out to hold a login once it can be read again.
-        let theirs = blob("uuid-home", "theirs");
-        f.store.write_named(&home, &theirs).unwrap();
-        f.store.write_named(&own, &strays).unwrap();
-        *f.store.fail_read_named.borrow_mut() = Some(home.clone());
-        f.store.read_recovers.set(true);
-        signs_in(&f, Some("work"), "uuid-work").unwrap();
-        assert_eq!(f.store.read_named(&home).unwrap(), Some(theirs));
-        assert_eq!(secret(f.store.read_named(&own).unwrap()), "new");
+        // What its slot holds already decides.
+        let with_mcp = |login: &str| {
+            let mut document: Value = serde_json::from_str(login).unwrap();
+            document["mcpOAuth"] = serde_json::json!({"own": 2});
+            document.to_string()
+        };
+        for (there, after) in [
+            (with_mcp("{}"), "only one"),
+            // Two accounts that signed in to each other's.
+            (with_mcp(&blob("uuid-work", "old")), "only one"),
+            (with_mcp(&blob("uuid-home", "theirs")), "theirs"),
+            (with_mcp(&blob("uuid-personal", "third")), "third"),
+        ] {
+            f.store.write_named(&own, &strays).unwrap();
+            f.store.write_named(&home, &there).unwrap();
+            signs_in(&f, Some("work"), "uuid-work").unwrap();
+            assert_eq!(secret(f.store.read_named(&own).unwrap()), "new");
+            let home = f.store.read_named(&home).unwrap().unwrap();
+            assert!(home.contains(r#""mcpOAuth":{"own":2}"#), "{home}");
+            assert_eq!(secret(Some(home)), after, "{there}");
+        }
 
         // The slots of the others are not this login's to repair.
         f.store.delete_named(&own).unwrap();
@@ -2106,6 +2136,16 @@ pub(crate) mod tests {
         };
         allow(0o500);
         assert!(signs_in(&f, Some("work"), "uuid-work").is_err());
+        // So is the session of another account that went home before it.
+        let home = f.accounts[1].config_dir();
+        *f.store.default.borrow_mut() = None;
+        let old = blob("uuid-work", "old");
+        for there in [None, Some(old.as_str())] {
+            let stray = blob("uuid-personal", "only one");
+            f.store.write_named(&own, &stray).unwrap();
+            restore_named(&f.store, &home, there).unwrap();
+            assert!(signs_in(&f, Some("work"), "uuid-work").is_err());
+        }
         allow(0o700);
         write(&marker_path(&own), "no");
         assert!(signs_in(&f, Some("work"), "uuid-work").is_err());

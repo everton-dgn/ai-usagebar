@@ -89,8 +89,8 @@ qualquer uma.
 
 A espera termina em dez minutos, ou quando o aplicativo é fechado. Clicar de
 novo abre outra página e abandona a anterior. O Codex aceita um login por vez.
-Trocar a conta ativa não interrompe os logins em andamento: o lugar da sessão é
-decidido no fim, com a troca concluída. Durante uma troca, e até a leitura
+Trocar a conta ativa não interrompe os logins em andamento, nem o do cartão
+padrão: o lugar da sessão é decidido no fim, com a troca concluída. Durante uma troca, e até a leitura
 seguinte, o aplicativo não começa outro login daquele provedor: o cartão pede para
 tentar de novo.
 
@@ -116,7 +116,7 @@ rótulo o token pertence é o identificador gravado nele.
 | Situação | O que acontece |
 | --- | --- |
 | A sessão em uso pertence a outra conta cadastrada | A troca guarda essa sessão na conta dona dela, nunca na que o arquivo apontava |
-| Uma sessão salva está na pasta de outra conta | Na próxima troca, ou no próximo login daquela pasta, ela volta para a conta dona, desde que essa conta esteja sem sessão |
+| Uma sessão salva está na pasta de outra conta | Na próxima troca, ou no próximo login daquela pasta, ela volta para a conta dona, desde que essa conta esteja sem sessão. No login, também volta quando o lugar da dona guarda uma sessão antiga da conta que acabou de entrar |
 | A sessão salva de uma conta pertence a outra e não tem para onde ir | O cartão informa que a sessão é de outra conta, com o e-mail dela quando a pasta o tem, e não mostra consumo; a troca para essa conta é recusada |
 | A sessão em uso não informa a conta | A estrela não aparece e a troca é cancelada, sem substituir essa sessão. Uma sessão salva na pasta errada ainda pode voltar para a conta dona |
 | A sessão salva de uma conta não informa a conta | O cartão avisa e não mostra consumo; a troca para essa conta é recusada |

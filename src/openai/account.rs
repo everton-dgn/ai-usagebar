@@ -455,13 +455,14 @@ pub fn store_sign_in(
     let own = read(&own_path)?.and_then(|raw| account_id_of(&raw));
     let known = match label {
         Some(label) => own.or(marker_account_id(find(&config.accounts, label)?)),
-        None => own,
+        // Signing out in a terminal meanwhile does not make the slot anybody's.
+        None => own.or_else(|| identity(find(&config.accounts, in_use?).ok()?)),
     };
     // Nor may an account whose files cannot be read: the login can be its.
     let unread = |account: &&OpenAiAccount| {
-        identity(account).is_none()
-            && (!matches!(read_optional(&marker_path(account)), Ok(None))
-                || read_optional(&account.codex_auth_path).is_err())
+        read_optional(&account.codex_auth_path).is_err()
+            || identity(account).is_none()
+                && !matches!(read_optional(&marker_path(account)), Ok(None))
     };
     if known.is_none()
         && let Some(account) = config.accounts.iter().find(unread)
@@ -1125,6 +1126,15 @@ mod tests {
         allow(0o700);
         let refused = failure(refused.unwrap_err());
         assert_eq!(refused, AccountFailure::StorageUnavailable);
+        // A record can be older than the login that cannot be read.
+        std::fs::write(
+            marker_path(&fx.accounts[0]),
+            r#"{"account_id":"acct-main"}"#,
+        )
+        .unwrap();
+        std::fs::create_dir(&fx.accounts[0].codex_auth_path).unwrap();
+        let refused = failure(store("spare", "acct-free").unwrap_err());
+        assert_eq!(refused, AccountFailure::StorageUnavailable);
     }
 
     #[test]
@@ -1147,6 +1157,13 @@ mod tests {
         store("acct-main", "newer").unwrap();
         assert_eq!(Fixture::refresh_token_at(&fx.default), "newer");
         assert_eq!(Fixture::refresh_token_at(own), "new");
+
+        // Signed out meanwhile, it is still the one of that account.
+        std::fs::rename(&fx.default, fx.default.with_extension("old")).unwrap();
+        let refused = failure(store("acct-free", "new").unwrap_err());
+        assert_eq!(refused, AccountFailure::WrongAccount);
+        store("acct-main", "newest").unwrap();
+        assert_eq!(Fixture::refresh_token_at(&fx.default), "newest");
     }
 
     #[test]

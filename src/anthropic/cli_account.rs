@@ -273,6 +273,33 @@ pub fn active_label(accounts: &[AnthropicAccount]) -> Option<String> {
     resolve_active_label(blob.as_deref(), accounts)
 }
 
+/// The account whose login the default slot shows, `live` being its Keychain
+/// item: Claude Code may keep the login only in the file beside it.
+fn default_account(home_claude_json: &Path, live: Option<&str>) -> Result<Option<String>> {
+    let file = home_claude_json.with_file_name(".claude/.credentials.json");
+    match read_default_with(&file, || Ok(live.map(str::to_owned))) {
+        Ok((login, _)) => {
+            let id = login.claude_ai_oauth.account_uuid;
+            Ok(id.filter(|id| !id.is_empty()))
+        }
+        Err(AppError::Io { path, source }) if source.kind() != std::io::ErrorKind::NotFound => {
+            Err(AppError::Io { path, source })
+        }
+        Err(_) => Ok(live.and_then(blob_account_uuid)),
+    }
+}
+
+/// The managed account whose login the default slot shows.
+pub fn account_in_use(
+    home_claude_json: &Path,
+    accounts: &[AnthropicAccount],
+    store: &dyn CredentialStore,
+) -> Option<String> {
+    let live = store.read_default().ok()?;
+    let id = default_account(home_claude_json, live.as_deref()).ok()??;
+    owner_of(&id, accounts).map(|account| account.label.clone())
+}
+
 /// Set (or clear) the `oauthAccount` marker in a `.claude.json`, preserving
 /// every other key. That document is tens of kilobytes of unrelated CLI state,
 /// so it is merged into, never replaced.
@@ -735,27 +762,23 @@ pub fn store_sign_in(
     let accounts = config.all_accounts();
     let live = store.read_default().map_err(storage)?;
     let live_id = live.as_deref().and_then(blob_account_uuid);
-    let moved =
-        live_id.is_some() && resolve_active_label(live.as_deref(), &accounts).as_deref() != in_use;
+    let label_of = |id: &str| owner_of(id, &accounts).map(|account| account.label.as_str());
+    let in_default = match label {
+        Some(_) => None,
+        None => default_account(home_claude_json, live.as_deref()).map_err(storage)?,
+    };
+    let moved = in_default
+        .as_deref()
+        .is_some_and(|id| label_of(id) != in_use);
     let label = label.or(in_use.filter(|_| moved));
     let account = label.map(|label| config.account(label)).transpose()?;
     let known = match &account {
         Some(account) => account_identity(account),
-        None => {
-            let file = home_claude_json.with_file_name(".claude/.credentials.json");
-            match read_default_with(&file, || Ok(live.clone())) {
-                Ok((login, _)) => login
-                    .claude_ai_oauth
-                    .account_uuid
-                    .filter(|id| !id.is_empty()),
-                Err(AppError::Io { path, source })
-                    if source.kind() != std::io::ErrorKind::NotFound =>
-                {
-                    return Err(storage(AppError::Io { path, source }));
-                }
-                Err(_) => live_id.clone(),
-            }
-        }
+        // Signing out in a terminal meanwhile does not make the slot anybody's.
+        None => in_default.or_else(|| {
+            let mut accounts = accounts.iter();
+            account_identity(accounts.find(|account| Some(account.label.as_str()) == in_use)?)
+        }),
     };
     // A record that cannot be read does not make its account anybody's, and a
     // label without an account must not take the login of that one.
@@ -763,7 +786,8 @@ pub fn store_sign_in(
         let dir = other.config_dir();
         label.is_some_and(|label| other.label == label || known.is_none())
             && recorded_identity(&dir).is_none()
-            && !matches!(read_optional(&identity_path(&dir)), Ok(None))
+            && (!matches!(read_optional(&identity_path(&dir)), Ok(None))
+                || is_unreadable(&marker_path(&dir)))
     });
     if let Some(account) = unread {
         let unread = format!("could not read the identity record of {:?}", account.label);
@@ -828,7 +852,8 @@ pub fn store_sign_in(
                 && let Some(owner) =
                     blob_account_uuid(session).and_then(|id| owner_of(&id, &accounts))
                 && owner.label != label
-                && active.as_deref() != Some(owner.label.as_str())
+                && (active.as_deref() != Some(owner.label.as_str())
+                    || live.as_deref().is_some_and(has_ended))
             {
                 let home = owner.config_dir();
                 let there = store.read_named(&home).map_err(storage)?;
@@ -878,16 +903,21 @@ fn back_home(session: &str, there: Option<&str>, id: &str) -> Option<String> {
         Some(there) => serde_json::from_str(there).ok()?,
         None => Map::new(),
     };
-    if let Some(login) = document.get("claudeAiOauth") {
-        // Signing out can leave a login with nothing in it.
-        let ended = serde_json::from_value(login.clone()).is_ok_and(|it| is_unusable(&it));
-        if !ended && blob_account_uuid(there?).as_deref() != Some(id) {
-            return None;
-        }
+    if document.contains_key("claudeAiOauth")
+        && !has_ended(there?)
+        && blob_account_uuid(there?).as_deref() != Some(id)
+    {
+        return None;
     }
     let mut session: Map<String, Value> = serde_json::from_str(session).ok()?;
     document.insert("claudeAiOauth".into(), session.remove("claudeAiOauth")?);
     serde_json::to_string(&document).ok()
+}
+
+/// Whether the login in `blob` can sign nobody in: signing out can leave one
+/// with nothing in it but the account.
+fn has_ended(blob: &str) -> bool {
+    serde_json::from_str(blob).is_ok_and(|blob: CredentialsFile| is_unusable(&blob.claude_ai_oauth))
 }
 
 /// The document of a new `login` of the account `id`, with what the one `held`
@@ -1025,6 +1055,15 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(AppError::io_at(path, error)),
+    }
+}
+
+/// Whether something is at `path` and what it says cannot be known.
+fn is_unreadable(path: &Path) -> bool {
+    match read_optional(path) {
+        Ok(Some(bytes)) => serde_json::from_slice::<Value>(&bytes).is_err(),
+        Ok(None) => false,
+        Err(_) => true,
     }
 }
 
@@ -1200,6 +1239,13 @@ pub(crate) mod tests {
             accounts,
             store,
         }
+    }
+
+    /// What signing out can leave of a login.
+    fn ended(uuid: &str) -> String {
+        format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"","refreshToken":"","expiresAt":0,"accountUuid":"{uuid}"}}}}"#
+        )
     }
 
     /// A credential as Claude Code stores it: the account it was issued to
@@ -2022,9 +2068,26 @@ pub(crate) mod tests {
         assert_eq!(secret(f.store.read_named(&own).unwrap()), "new");
         assert_eq!(f.store.default.borrow().as_deref(), Some(WORK_SAVED));
 
-        // Nobody else took the slot.
+        // Signed out meanwhile, it is still the one of that account.
         *f.store.default.borrow_mut() = None;
+        let refused = refusal(signs_in("uuid-stranger"));
+        assert_eq!(refused, AccountFailure::WrongAccount);
         signs_in("uuid-personal").unwrap();
+        assert_eq!(secret(f.store.read_default().unwrap()), "new");
+    }
+
+    #[test]
+    fn the_account_in_use_can_have_its_login_in_the_file_only() {
+        let f = fixture();
+        let in_use = || account_in_use(&f.home, &f.accounts, &f.store);
+        assert_eq!(in_use().as_deref(), Some("personal"));
+        *f.store.default.borrow_mut() = Some(ended("uuid-work"));
+        assert_eq!(in_use().as_deref(), Some("work"));
+        let file = f.home.with_file_name(".claude/.credentials.json");
+        write(&file, &blob("uuid-personal", "old"));
+        assert_eq!(in_use().as_deref(), Some("personal"));
+        // What the item still says does not send the login elsewhere.
+        signs_in_since(&f, None, Some("personal"), "uuid-personal").unwrap();
         assert_eq!(secret(f.store.read_default().unwrap()), "new");
     }
 
@@ -2059,11 +2122,17 @@ pub(crate) mod tests {
         let doubled = refusal(signs_in(&f, Some("work"), "uuid-personal"));
         assert_eq!(doubled, AccountFailure::WrongAccount);
         // Nobody can tell that it is not the other's.
-        let record = identity_path(&f.accounts[1].config_dir());
-        write(&record, "no");
-        let refused = refusal(signs_in(&f, Some("work"), "uuid-stranger"));
-        assert_eq!(refused, AccountFailure::StorageUnavailable);
-        std::fs::rename(&record, record.with_extension("old")).unwrap();
+        let other = f.accounts[1].config_dir();
+        for file in [identity_path(&other), marker_path(&other)] {
+            let good = read_optional(&file).unwrap();
+            write(&file, "no");
+            let refused = refusal(signs_in(&f, Some("work"), "uuid-stranger"));
+            assert_eq!(refused, AccountFailure::StorageUnavailable);
+            match good {
+                Some(good) => std::fs::write(&file, good).unwrap(),
+                None => std::fs::rename(&file, file.with_extension("old")).unwrap(),
+            }
+        }
         signs_in(&f, Some("work"), "uuid-stranger").unwrap();
         let identity = account_identity(&f.accounts[0]);
         assert_eq!(identity.as_deref(), Some("uuid-stranger"));
@@ -2170,11 +2239,9 @@ pub(crate) mod tests {
             document["mcpOAuth"] = serde_json::json!({"own": 2});
             document.to_string()
         };
-        let ended = r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0,
-            "accountUuid":"uuid-home"}}"#;
         for (there, after) in [
             (with_mcp("{}"), "only one"),
-            (with_mcp(ended), "only one"),
+            (with_mcp(&ended("uuid-home")), "only one"),
             // Two accounts that signed in to each other's.
             (with_mcp(&blob("uuid-work", "old")), "only one"),
             (with_mcp(&blob("uuid-home", "theirs")), "theirs"),
@@ -2188,6 +2255,13 @@ pub(crate) mod tests {
             assert!(home.contains(r#""mcpOAuth":{"own":2}"#), "{home}");
             assert_eq!(secret(Some(home)), after, "{there}");
         }
+
+        // An account that signed out in the terminals is not in use there.
+        f.store.write_named(&own, &strays).unwrap();
+        f.store.delete_named(&home).unwrap();
+        *f.store.default.borrow_mut() = Some(ended("uuid-home"));
+        signs_in(&f, Some("work"), "uuid-work").unwrap();
+        assert_eq!(secret(f.store.read_named(&home).unwrap()), "only one");
 
         // A slot that takes nothing still has the session that was in it.
         f.store.write_named(&own, &strays).unwrap();

@@ -287,10 +287,11 @@ fn sign_in(
     canceled: &AtomicBool,
 ) -> Result<(), Failure> {
     let label = account.label.as_deref();
+    let home = cli_account::home_claude_json().map_err(|_| Failure::NotStarted)?;
     // Before the shell, which can take longer than a switch.
     let in_use = match label {
         Some(_) => None,
-        None => account_in_use(config, account.provider, &KeychainStore),
+        None => account_in_use(config, account.provider, &home, &KeychainStore),
     };
     let in_use = in_use.as_deref();
     let path = search_path(canceled);
@@ -301,7 +302,6 @@ fn sign_in(
         Provider::ClaudeCli => {
             let cli = find("claude", &path).ok_or(Failure::MissingClaudeCode)?;
             let config_dir = claude_config_dir(config, label).ok_or(Failure::NotStarted)?;
-            let home = cli_account::home_claude_json().map_err(|_| Failure::NotStarted)?;
             let browser = std::env::current_exe().map_err(|_| Failure::NotStarted)?;
             let dir = staging_dir(label).ok_or(Failure::NotStarted)?;
             let place = Staging::new(&dir, &config_dir, &KeychainStore)?;
@@ -337,12 +337,12 @@ fn sign_in(
 fn account_in_use(
     config: &Config,
     provider: Provider,
+    home: &Path,
     store: &dyn CredentialStore,
 ) -> Option<String> {
     match provider {
         Provider::ClaudeCli => {
-            let live = store.read_default().ok()?;
-            cli_account::resolve_active_label(live.as_deref(), &config.anthropic.all_accounts())
+            cli_account::account_in_use(home, &config.anthropic.all_accounts(), store)
         }
         Provider::Codex => {
             let default = config.openai.resolve_auth_path(None).ok()?;
@@ -922,7 +922,7 @@ mod tests {
             r#"{"oauthAccount":{"accountUuid":"uuid-work"}}"#,
         );
         let store = cli_account::tests::FakeStore::default();
-        let in_use = |provider| account_in_use(&config, provider, &store);
+        let in_use = |provider| account_in_use(&config, provider, &at("home/.claude.json"), &store);
         assert_eq!(in_use(Provider::ClaudeCli), None);
         assert_eq!(in_use(Provider::Codex), None);
         let live = r#"{"claudeAiOauth":{"accessToken":"a","accountUuid":"uuid-work"}}"#;

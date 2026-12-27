@@ -226,7 +226,7 @@ pub fn resolve(target: &CredsTarget) -> Result<(CredentialsFile, CredsSource)> {
 /// leftover snapshot whose refresh token has already rotated. File-first
 /// (the #15 table) then 400s "Refresh token expired" while `claude` itself
 /// still works. A locked Keychain is still not "no credentials".
-fn read_default_with(
+pub(super) fn read_default_with(
     path: &Path,
     keychain_read: impl Fn() -> Result<Option<String>>,
 ) -> Result<(CredentialsFile, CredsSource)> {

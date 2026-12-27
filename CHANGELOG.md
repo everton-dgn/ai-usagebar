@@ -12,7 +12,8 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
   barra mostra um triângulo laranja no canto do ícone do provedor, inclusive em
   conta sem leitura salva, que antes sumia. **Entrar de novo**, no painel ou no
   clique direito, abre a página no perfil do Chrome da conta e atualiza os dados
-  quando o login termina.
+  quando o login termina. Se o navegador entrar com outra conta, o cartão mostra o
+  e-mail usado.
 - Opções globais da barra no clique direito do ícone principal: janela, valor,
   cor, só a conta em uso e centralização. Janela, valor e cor escolhidos ali
   valem para todos os provedores e descartam as escolhas individuais.
@@ -52,6 +53,8 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
   casos o macOS precisa confirmar espaço livre antes dos ícones.
 - A faixa central volta a exibir os provedores quando um aplicativo trava
   ao iniciar e o macOS confirma espaço livre antes dos ícones da barra.
+- Quando um aplicativo cria o primeiro ícone na barra, a faixa central volta em
+  cerca de um segundo no macOS 27. Antes podia ficar escondida por quase cinco.
 - A faixa central pisca menos quando um aplicativo demora a responder. Ela fica
   parada enquanto o sistema confirma que a barra está livre ao lado dos ícones.
   Antes, sumia na segunda falha seguida.

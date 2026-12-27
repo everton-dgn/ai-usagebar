@@ -529,7 +529,6 @@ fn host_facts(config: &Config) -> HostFacts {
     facts.accounts = account_facts(config, false);
     let home = crate::anthropic::cli_account::home_claude_json().ok();
     (facts.account_emails, facts.desktop_emails) = account_emails(config, home.as_deref());
-    facts.other_sign_ins = other_sign_ins(config);
     facts
 }
 
@@ -631,9 +630,11 @@ fn account_emails(config: &Config, home: Option<&Path>) -> (Emails, Emails) {
     (emails, desktop)
 }
 
-/// Who last signed in for each Claude Code account that is someone else. Codex
-/// logins are checked before they are saved.
-fn other_sign_ins(config: &Config) -> Emails {
+/// Who last signed in for each Claude Code account, when that is someone else
+/// and the login saved for the account is theirs: an older one can be in its
+/// place. `owner` tells whose that is. Codex logins are checked before they are
+/// saved.
+fn other_sign_ins(config: &Config, owner: impl Fn(&str) -> Option<String>) -> Emails {
     if !config.anthropic.enabled {
         return Emails::new();
     }
@@ -641,10 +642,18 @@ fn other_sign_ins(config: &Config) -> Emails {
     accounts
         .iter()
         .filter_map(|account| {
-            let email = crate::anthropic::cli_account::other_sign_in_email(account)?;
-            Some((format!("anthropic@{}", account.label), email))
+            let (uuid, email) = crate::anthropic::cli_account::other_sign_in(account)?;
+            (owner(&account.label)? == uuid)
+                .then(|| (format!("anthropic@{}", account.label), email))
         })
         .collect()
+}
+
+/// Whose the login is that the entry of the Claude Code account `label` reads.
+fn saved_login_owner(config: &Config, label: &str) -> Option<String> {
+    let (target, _) = config.anthropic.account_target(label).ok()?;
+    let (login, _) = crate::anthropic::creds::resolve(&target).ok()?;
+    login.claude_ai_oauth.account_uuid
 }
 
 /// Give the default login's card the e-mail of the account its credential
@@ -690,13 +699,25 @@ impl AccountReading {
             accounts,
             account_emails,
             desktop_emails,
-            other_sign_ins: other_sign_ins(config),
+            other_sign_ins: other_sign_ins(config, |label| saved_login_owner(config, label)),
             sign_in_ids: sign_in::entry_ids(config),
         }
     }
 
     /// Replace identities and account facts, preserving pending switches/errors.
     fn put(self, f: &mut HostFacts) {
+        // The card of the default login passes to another account with it, and a
+        // sign-in that failed was not this one's.
+        for fact in &self.accounts {
+            let known = f.accounts.iter().find(|old| old.vendor == fact.vendor);
+            let failed = matches!(
+                f.sign_ins.get(&fact.vendor),
+                Some(SignInFact::Failed(_) | SignInFact::WrongAccount(_))
+            );
+            if failed && known.is_some_and(|old| old.active != fact.active) {
+                f.sign_ins.remove(&fact.vendor);
+            }
+        }
         f.account_emails = self.account_emails;
         f.desktop_emails = self.desktop_emails;
         f.other_sign_ins = self.other_sign_ins;
@@ -3581,10 +3602,46 @@ mod tests {
                 std::fs::write(own.join(file), body.to_string()).unwrap();
             }
         }
+        let saved = |owner: &'static str| move |_: &str| Some(owner.to_owned());
         let other = [("anthropic@work".to_owned(), "home@example.test".to_owned())];
-        assert_eq!(other_sign_ins(&config), other.into());
+        assert_eq!(other_sign_ins(&config, saved("home")), other.into());
+        // An older login came back, or none says whose it is.
+        assert!(other_sign_ins(&config, saved("third")).is_empty());
+        assert!(other_sign_ins(&config, |_| None).is_empty());
         config.anthropic.enabled = false;
-        assert!(other_sign_ins(&config).is_empty());
+        assert!(other_sign_ins(&config, saved("home")).is_empty());
+    }
+
+    #[test]
+    fn a_failed_sign_in_stays_with_the_account_it_was_for() {
+        let reading = |active: &str| AccountReading {
+            accounts: vec![AccountSwitchFact {
+                vendor: "openai".into(),
+                active: Some(active.into()),
+                ..Default::default()
+            }],
+            account_emails: Emails::new(),
+            desktop_emails: Emails::new(),
+            other_sign_ins: Emails::new(),
+            sign_in_ids: Default::default(),
+        };
+        let wrong = SignInFact::WrongAccount(None);
+        for (fact, follows) in [
+            (wrong.clone(), false),
+            (SignInFact::Failed("No."), false),
+            (SignInFact::Waiting, true),
+            (SignInFact::Done, true),
+        ] {
+            let mut facts = HostFacts::default();
+            reading("home").put(&mut facts);
+            facts.sign_ins.insert("openai".into(), fact.clone());
+            facts.sign_ins.insert("openai@home".into(), wrong.clone());
+            reading("home").put(&mut facts);
+            assert_eq!(facts.sign_ins.get("openai"), Some(&fact));
+            reading("work").put(&mut facts);
+            assert_eq!(facts.sign_ins.contains_key("openai"), follows, "{fact:?}");
+            assert_eq!(facts.sign_ins.get("openai@home"), Some(&wrong));
+        }
     }
 
     #[test]

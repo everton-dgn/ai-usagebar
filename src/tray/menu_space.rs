@@ -508,10 +508,10 @@ impl AppExtras {
         self.refused || self.failures >= STALLED_AFTER
     }
 
-    /// Some app has a new item. One without any can be it, and need not wait for
-    /// its next turn.
+    /// Some app has a new item. One that answered to have none can be it, and need
+    /// not wait for its next turn.
     fn may_have_one_now(&mut self) {
-        if self.boundary == StatusBoundary::Empty && !self.silent() {
+        if self.boundary == StatusBoundary::Empty {
             self.retry_after = None;
         }
     }
@@ -1358,7 +1358,7 @@ mod tests {
         assert_eq!(scan(Some(4), absent, hung).1, [1, 3]);
         assert_eq!(scan(Some(4), absent, hung), (free(), vec![1, 3]));
         // Neither does one that shrank or stayed, nor no answer at all.
-        for drawn in [Some(3), Some(3), None] {
+        for drawn in [Some(3), Some(3), None, Some(3)] {
             assert_eq!(scan(drawn, item(1100.0), hung), (free(), vec![1]));
         }
         // An app that hangs would only keep the scan waiting.

@@ -45,8 +45,12 @@ espaço. Os que ficam de fora continuam no painel e na dica do ícone principal,
 voltam para a faixa quando couberem. Com o painel aberto sob um provedor, a
 faixa fica como está enquanto couber. Ela se oculta em tela cheia e quando não
 há espaço nem para o primeiro. Também some por um instante quando o ícone
-principal muda de lugar, até medir a barra de novo. Enquanto o macOS não permite
-medir os menus, use o ícone principal do AI Usage. A faixa fica no monitor
+principal muda de lugar, até medir a barra de novo. Quando um aplicativo demora a
+responder, a faixa fica no lugar enquanto o macOS confirma espaço livre ao lado
+dos ícones. Se um ícone novo surgir nesse momento, ela pode cobri-lo por cerca de
+dois segundos. O ícone de um aplicativo que ainda não tinha nenhum na barra pode
+levar até cinco segundos para ser percebido. Enquanto o macOS não permite medir
+os menus, use o ícone principal do AI Usage. A faixa fica no monitor
 principal e acompanha o modo de apresentação do aplicativo em primeiro plano.
 
 ## Atualização e alertas

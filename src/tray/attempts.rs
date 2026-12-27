@@ -14,7 +14,6 @@ pub(crate) fn vendor_of(id: &str) -> &str {
     id.split('@').next().unwrap_or(id)
 }
 
-const CLAUDE: &str = "anthropic";
 const CODEX: &str = "openai";
 
 #[derive(Default)]
@@ -55,7 +54,7 @@ impl Attempts {
 
     /// Give up on the sign-ins of the entries that `which` picks. Their CLIs are
     /// gone when the threads are, unless an earlier call has those.
-    pub(crate) fn give_up(&mut self, which: impl Fn(&str) -> bool) -> Vec<JoinHandle<()>> {
+    fn give_up(&mut self, which: impl Fn(&str) -> bool) -> Vec<JoinHandle<()>> {
         let picked = self.latest.iter_mut().filter(|(id, _)| which(id));
         picked
             .filter_map(|(_, (attempt, thread))| {
@@ -63,13 +62,6 @@ impl Attempts {
                 thread.take()
             })
             .collect()
-    }
-
-    /// Give up on the sign-ins that cannot run beside a switch of `vendor`'s
-    /// account. Claude Code writes the new session where its account was when
-    /// the sign-in began, over the one that the switch puts there.
-    pub(crate) fn give_up_for_switch(&mut self, vendor: &str) -> Vec<JoinHandle<()>> {
-        self.give_up(|id| vendor == CLAUDE && vendor_of(id) == CLAUDE)
     }
 
     /// Forget `attempt`, which ended. `false` when a later one took its place.
@@ -99,7 +91,7 @@ impl Attempts {
     }
 }
 
-pub(crate) fn join(threads: Vec<JoinHandle<()>>) {
+fn join(threads: Vec<JoinHandle<()>>) {
     for thread in threads {
         let _ = thread.join();
     }
@@ -156,35 +148,16 @@ mod tests {
     }
 
     #[test]
-    fn quitting_waits_for_a_sign_in_that_a_switch_waits_for() {
+    fn quitting_waits_for_a_sign_in_that_another_thread_waits_for() {
         let (said, says) = mpsc::channel();
         let mut attempts = Attempts::default();
         attempts.start("anthropic@a", waiting("claude", &said));
         assert_eq!(says.recv_timeout(SOON).unwrap(), "claude begins");
-        let for_the_switch = attempts.give_up_for_switch("anthropic");
-        assert_eq!(for_the_switch.len(), 1);
+        let of_the_other = attempts.give_up(|id| id == "anthropic@a");
+        assert_eq!(of_the_other.len(), 1);
         assert!(!attempts.end_all_within(Duration::ZERO));
         assert!(attempts.end_all_within(SOON));
         assert_eq!(says.try_recv().unwrap(), "claude ends");
-    }
-
-    #[test]
-    fn a_switch_begins_after_the_sign_ins_it_would_undo_are_over() {
-        let (said, says) = mpsc::channel();
-        let mut attempts = Attempts::default();
-        attempts.start("anthropic@a", waiting("claude", &said));
-        assert!(attempts.give_up_for_switch("openai").is_empty());
-        attempts.start("openai@a", waiting("codex", &said));
-        let begun = [(); 2].map(|()| says.recv_timeout(SOON).unwrap());
-        assert!(begun.iter().all(|said| said.ends_with("begins")));
-
-        join(attempts.give_up_for_switch("anthropic"));
-        assert_eq!(says.try_recv().unwrap(), "claude ends");
-        assert!(says.try_recv().is_err(), "the other one goes on");
-        assert!(attempts.give_up(|id| id == "anthropic@a").is_empty());
-
-        assert!(!attempts.end_all_within(Duration::ZERO));
-        assert_eq!(says.recv_timeout(SOON).unwrap(), "codex ends");
     }
 
     #[test]

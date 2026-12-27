@@ -12,8 +12,8 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
   barra mostra um triângulo laranja no canto do ícone do provedor, inclusive em
   conta sem leitura salva, que antes sumia. **Entrar de novo**, no painel ou no
   clique direito, abre a página no perfil do Chrome da conta e atualiza os dados
-  quando o login termina. Se o navegador entrar com outra conta, o cartão mostra o
-  e-mail usado.
+  quando o login termina. Se o navegador entrar com outra conta, a sessão não é
+  gravada, nem na conta em uso nos terminais, e o cartão mostra o e-mail usado.
 - Opções globais da barra no clique direito do ícone principal: janela, valor,
   cor, só a conta em uso e centralização. Janela, valor e cor escolhidos ali
   valem para todos os provedores e descartam as escolhas individuais.

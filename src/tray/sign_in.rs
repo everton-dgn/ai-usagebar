@@ -1,12 +1,13 @@
 //! Signing an account in again.
 //!
-//! The provider's own CLI runs the sign-in and makes the session. This app
-//! only says where the account keeps it and opens the page in the Chrome
-//! profile that the account uses, so it never sees a password.
+//! The provider's own CLI runs the sign-in and makes the session, in a place of
+//! its own. This app opens the page in the Chrome profile that the account
+//! uses, so it never sees a password, and keeps the session only when it is of
+//! that account.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use super::chrome::{self, Profile, Profiles};
 use super::payload::{HostFacts, SignInFact, WRONG_ACCOUNT, offers_sign_in};
 use super::process_group::{GaveUp, POLL, ProcessGroup};
+use crate::anthropic::cli_account::{self, CredentialStore, KeychainStore};
 use crate::anthropic::creds::CredsTarget;
 use crate::config::Config;
 use crate::core::accounts::Provider;
@@ -279,26 +281,19 @@ fn sign_in(
     match account.provider {
         Provider::ClaudeCli => {
             let cli = find("claude", &path).ok_or(Failure::MissingClaudeCode)?;
-            let config_dir = match &account.label {
-                None => None,
-                // Read where the app reads this account right now: the default
-                // slot while it is the one in use.
-                Some(label) => match config.anthropic.account_target(label) {
-                    Ok((CredsTarget::Named { config_dir, .. }, _)) => Some(config_dir),
-                    Ok((CredsTarget::Default(_), _)) => None,
-                    _ => return Err(Failure::NotStarted),
-                },
-            };
+            let label = account.label.as_deref();
+            let config_dir = claude_config_dir(config, label).ok_or(Failure::NotStarted)?;
+            let home = cli_account::home_claude_json().map_err(|_| Failure::NotStarted)?;
             let browser = std::env::current_exe().map_err(|_| Failure::NotStarted)?;
+            let name = label.unwrap_or("default");
+            let place = crate::cache::Cache::for_vendor_account("claude-sign-in", name)
+                .map_err(|_| Failure::NotStarted)?;
+            let place = Staging::new(place.dir(), &config_dir, &KeychainStore)?;
             claude(
-                &cli,
-                &path,
-                config_dir.as_deref(),
-                &browser,
-                profile,
-                canceled,
-                PATIENCE,
-            )
+                &cli, &path, place.dir, &browser, profile, canceled, PATIENCE,
+            )?;
+            cli_account::store_sign_in(&config.anthropic, &home, label, place.dir, place.store)
+                .map_err(|error| not_stored(&error, || place.email()))
         }
         Provider::Codex => {
             let cli = find("codex", &path).ok_or(Failure::MissingCodex)?;
@@ -310,21 +305,81 @@ fn sign_in(
             };
             let login = codex(&cli, &path, open, canceled, PATIENCE)?;
             crate::openai::account::store_sign_in(&config.openai, account.label.as_deref(), &login)
-                .map_err(|error| not_stored(&error, &login))
+                .map_err(|error| not_stored(&error, || crate::openai::account::email_of(&login)))
         }
     }
 }
 
-/// Why the `login` that Codex made was not kept.
-fn not_stored(error: &AppError, login: &[u8]) -> Failure {
+/// Why a new login, made with `email`, was not kept.
+fn not_stored(error: &AppError, email: impl FnOnce() -> Option<String>) -> Failure {
     match error {
         AppError::Account {
             kind: AccountFailure::WrongAccount,
             ..
-        } => Failure::WrongAccount(
-            crate::openai::account::email_of(login).and_then(|email| AccountEmail::parse(&email)),
-        ),
+        } => Failure::WrongAccount(email().and_then(|email| AccountEmail::parse(&email))),
         _ => Failure::NotSaved,
+    }
+}
+
+/// The configuration directory of the Claude Code account `label`: the default
+/// one without a label, and while that account is the one in use.
+fn claude_config_dir(config: &Config, label: Option<&str>) -> Option<PathBuf> {
+    if let Some(label) = label
+        && let (CredsTarget::Named { config_dir, .. }, _) =
+            config.anthropic.account_target(label).ok()?
+    {
+        return Some(config_dir);
+    }
+    let login = crate::anthropic::creds::default_path().ok()?;
+    Some(login.parent()?.to_owned())
+}
+
+/// The configuration directory in which Claude Code signs an account in, so that
+/// a login of the wrong one never replaces the one it was meant for. An account
+/// always gets the same: what a crash leaves behind goes with the next sign-in.
+struct Staging<'a> {
+    dir: &'a Path,
+    store: &'a dyn CredentialStore,
+}
+
+impl<'a> Staging<'a> {
+    /// `config_dir` is the account's own.
+    fn new(
+        dir: &'a Path,
+        config_dir: &Path,
+        store: &'a dyn CredentialStore,
+    ) -> Result<Self, Failure> {
+        let place = Self { dir, store };
+        place.clear().ok_or(Failure::NotStarted)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|_| Failure::NotStarted)?;
+        // The settings can hold the proxy, or the organization to sign in to. A
+        // copy: Claude Code migrates the settings of a directory it never saw.
+        let settings = "settings.json";
+        let _ = std::fs::copy(config_dir.join(settings), dir.join(settings));
+        Ok(place)
+    }
+
+    /// Who signed in.
+    fn email(&self) -> Option<String> {
+        cli_account::account_email_in(&cli_account::marker_path(self.dir))
+    }
+
+    fn clear(&self) -> Option<()> {
+        self.store.delete_named(self.dir).ok()?;
+        match std::fs::remove_dir_all(self.dir) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => None,
+            _ => Some(()),
+        }
+    }
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        let _ = self.clear();
     }
 }
 
@@ -363,7 +418,7 @@ fn open_page(
 fn claude(
     cli: &Path,
     path: &OsStr,
-    config_dir: Option<&Path>,
+    config_dir: &Path,
     browser: &Path,
     profile: Option<&str>,
     canceled: &AtomicBool,
@@ -381,7 +436,7 @@ fn claude(
 fn claude_command(
     cli: &Path,
     path: &OsStr,
-    config_dir: Option<&Path>,
+    config_dir: &Path,
     browser: &Path,
     profile: Option<&str>,
 ) -> Command {
@@ -391,12 +446,11 @@ fn claude_command(
         .env("PATH", path)
         .env("BROWSER", browser)
         .env(BROWSER_PROFILE, profile.unwrap_or_default())
-        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("CLAUDE_CONFIG_DIR", config_dir)
+        // It would send the session to another place.
+        .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    if let Some(dir) = config_dir {
-        command.env("CLAUDE_CONFIG_DIR", dir);
-    }
     command
 }
 
@@ -549,6 +603,7 @@ fn find(name: &str, path: &OsStr) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anthropic::cli_account::tests::FakeStore;
 
     const SOON: Duration = Duration::from_secs(20);
 
@@ -704,45 +759,73 @@ mod tests {
             &format!(
                 "echo \"$*|${{CLAUDE_CONFIG_DIR-none}}|$PATH\" >> '{}'\n\
                  \"$BROWSER\" 'https://claude.test/authorize?a=1&b=2'\n\
-                 [ \"${{CLAUDE_CONFIG_DIR-}}\" != /accounts/refused ]\n",
+                 [ \"$CLAUDE_CONFIG_DIR\" != /refused ]\n",
                 seen.display()
             ),
         );
-        let sign_in = |config_dir: Option<&str>, profile| {
-            let config_dir = config_dir.map(Path::new);
-            let path = system_path();
+        let sign_in = |config_dir: &str, profile| {
+            let (path, config_dir) = (system_path(), Path::new(config_dir));
             claude(&cli, path, config_dir, &browser, profile, &going(), SOON)
         };
-        assert_eq!(sign_in(Some("/accounts/work"), Some("Profile 6")), Ok(()));
-        assert_eq!(sign_in(None, None), Ok(()));
+        assert_eq!(sign_in("/sign-in/work", Some("Profile 6")), Ok(()));
+        assert_eq!(sign_in("/sign-in/default", None), Ok(()));
         assert_eq!(
             std::fs::read_to_string(&seen).unwrap(),
-            "auth login|/accounts/work|/usr/bin:/bin\n\
+            "auth login|/sign-in/work|/usr/bin:/bin\n\
              https://claude.test/authorize?a=1&b=2|Profile 6|1\n\
-             auth login|none|/usr/bin:/bin\n\
+             auth login|/sign-in/default|/usr/bin:/bin\n\
              https://claude.test/authorize?a=1&b=2||1\n"
         );
-        assert_eq!(
-            sign_in(Some("/accounts/refused"), None),
-            Err(Failure::NotFinished)
-        );
+        assert_eq!(sign_in("/refused", None), Err(Failure::NotFinished));
     }
 
     #[test]
-    fn the_default_login_ignores_a_directory_that_this_app_was_started_with() {
-        let given = |config_dir: Option<&str>| {
-            let (cli, browser) = (Path::new("claude"), Path::new("browser"));
-            let config_dir = config_dir.map(Path::new);
-            claude_command(cli, system_path(), config_dir, browser, None)
-                .get_envs()
-                .find(|(name, _)| *name == "CLAUDE_CONFIG_DIR")
-                .map(|(_, value)| value.map(OsStr::to_owned))
-        };
-        assert_eq!(given(None), Some(None), "the variable must be taken out");
+    fn claude_code_keeps_the_session_where_this_app_looks_for_it() {
+        let [cli, browser, place] = ["claude", "browser", "/sign-in/work"].map(Path::new);
+        let command = claude_command(cli, system_path(), place, browser, None);
+        let given: std::collections::HashMap<_, _> = command.get_envs().collect();
         assert_eq!(
-            given(Some("/accounts/work")),
-            Some(Some("/accounts/work".into()))
+            given[OsStr::new("CLAUDE_CONFIG_DIR")],
+            Some(place.as_os_str())
         );
+        // One that this app was started with must be taken out.
+        assert_eq!(given[OsStr::new("CLAUDE_SECURESTORAGE_CONFIG_DIR")], None);
+    }
+
+    #[test]
+    fn a_claude_sign_in_begins_and_ends_with_nothing_in_its_place() {
+        let root = tempfile::tempdir().unwrap();
+        let (own, dir) = (root.path().join("own"), root.path().join("sign-in/work"));
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(own.join("settings.json"), "{}").unwrap();
+        let store = FakeStore::default();
+        let left_behind = || {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".claude.json"), "{}").unwrap();
+            store.write_named(&dir, "a session").unwrap();
+        };
+        left_behind();
+        let place = Staging::new(&dir, &own, &store).unwrap();
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files[0].file_type().unwrap().is_file(), "it is a copy");
+        assert_eq!(files[0].file_name(), "settings.json");
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(store.read_named(&dir).unwrap(), None);
+        assert_eq!(place.email(), None);
+
+        left_behind();
+        let marker = r#"{"oauthAccount":{"emailAddress":"other@example.test"}}"#;
+        std::fs::write(dir.join(".claude.json"), marker).unwrap();
+        assert_eq!(place.email().as_deref(), Some("other@example.test"));
+        drop(place);
+        assert!(!dir.exists());
+        assert_eq!(store.read_named(&dir).unwrap(), None);
+        assert!(own.join("settings.json").exists());
+
+        // An account without settings of its own signs in as well.
+        assert!(Staging::new(&dir, &root.path().join("none"), &store).is_ok());
     }
 
     const CODEX: &str = r#"
@@ -811,27 +894,27 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_login_of_another_account_says_whose_it_is() {
+    fn a_login_of_another_account_says_whose_it_is() {
         use base64::Engine;
         let login = |claims: &str| {
             let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
             json!({"tokens": {"id_token": format!("x.{claims}.x")}}).to_string()
         };
+        let why = |error: &AppError, login: &str| {
+            not_stored(error, || crate::openai::account::email_of(login.as_bytes()))
+        };
         let refused = |kind| AppError::Credentials("x".into()).for_account(kind);
         let wrong = refused(AccountFailure::WrongAccount);
         let named = login(r#"{"email":"other@example.test"}"#);
         assert_eq!(
-            not_stored(&wrong, named.as_bytes()),
+            why(&wrong, &named),
             Failure::WrongAccount(AccountEmail::parse("other@example.test"))
         );
         for unknown in [login("{}"), login(r#"{"email":"<b>@x"}"#), String::new()] {
-            assert_eq!(
-                not_stored(&wrong, unknown.as_bytes()),
-                Failure::WrongAccount(None)
-            );
+            assert_eq!(why(&wrong, &unknown), Failure::WrongAccount(None));
         }
         let unsaved = refused(AccountFailure::StorageUnavailable);
-        assert_eq!(not_stored(&unsaved, named.as_bytes()), Failure::NotSaved);
+        assert_eq!(why(&unsaved, &named), Failure::NotSaved);
     }
 
     #[test]
@@ -848,7 +931,7 @@ mod tests {
             claude(
                 &cli,
                 path,
-                None,
+                Path::new("/none"),
                 Path::new("/none"),
                 None,
                 canceled,

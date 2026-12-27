@@ -40,7 +40,7 @@ use wry::{
 };
 
 use super::assets;
-use super::attempts::{self, Attempt, Attempts};
+use super::attempts::{Attempt, Attempts};
 use super::browse;
 use super::chrome::{Profile, Profiles};
 use super::hotkey::{self, HotkeyBinding};
@@ -632,8 +632,8 @@ fn account_emails(config: &Config, home: Option<&Path>) -> (Emails, Emails) {
 
 /// Who last signed in for each Claude Code account, when that is someone else
 /// and the login saved for the account is theirs: an older one can be in its
-/// place. `owner` tells whose that is. Codex logins are checked before they are
-/// saved.
+/// place. `owner` tells whose that is. This app saves no such login, but one
+/// made in a terminal is the account's all the same.
 fn other_sign_ins(config: &Config, owner: impl Fn(&str) -> Option<String>) -> Emails {
     if !config.anthropic.enabled {
         return Emails::new();
@@ -1846,13 +1846,11 @@ fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
     let facts = state.facts.clone();
     let proxy = state.proxy.clone();
     let worker = state.worker.clone();
-    let given_up = state.sign_ins.give_up_for_switch(vendor);
     let failed_vendor = vendor.to_string();
     let (vendor, label) = (vendor.to_string(), label.to_string());
     let spawned = std::thread::Builder::new()
         .name("ai-usagebar-tray-account-switch".into())
         .spawn(move || {
-            attempts::join(given_up);
             run_account_switch(&facts, &vendor, &label);
             let _ = proxy.send_event(UserEvent::Facts);
             let _ = worker.send(WorkerCmd::Refresh);

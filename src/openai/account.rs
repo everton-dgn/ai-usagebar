@@ -450,6 +450,15 @@ pub fn store_sign_in(
         Some(label) => own.or(marker_account_id(find(&config.accounts, label)?)),
         None => own,
     };
+    // Nor may an account whose record cannot be read: the login can be its.
+    let unread =
+        |account: &&OpenAiAccount| identity(account).is_none() && marker_path(account).exists();
+    if known.is_none()
+        && let Some(account) = config.accounts.iter().find(unread)
+    {
+        let unread = format!("could not read the identity record of {:?}", account.label);
+        return Err(AppError::Other(unread).for_account(AccountFailure::StorageUnavailable));
+    }
     let taken = config.accounts.iter().any(|other| {
         Some(other.label.as_str()) != label && identity(other).as_deref() == Some(id.as_str())
     });
@@ -1060,6 +1069,27 @@ mod tests {
             assert_eq!(failure(error), AccountFailure::StorageUnavailable);
             assert_eq!(std::fs::read(file).unwrap(), before, "{label:?}");
         }
+    }
+
+    #[test]
+    fn an_account_whose_record_cannot_be_read_is_not_anybodys() {
+        let fx = Fixture::new();
+        fx.adopt_main();
+        let mut config = config(&fx);
+        config.accounts.push(OpenAiAccount {
+            label: "spare".into(),
+            codex_auth_path: fx.dir.path().join("spare/auth.json"),
+        });
+        std::fs::write(marker_path(&fx.accounts[0]), "no").unwrap();
+        let store = |label, id| store_sign_in(&config, Some(label), auth(id, "new").as_bytes());
+        // For `spare`, the login can be of the account that nobody can name.
+        for label in ["main", "spare"] {
+            let refused = store(label, "acct-free").unwrap_err();
+            assert_eq!(failure(refused), AccountFailure::StorageUnavailable);
+        }
+        assert!(!fx.accounts[0].codex_auth_path.exists());
+        // It says nothing of an account that is known.
+        store("work", "acct-work").unwrap();
     }
 
     #[test]

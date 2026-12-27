@@ -43,7 +43,7 @@ pub(crate) const VENDOR_SECRET_ENV_VARS: &[&str] = &[
     "OLLAMA_API_KEY",
 ];
 
-/// Env var names a `[[custom]]` provider reads its token from. They are not
+/// Env var names that the config gives to a provider or account. They are not
 /// known until the config is parsed, so they cannot sit in the static list
 /// above, but they are exactly as secret as `DEEPSEEK_API_KEY` and must be
 /// scrubbed from every subprocess the same way.
@@ -52,7 +52,7 @@ fn registered_secret_env_vars() -> &'static Mutex<BTreeSet<&'static str>> {
     REGISTERED.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
-/// Extra env var names (custom providers' `api_key_env`) that must be
+/// Extra env var names (each `api_key_env` of the config) that must be
 /// scrubbed from every child process. Additive and idempotent; names that are
 /// not valid env var names, or already in [`VENDOR_SECRET_ENV_VARS`], are
 /// ignored.

@@ -1868,10 +1868,10 @@ impl Config {
                 config.expand_paths();
                 config.validate()?;
                 config.protect_inline_secrets(path)?;
-                // A custom provider's token variable is as secret as any
-                // built-in one; subprocesses (`gh`, `grok`, `claude`) must
+                // A variable that the config names is as secret as any
+                // built-in one; subprocesses (`gh`, `codex`, `claude`) must
                 // not inherit it.
-                crate::vendor::register_secret_env_vars(&config.custom_secret_env_vars());
+                crate::vendor::register_secret_env_vars(&config.secret_env_vars());
                 Ok(config)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -1931,11 +1931,16 @@ impl Config {
         .any(|key| key.is_some_and(|key| !key.is_empty()))
     }
 
-    fn custom_secret_env_vars(&self) -> Vec<String> {
-        self.custom
+    fn secret_env_vars(&self) -> Vec<String> {
+        let accounts = self.openrouter.accounts.iter();
+        VendorId::all()
             .iter()
-            .filter(|c| !c.api_key_env.is_empty())
-            .map(|c| c.api_key_env.clone())
+            .map(|id| self.api_key_env_for(*id))
+            .chain([self.openai.admin_key_env.as_str()])
+            .chain(accounts.filter_map(|account| account.api_key_env.as_deref()))
+            .chain(self.custom.iter().map(|custom| custom.api_key_env.as_str()))
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
             .collect()
     }
 
@@ -4510,6 +4515,29 @@ url = "https://example.test/u"
             crate::vendor::vendor_secret_env_vars_to_remove(&[]).contains(&var),
             "a custom provider's env var must be scrubbed from subprocesses"
         );
+    }
+
+    #[test]
+    fn loading_a_config_registers_the_variables_it_names_for_scrubbing() {
+        let file = write_toml(
+            r#"
+            [openai]
+            admin_key_env = "AI_USAGEBAR_SCRUB_TEST_ADMIN"
+
+            [zai]
+            api_key_env = "AI_USAGEBAR_SCRUB_TEST_ZAI"
+
+            [[openrouter.accounts]]
+            label = "work"
+            api_key_env = "AI_USAGEBAR_SCRUB_TEST_WORK"
+            "#,
+        );
+        Config::load_from(file.path()).unwrap();
+        let scrubbed = crate::vendor::vendor_secret_env_vars_to_remove(&[]);
+        for name in ["ADMIN", "ZAI", "WORK"] {
+            let name = format!("AI_USAGEBAR_SCRUB_TEST_{name}");
+            assert!(scrubbed.contains(&name.as_str()), "{name}");
+        }
     }
 
     /// `VendorId::config_section` is what every by-name config writer uses;

@@ -386,13 +386,18 @@ try {
     { type: 'text', label: 'HTTP 400', value: 'Refresh token expired' },
   ] };
   const failed = { status: 'error', error: 'HTTP 401: authentication rejected', sections: [] };
+  // A provider's own panel has the button in its header, not under the meters.
+  const ownPanel = (shown) => React.createElement(React.Fragment, {},
+    React.createElement(MacPanelHeader, { focusId: shown.id, signIn: shown.signIn, onPin() {}, onOpenSettings() {} }),
+    React.createElement(MacDashboard, { cards: [shown], layout: emptyLayout(), nowMs, payload, focusId: shown.id, onOpenCustomize() {} }));
   const views = (shown) => [
-    React.createElement(MacDashboard, { cards: [shown], layout: emptyLayout(), nowMs, payload, focusId: shown.id, onOpenCustomize() {} }),
+    ownPanel(shown),
+    React.createElement(MacDashboard, { cards: [shown], layout: emptyLayout(), nowMs, payload, onOpenCustomize() {} }),
     React.createElement(TooltipProvider, {}, React.createElement(ProviderSection, { card: shown, layout: emptyLayout(), nowMs, payload })),
   ].map((view) => renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' }, view)));
   for (const entry of [ended, failed]) {
     for (const html of views(signInCard(entry))) {
-      assert.match(html, /<button[^>]*>Entrar de novo<\/button>/);
+      assert.equal(html.match(/<button[^>]*>Entrar de novo<\/button>/g)?.length, 1);
       assert.match(html, /Sessão expirada/);
       assert.match(html, /Entre de novo para atualizar esta conta\./);
       assert.doesNotMatch(html, /role="(status|alert)"/);
@@ -406,7 +411,13 @@ try {
       assert.match(html, /<button[^>]*>Entrar de novo<\/button>/);
     }
     for (const html of views(signInCard({ ...entry, sign_in_needed: false }, { 'anthropic@work': { waiting: true, error: '' } }))) {
-      assert.doesNotMatch(html, /sign-in-again/);
+      assert.doesNotMatch(html, /sign-in-again|mac-header-sign-in/);
+    }
+    for (const signIns of [undefined, { 'anthropic@work': { waiting: true, error: '' } }]) {
+      const [own] = views(signInCard(entry, signIns));
+      const button = own.search(/<button[^>]*mac-header-sign-in/);
+      assert.ok(button >= 0 && button < own.indexOf('mac-pin-button'));
+      assert.equal(own.includes('sign-in-again'), !!signIns, 'the card only says how the sign-in goes');
     }
   }
   const fresh = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' },

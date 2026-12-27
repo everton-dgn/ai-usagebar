@@ -50,7 +50,8 @@ quando não há outra para mostrar.
 
 Há dois caminhos para o login, e os dois abrem a página no navegador:
 
-- no painel, o botão **Entrar de novo** do cartão;
+- no painel, o botão **Entrar de novo**: no topo quando o painel mostra só a conta,
+  e no cartão dela quando mostra todas;
 - na barra, o clique direito no item da conta, que mostra o nome do perfil do
   Chrome e permite escolher outro em **Entrar em outro perfil**.
 

@@ -1873,14 +1873,17 @@ fn main() {
     wait_for_read("the bar is probed once more", probing);
     let release = read_again(release);
     let release = read_again(release);
-    let (probing, hanging) = menu_space::delay_one_probe();
-    answer.send(()).unwrap();
-    wait_for_read("the bar is probed next to the other item", probing);
     assert!(panel.isVisible(), "the first missing answer took the strip");
-    let release = read_again(release);
-    assert!(!panel.isVisible(), "another gap was seen free");
-    hanging.send(()).unwrap();
+    let (parked, next) = menu_space::delay_one_read();
+    answer.send(()).unwrap();
+    // No tick in between: the look must not get too old to count.
+    std::thread::sleep(std::time::Duration::from_millis(30));
     release.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    ticked();
+    assert!(!panel.isVisible(), "another gap was seen free");
+    wait_for_read("the bar is read once more", parked);
+    next.send(()).unwrap();
     rest(&mut items);
     menu_space::GAP_CLEAR.set(false);
     // For a few milliseconds after a move, the others still report the place

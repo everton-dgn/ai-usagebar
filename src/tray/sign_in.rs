@@ -193,6 +193,18 @@ fn entry_ids_with(
         .collect()
 }
 
+/// The files that hold the Codex logins, as [`AppError`] shows them.
+pub(crate) fn login_files(config: &Config) -> std::collections::BTreeSet<String> {
+    let named = config.openai.accounts.iter();
+    let named = named.map(|account| account.codex_auth_path.clone());
+    let default = config.openai.resolve_auth_path(None).ok();
+    default
+        .into_iter()
+        .chain(named)
+        .map(|file| crate::display::sanitize_untrusted_path(&file))
+        .collect()
+}
+
 /// Chrome's profiles, and the one that the account of the entry `id` signs in
 /// with, for a menu about to open. None when the disk takes too long: signing
 /// in reads them again.
@@ -278,6 +290,8 @@ fn sign_in(
     if canceled.load(Ordering::Relaxed) {
         return Err(Failure::Canceled);
     }
+    let whose = managed_label(config, account, &KeychainStore);
+    let whose = whose.as_deref();
     match account.provider {
         Provider::ClaudeCli => {
             let cli = find("claude", &path).ok_or(Failure::MissingClaudeCode)?;
@@ -290,7 +304,7 @@ fn sign_in(
             claude(
                 &cli, &path, place.dir, &browser, profile, canceled, PATIENCE,
             )?;
-            cli_account::store_sign_in(&config.anthropic, &home, label, place.dir, place.store)
+            cli_account::store_sign_in(&config.anthropic, &home, whose, place.dir, place.store)
                 .map_err(|error| not_stored(&error, || place.email()))
         }
         Provider::Codex => {
@@ -302,8 +316,30 @@ fn sign_in(
                 open_page(page, profile, canceled, BROWSER_PATIENCE, deadline)
             };
             let login = codex(&cli, &path, open, canceled, PATIENCE)?;
-            crate::openai::account::store_sign_in(&config.openai, account.label.as_deref(), &login)
+            crate::openai::account::store_sign_in(&config.openai, whose, &login)
                 .map_err(|error| not_stored(&error, || crate::openai::account::email_of(&login)))
+        }
+    }
+}
+
+/// The label of `account`, also for the card of the default login while that is
+/// a managed account's: a switch may move it before the person is done.
+fn managed_label(
+    config: &Config,
+    account: &Account,
+    store: &dyn CredentialStore,
+) -> Option<String> {
+    if account.label.is_some() {
+        return account.label.clone();
+    }
+    match account.provider {
+        Provider::ClaudeCli => {
+            let live = store.read_default().ok()?;
+            cli_account::resolve_active_label(live.as_deref(), &config.anthropic.all_accounts())
+        }
+        Provider::Codex => {
+            let default = config.openai.resolve_auth_path(None).ok()?;
+            crate::openai::account::resolve_active_label(&default, &config.openai.accounts)
         }
     }
 }
@@ -335,9 +371,13 @@ fn claude_config_dir(config: &Config, label: Option<&str>) -> Option<PathBuf> {
 /// Where the account `label` signs in, or the default login without one. Named
 /// as in the report: no label can take the place of the default login.
 fn staging_dir(label: Option<&str>) -> Option<PathBuf> {
-    let name = label.map_or_else(|| "anthropic".into(), |label| format!("anthropic@{label}"));
+    let name = staging_name(label);
     let place = crate::cache::Cache::for_vendor_account("claude-sign-in", &name).ok()?;
     Some(place.dir().to_owned())
+}
+
+fn staging_name(label: Option<&str>) -> String {
+    label.map_or_else(|| "anthropic".into(), |label| format!("anthropic@{label}"))
 }
 
 /// The configuration directory in which Claude Code signs an account in, so that
@@ -845,9 +885,59 @@ mod tests {
 
     #[test]
     fn no_label_signs_in_where_the_default_login_does() {
-        let dirs = [None, Some("default"), Some("anthropic")].map(|it| staging_dir(it).unwrap());
-        assert!(dirs[0] != dirs[1] && dirs[0] != dirs[2] && dirs[1] != dirs[2]);
-        assert!(dirs.iter().all(|dir| dir.parent() == dirs[0].parent()));
+        let names = [None, Some("default"), Some("anthropic")].map(staging_name);
+        assert!(names[0] != names[1] && names[0] != names[2] && names[1] != names[2]);
+    }
+
+    #[test]
+    fn the_card_of_the_default_login_signs_in_the_account_it_shows() {
+        use crate::config::{AnthropicAccount, OpenAiAccount};
+        let root = tempfile::tempdir().unwrap();
+        let at = |file: &str| root.path().join(file);
+        let write = |file: &str, text: &str| {
+            let file = at(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        let mut config = Config::default();
+        config.anthropic.accounts_dir = None;
+        config.anthropic.accounts = vec![AnthropicAccount {
+            label: "work".into(),
+            credentials_path: at("claude/.credentials.json"),
+        }];
+        config.openai.codex_auth_path = Some(at("codex/auth.json"));
+        config.openai.accounts = vec![OpenAiAccount {
+            label: "home".into(),
+            codex_auth_path: at("codex/home.json"),
+        }];
+        write(
+            "claude/.claude.json",
+            r#"{"oauthAccount":{"accountUuid":"uuid-work"}}"#,
+        );
+        let store = cli_account::tests::FakeStore::default();
+        let label = |provider, label: Option<&str>| {
+            let account = Account {
+                provider,
+                label: label.map(str::to_owned),
+                profile_file: at("profile"),
+            };
+            managed_label(&config, &account, &store)
+        };
+        assert_eq!(label(Provider::ClaudeCli, None), None);
+        assert_eq!(label(Provider::Codex, None), None);
+        let live = r#"{"claudeAiOauth":{"accessToken":"a","accountUuid":"uuid-work"}}"#;
+        store.write_default(live).unwrap();
+        assert_eq!(label(Provider::ClaudeCli, None).as_deref(), Some("work"));
+        write(
+            "codex/auth.json",
+            r#"{"tokens":{"account_id":"acct-home"}}"#,
+        );
+        let marker = crate::openai::account::marker_path(&config.openai.accounts[0]);
+        std::fs::write(marker, r#"{"account_id":"acct-home"}"#).unwrap();
+        assert_eq!(label(Provider::Codex, None).as_deref(), Some("home"));
+        let gone = label(Provider::ClaudeCli, Some("gone"));
+        assert_eq!(gone.as_deref(), Some("gone"));
+        assert!(login_files(&config).contains(at("codex/home.json").to_str().unwrap()));
     }
 
     const CODEX: &str = r#"

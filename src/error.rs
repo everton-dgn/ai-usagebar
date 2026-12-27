@@ -167,12 +167,6 @@ impl AppError {
     }
 }
 
-/// Whether an HTTP `status` says that the server cannot answer right now. A new
-/// sign-in does not change that.
-pub fn is_outage(status: u16) -> bool {
-    matches!(status, 408 | 429) || status >= 500
-}
-
 /// Map a reqwest error into the right variant. Connection-class failures
 /// become `Transport` (transient); the rest become generic `Http`/`Other`.
 impl From<reqwest::Error> for AppError {

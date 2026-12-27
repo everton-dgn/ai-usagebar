@@ -684,6 +684,7 @@ struct AccountReading {
     desktop_emails: Emails,
     other_sign_ins: Emails,
     sign_in_ids: std::collections::BTreeSet<String>,
+    login_files: std::collections::BTreeSet<String>,
 }
 
 impl AccountReading {
@@ -704,6 +705,7 @@ impl AccountReading {
             desktop_emails,
             other_sign_ins,
             sign_in_ids: sign_in::entry_ids(config),
+            login_files: sign_in::login_files(config),
         }
     }
 
@@ -714,6 +716,7 @@ impl AccountReading {
         f.desktop_emails = self.desktop_emails;
         f.other_sign_ins = self.other_sign_ins;
         f.sign_in_ids = self.sign_in_ids;
+        f.login_files = self.login_files;
         f.accounts = self
             .accounts
             .into_iter()
@@ -3579,11 +3582,13 @@ mod tests {
             desktop_emails: desktop.clone(),
             other_sign_ins: one("anthropic@work", "other@example.test"),
             sign_in_ids: ["anthropic".into()].into(),
+            login_files: ["/codex/work.json".into()].into(),
         }
         .put(&mut facts);
         assert_eq!(facts.other_sign_ins["anthropic@work"], "other@example.test");
         assert_eq!((facts.account_emails, facts.desktop_emails), (cli, desktop));
         assert!(facts.sign_in_ids.contains("anthropic"));
+        assert!(facts.login_files.contains("/codex/work.json"));
         let [fact] = &facts.accounts[..] else {
             panic!("one vendor");
         };
@@ -3638,6 +3643,7 @@ mod tests {
             desktop_emails: Emails::new(),
             other_sign_ins: Emails::new(),
             sign_in_ids: Default::default(),
+            login_files: Default::default(),
         };
         let wrong = SignInFact::WrongAccount(None);
         // Two accounts can share an e-mail, and one that is not kept has no label.

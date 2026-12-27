@@ -415,6 +415,8 @@ try {
     for (const html of views(signInCard({ ...entry, sign_in_needed: false }, waiting))) {
       assert.doesNotMatch(html, /sign-in-again|mac-header-sign-in/);
     }
+    // The host would not find an account by an id that was cut.
+    assert.equal(signInCard({ ...entry, id: `anthropic@${'w'.repeat(200)}` }).signIn, null);
     for (const signIns of [undefined, waiting, gaveUp]) {
       const shown = signInCard(entry, signIns);
       const [own] = views(shown);

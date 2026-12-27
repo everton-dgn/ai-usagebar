@@ -259,8 +259,9 @@ function normalizeEntry(raw) {
     // How to sign this provider in, from VendorId::sign_in_hint on the host.
     // Deliberately not a table in this file; see signInHint.
     signIn: clean(raw.sign_in, 200),
-    // The host decides it: only a new sign-in helps, and it can start one.
-    signInNeeded: raw.sign_in_needed === true,
+    // The host decides it: only a new sign-in helps, and it can start one. It
+    // takes nothing but the whole id.
+    signInNeeded: raw.sign_in_needed === true && id === raw.id,
     sections,
   };
 }

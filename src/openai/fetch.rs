@@ -126,8 +126,6 @@ pub async fn fetch_snapshot_routed(
                 let (note, original) = if crate::anthropic::oauth::ends_the_session(status, &body) {
                     // The popover reads the note under a cached reading.
                     (format!("{NEW_SIGN_IN} ({body})"), refused())
-                } else if crate::error::is_outage(status) {
-                    (body, unreachable())
                 } else {
                     (body.clone(), AppError::Http { status, body })
                 };

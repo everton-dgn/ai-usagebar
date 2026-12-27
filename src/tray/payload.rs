@@ -42,6 +42,8 @@ pub struct HostFacts {
     pub turns: std::collections::BTreeMap<String, u64>,
     /// The report entries that the host can sign in again.
     pub sign_in_ids: std::collections::BTreeSet<String>,
+    /// The files that hold the Codex logins, as an error names them.
+    pub login_files: std::collections::BTreeSet<String>,
     /// The sign-ins asked for, by report entry. One that ended well leaves with
     /// the entry's next report.
     pub sign_ins: std::collections::BTreeMap<String, SignInFact>,
@@ -143,6 +145,7 @@ impl Default for HostFacts {
             other_sign_ins: Default::default(),
             turns: Default::default(),
             sign_in_ids: Default::default(),
+            login_files: Default::default(),
             sign_ins: Default::default(),
         }
     }
@@ -255,12 +258,13 @@ pub(crate) fn attach_host_facts(entry: &mut Value, facts: &HostFacts) {
     // A sign-in to Claude Code does nothing for the Desktop app's login.
     let id = entry["id"].as_str().filter(|_| entry["desktop"] != true);
     if let Some(id) = id.filter(|id| facts.sign_in_ids.contains(*id))
-        && session_ended(entry)
+        && session_ended(entry, &facts.login_files)
     {
         let turns = facts.turns(id);
         entry["sign_in_needed"] = json!(true);
         entry["account_turns"] = json!(turns);
-        if entry["error"].as_str().is_some_and(lacks_login) {
+        let signed_out = |error| lacks_login(error, &facts.login_files);
+        if entry["error"].as_str().is_some_and(signed_out) {
             entry["signed_out"] = json!(true);
         }
     }
@@ -310,7 +314,7 @@ pub(crate) fn holds_another_account(entry: &Value) -> bool {
 
 /// Whether an entry, or the note under its cached reading, asks for a sign-in.
 /// An outage or a rate limit does not, whatever else its page says.
-fn session_ended(entry: &Value) -> bool {
+fn session_ended(entry: &Value, login_files: &std::collections::BTreeSet<String>) -> bool {
     let sections = entry["sections"].as_array().into_iter().flatten();
     let notes = sections
         .filter(|section| section["type"] == "text")
@@ -319,7 +323,7 @@ fn session_ended(entry: &Value) -> bool {
         .map(|(label, value)| format!("{label}: {value}"));
     let error = entry["error"].as_str().map(str::to_owned);
     error.into_iter().chain(notes).any(|text| {
-        let no_login = lacks_login(&text);
+        let no_login = lacks_login(&text, login_files);
         let text = text.to_ascii_lowercase();
         let passing = [
             "http 408",
@@ -335,9 +339,12 @@ fn session_ended(entry: &Value) -> bool {
 
 /// Whether `error` says that there is no login at all, rather than one that
 /// ended: that provider may not be in use.
-fn lacks_login(error: &str) -> bool {
+fn lacks_login(error: &str, login_files: &std::collections::BTreeSet<String>) -> bool {
+    let missing = |file: &String| error.contains(&format!("io error at {file}: No such file"));
+    let configured = login_files.iter().any(missing);
     let error = error.to_ascii_lowercase();
-    error.contains("no saved claude code login")
+    configured
+        || error.contains("no saved claude code login")
         || (error.contains("no such file")
             && ["auth.json", ".credentials.json"]
                 .iter()
@@ -999,6 +1006,11 @@ mod tests {
                         asks,
                         "{vendor} {status} {answer}, {cached:?}: {entry}"
                     );
+                    // With nothing else to show, the card says what happened.
+                    if !asks && cached == Cached::Nothing {
+                        let error = entry["error"].as_str().unwrap();
+                        assert!(error.contains(&format!("HTTP {status}")), "{entry}");
+                    }
                 }
             }
         }
@@ -1032,12 +1044,17 @@ mod tests {
             let mut entry = json!({"id": "openai", "status": "error", "error": error});
             let mut host = facts("1", false);
             host.sign_in_ids.insert("openai".into());
+            host.login_files.insert("/codex/work.json".into());
             attach_host_facts(&mut entry, &host);
             assert_eq!(entry["sign_in_needed"], true, "{error}");
             entry["signed_out"] == true
         };
         let missing = "io error at /Users/x/.codex/auth.json: No such file or directory";
         assert!(signed_out(missing));
+        // The configuration may name the file of a login anything.
+        assert!(signed_out(
+            "io error at /codex/work.json: No such file or directory (os error 2)"
+        ));
         assert!(signed_out(crate::anthropic::creds::NO_SAVED_LOGIN_MESSAGE));
         assert!(!signed_out(
             "openai: token refresh failed; sign in to Codex again"

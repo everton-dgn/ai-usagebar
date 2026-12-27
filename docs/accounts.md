@@ -79,7 +79,7 @@ outra conta, nada é gravado: o cartão avisa e mostra o e-mail com que o login 
 feito, quando o provedor o informa. O próximo clique pergunta o perfil, se o
 aplicativo puder listar mais de um.
 
-No Claude Code, essa pasta é `~/Library/Caches/ai-usagebar/claude-sign-in/<conta>`,
+No Claude Code, essa pasta é `~/Library/Caches/ai-usagebar/claude-sign-in/anthropic@<conta>`,
 com uma cópia do `settings.json` da conta e um item próprio no Chaves. O aplicativo
 apaga os dois quando o login termina e, se for interrompido antes disso, no próximo
 login da conta. A sessão aceita vai para o lugar em que o aplicativo lê a conta, sem
@@ -104,7 +104,7 @@ identificador de conta que o Claude Code grava junto do token
 (`claudeAiOauth.accountUuid`). O arquivo `~/.claude.json` não decide isso: toda
 sessão aberta do Claude Code regrava esse arquivo, e ele já apontou uma conta
 enquanto os terminais usavam outra. O aplicativo só escreve nele depois de uma
-troca.
+troca ou de um login da conta em uso.
 
 Cada conta cadastrada guarda, na própria pasta, o registro
 `.ai-usagebar-identity.json` com a conta a que o rótulo pertence. O registro é
@@ -116,7 +116,7 @@ rótulo o token pertence é o identificador gravado nele.
 | Situação | O que acontece |
 | --- | --- |
 | A sessão em uso pertence a outra conta cadastrada | A troca guarda essa sessão na conta dona dela, nunca na que o arquivo apontava |
-| Uma sessão salva está na pasta de outra conta | Na próxima troca ela volta para a conta dona, desde que essa conta esteja sem sessão |
+| Uma sessão salva está na pasta de outra conta | Na próxima troca, ou no próximo login daquela pasta, ela volta para a conta dona, desde que essa conta esteja sem sessão |
 | A sessão salva de uma conta pertence a outra e não tem para onde ir | O cartão informa que a sessão é de outra conta, com o e-mail dela quando a pasta o tem, e não mostra consumo; a troca para essa conta é recusada |
 | A sessão em uso não informa a conta | A estrela não aparece e a troca é cancelada, sem substituir essa sessão. Uma sessão salva na pasta errada ainda pode voltar para a conta dona |
 | A sessão salva de uma conta não informa a conta | O cartão avisa e não mostra consumo; a troca para essa conta é recusada |

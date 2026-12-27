@@ -285,10 +285,8 @@ fn sign_in(
             let config_dir = claude_config_dir(config, label).ok_or(Failure::NotStarted)?;
             let home = cli_account::home_claude_json().map_err(|_| Failure::NotStarted)?;
             let browser = std::env::current_exe().map_err(|_| Failure::NotStarted)?;
-            let name = label.unwrap_or("default");
-            let place = crate::cache::Cache::for_vendor_account("claude-sign-in", name)
-                .map_err(|_| Failure::NotStarted)?;
-            let place = Staging::new(place.dir(), &config_dir, &KeychainStore)?;
+            let dir = staging_dir(label).ok_or(Failure::NotStarted)?;
+            let place = Staging::new(&dir, &config_dir, &KeychainStore)?;
             claude(
                 &cli, &path, place.dir, &browser, profile, canceled, PATIENCE,
             )?;
@@ -334,6 +332,14 @@ fn claude_config_dir(config: &Config, label: Option<&str>) -> Option<PathBuf> {
     Some(login.parent()?.to_owned())
 }
 
+/// Where the account `label` signs in, or the default login without one. Named
+/// as in the report: no label can take the place of the default login.
+fn staging_dir(label: Option<&str>) -> Option<PathBuf> {
+    let name = label.map_or_else(|| "anthropic".into(), |label| format!("anthropic@{label}"));
+    let place = crate::cache::Cache::for_vendor_account("claude-sign-in", &name).ok()?;
+    Some(place.dir().to_owned())
+}
+
 /// The configuration directory in which Claude Code signs an account in, so that
 /// a login of the wrong one never replaces the one it was meant for. An account
 /// always gets the same: what a crash leaves behind goes with the next sign-in.
@@ -369,11 +375,13 @@ impl<'a> Staging<'a> {
     }
 
     fn clear(&self) -> Option<()> {
-        self.store.delete_named(self.dir).ok()?;
-        match std::fs::remove_dir_all(self.dir) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => None,
-            _ => Some(()),
-        }
+        // Either goes even when the other cannot.
+        let forgotten = self.store.delete_named(self.dir).is_ok();
+        let removed = match std::fs::remove_dir_all(self.dir) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        (forgotten && removed).then_some(())
     }
 }
 
@@ -826,6 +834,20 @@ mod tests {
 
         // An account without settings of its own signs in as well.
         assert!(Staging::new(&dir, &root.path().join("none"), &store).is_ok());
+
+        // What cannot be cleared could pass for the new session.
+        left_behind();
+        *store.refuse_delete_named.borrow_mut() = Some(dir.clone());
+        let begun = Staging::new(&dir, &own, &store).map(|_| ());
+        assert_eq!(begun, Err(Failure::NotStarted));
+        assert!(!dir.exists(), "the files go all the same");
+    }
+
+    #[test]
+    fn no_label_signs_in_where_the_default_login_does() {
+        let dirs = [None, Some("default"), Some("anthropic")].map(|it| staging_dir(it).unwrap());
+        assert!(dirs[0] != dirs[1] && dirs[0] != dirs[2] && dirs[1] != dirs[2]);
+        assert!(dirs.iter().all(|dir| dir.parent() == dirs[0].parent()));
     }
 
     const CODEX: &str = r#"

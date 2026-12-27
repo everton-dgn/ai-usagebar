@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
-use super::creds::{CredentialsFile, CredsTarget, is_unusable};
+use super::creds::{CredentialsFile, CredsTarget};
 use crate::cache::{LockGuard, acquire_lock};
 use crate::config::{AnthropicAccount, AnthropicConfig};
 use crate::error::{AccountFailure, AppError, Result};
@@ -496,12 +496,14 @@ pub fn switch_cli_account(
     // WHY: saving the outgoing login overwrites its named slot. A login of
     // another account still there, which the repair above could not move, is
     // the only copy unless its owner holds one of its own.
-    if let (Some(outgoing), Some(held)) = (outgoing_account, original_outgoing_named.as_deref())
-        && let Some(owner) = blob_account_uuid(held)
-            .as_deref()
-            .and_then(|uuid| owner_of(uuid, accounts))
-        && owner.label != outgoing.label
-        && !matches!(store.read_named(&owner.config_dir()), Ok(Some(_)))
+    if let Some(outgoing) = outgoing_account
+        && let Some(owner) = only_login_of_another(
+            original_outgoing_named.as_deref(),
+            &outgoing.label,
+            accounts,
+            active.as_deref(),
+            store,
+        )
     {
         return Err(AppError::Credentials(format!(
             "the slot of {:?} holds a login of {:?} that could not be moved to its own slot; \
@@ -712,7 +714,7 @@ pub fn store_sign_in(
         .ok_or_else(incomplete)?;
     // Only a login that this app can read back may replace one.
     let readable: CredentialsFile = serde_json::from_str(&login).map_err(|_| incomplete())?;
-    if is_unusable(&readable.claude_ai_oauth) {
+    if readable.claude_ai_oauth.access_token.trim().is_empty() {
         return Err(incomplete());
     }
     // Nothing else signs in there, so its marker is as good as the credential.
@@ -723,21 +725,39 @@ pub fn store_sign_in(
             AppError::Credentials("the new Claude Code login names no account".into())
                 .for_account(AccountFailure::UnidentifiedLogin)
         })?;
+    let marker = marker
+        .filter(|marker| uuid_of(marker) == Some(id.as_str()))
+        .unwrap_or_else(|| serde_json::json!({ "accountUuid": id }));
 
     let _locks = lock_for_mutation(home_claude_json)
         .map_err(|error| error.for_account(AccountFailure::LockUnavailable))?;
     let accounts = config.all_accounts();
+    let account = label.map(|label| config.account(label)).transpose()?;
     let live = store.read_default().map_err(storage)?;
-    let known = match label {
-        Some(label) => account_identity(&config.account(label)?),
-        None => live.as_deref().and_then(blob_account_uuid),
+    let live_id = live.as_deref().and_then(blob_account_uuid);
+    let known = match &account {
+        Some(account) => {
+            let dir = account.config_dir();
+            // A record that cannot be read does not make the account anybody's.
+            if recorded_identity(&dir).is_none() && identity_path(&dir).exists() {
+                let unread = format!("could not read the identity record of {label:?}");
+                return Err(storage(AppError::Other(unread)));
+            }
+            account_identity(account)
+        }
+        None if live.is_none() => {
+            let file = home_claude_json.with_file_name(".claude/.credentials.json");
+            let login = read_optional(&file).map_err(storage)?;
+            login.and_then(|login| blob_account_uuid(std::str::from_utf8(&login).ok()?))
+        }
+        None => live_id.clone(),
     };
     let is_managed = |id: &str| {
         let mut others = accounts.iter();
         others.any(|account| account_identity(account).as_deref() == Some(id))
     };
-    let allowed = match known {
-        Some(known) => known == id,
+    let allowed = match &known {
+        Some(known) => *known == id,
         // A label that is no account yet must not become a second one of another.
         None => label.is_none() || !is_managed(&id),
     };
@@ -748,7 +768,11 @@ pub fn store_sign_in(
         );
     }
 
-    let active = resolve_active_label(live.as_deref(), &accounts);
+    let active = match (label, &known) {
+        // This login makes the label the account that is in use already.
+        (Some(label), None) if live_id.as_deref() == Some(id.as_str()) => Some(label.to_owned()),
+        _ => resolve_active_label(live.as_deref(), &accounts),
+    };
     let own_dir = match label {
         Some(label) => match config.account_target_with(label, active.as_deref())? {
             (CredsTarget::Named { config_dir, .. }, _) => Some(config_dir),
@@ -756,33 +780,74 @@ pub fn store_sign_in(
         },
         None => None,
     };
-    let (held, claude_json) = match &own_dir {
-        Some(dir) => (store.read_named(dir).map_err(storage)?, marker_path(dir)),
-        None => (live, home_claude_json.to_path_buf()),
+    let held = match (&own_dir, label) {
+        (Some(dir), Some(label)) => {
+            rehome_misfiled(&accounts, store, active.as_deref());
+            let held = store.read_named(dir).map_err(storage)?;
+            let live_owner = active.as_deref();
+            if let Some(owner) =
+                only_login_of_another(held.as_deref(), label, &accounts, live_owner, store)
+            {
+                return Err(storage(AppError::Credentials(format!(
+                    "the slot of {label:?} holds the only login of {:?}",
+                    owner.label
+                ))));
+            }
+            held
+        }
+        _ => live,
     };
-    let login = with_what_else_is_held(&login, held.as_deref())?;
-    match &own_dir {
-        Some(dir) => store.write_named(dir, &login),
-        None => store.write_default(&login),
+
+    let own_marker = account.map(|account| marker_path(&account.config_dir()));
+    let home = own_dir.is_none().then(|| home_claude_json.to_path_buf());
+    let files: Vec<_> = own_marker.into_iter().chain(home).collect();
+    let marked = |file: &Path| {
+        let existing = read_optional(file)?;
+        merge_oauth_account(existing.as_deref().unwrap_or_default(), Some(&marker))
+    };
+    // A file that cannot be read fails before any write.
+    for file in &files {
+        marked(file)?;
     }
-    .map_err(storage)?;
-    let Some(marker) = marker else {
-        return Ok(());
+    let put = |login: Option<&str>| match &own_dir {
+        Some(dir) => restore_named(store, dir, login),
+        None => restore_default(store, login),
     };
-    let existing = read_optional(&claude_json)?;
-    let merged = merge_oauth_account(existing.as_deref().unwrap_or_default(), Some(&marker))?;
-    crate::cache::atomic_write(&claude_json, &merged)
+    let login = new_document(&login, &id, held.as_deref())?;
+    put(Some(&login))
+        .and_then(|()| {
+            let mut files = files.iter();
+            files.try_for_each(|file| crate::cache::atomic_write(file, &marked(file)?))
+        })
+        .map_err(|error| with_rollback(error, put(held.as_deref())))
 }
 
-/// The document of a new `login`, with what the one `held` until now keeps
-/// beside its session, such as the sign-ins of MCP servers.
-fn with_what_else_is_held(login: &str, held: Option<&str>) -> Result<String> {
+/// The document of a new `login` of the account `id`, with what the one `held`
+/// until now keeps beside its session, such as the sign-ins of MCP servers.
+fn new_document(login: &str, id: &str, held: Option<&str>) -> Result<String> {
     let mut document: Map<String, Value> = serde_json::from_str(login)?;
+    document["claudeAiOauth"]["accountUuid"] = id.into();
     let held: Map<String, Value> = held
         .and_then(|held| serde_json::from_str(held).ok())
         .unwrap_or_default();
     document.extend(held.into_iter().filter(|(key, _)| key != "claudeAiOauth"));
     Ok(serde_json::to_string(&document)?)
+}
+
+/// The account whose only login is `held`, the one in the slot of the account
+/// `holder`: it has none of its own, or nobody can tell, and is not in use.
+fn only_login_of_another<'a>(
+    held: Option<&str>,
+    holder: &str,
+    accounts: &'a [AnthropicAccount],
+    live_owner: Option<&str>,
+    store: &dyn CredentialStore,
+) -> Option<&'a AnthropicAccount> {
+    let owner = owner_of(&blob_account_uuid(held?)?, accounts)?;
+    let elsewhere = owner.label == holder
+        || live_owner == Some(owner.label.as_str())
+        || matches!(store.read_named(&owner.config_dir()), Ok(Some(_)));
+    (!elsewhere).then_some(owner)
 }
 
 #[derive(Clone, Copy)]
@@ -961,7 +1026,7 @@ pub(crate) mod tests {
         /// Deleting this slot removes the item and still reports an error.
         fail_delete_named: RefCell<Option<PathBuf>>,
         /// Deleting this slot reports an error and removes nothing.
-        refuse_delete_named: RefCell<Option<PathBuf>>,
+        pub(crate) refuse_delete_named: RefCell<Option<PathBuf>>,
         /// Reading this slot reports an error.
         fail_read_named: RefCell<Option<PathBuf>>,
     }
@@ -1907,6 +1972,91 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_label_that_becomes_the_account_in_use_shares_its_login() {
+        let f = fixture();
+        let own = f.accounts[0].config_dir();
+        std::fs::remove_file(marker_path(&own)).unwrap();
+        f.store.delete_named(&own).unwrap();
+        *f.store.default.borrow_mut() = Some(blob("uuid-stranger", "old"));
+        signs_in(&f, Some("work"), "uuid-stranger").unwrap();
+        let live = f.store.read_default().unwrap();
+        assert_eq!(
+            resolve_active_label(live.as_deref(), &f.accounts).as_deref(),
+            Some("work")
+        );
+        assert_eq!(secret(live), "new");
+        assert_eq!(f.store.read_named(&own).unwrap(), None);
+    }
+
+    #[test]
+    fn the_default_login_can_be_known_from_its_file_only() {
+        let f = fixture();
+        *f.store.default.borrow_mut() = None;
+        let file = f.home.with_file_name(".claude/.credentials.json");
+        write(&file, &blob("uuid-personal", "old"));
+        let refused = refusal(signs_in(&f, None, "uuid-stranger"));
+        assert_eq!(refused, AccountFailure::WrongAccount);
+        signs_in(&f, None, "uuid-personal").unwrap();
+        assert_eq!(secret(f.store.read_default().unwrap()), "new");
+    }
+
+    #[test]
+    fn a_new_login_sends_the_one_of_another_account_home_first() {
+        let mut f = fixture();
+        let accounts = f.home.parent().unwrap().with_file_name("accounts");
+        f.accounts.push(AnthropicAccount {
+            label: "home".into(),
+            credentials_path: accounts.join("home/.credentials.json"),
+        });
+        let [own, home] = [0, 2].map(|at| f.accounts[at].config_dir());
+        write(&marker_path(&home), &marker("uuid-home", "me@home.test"));
+        let strays = blob("uuid-home", "only one");
+        f.store.write_named(&own, &strays).unwrap();
+
+        *f.store.fail_read_named.borrow_mut() = Some(home.clone());
+        let refused = refusal(signs_in(&f, Some("work"), "uuid-work"));
+        assert_eq!(refused, AccountFailure::StorageUnavailable);
+
+        *f.store.fail_read_named.borrow_mut() = None;
+        signs_in(&f, Some("work"), "uuid-work").unwrap();
+        assert_eq!(secret(f.store.read_named(&own).unwrap()), "new");
+        assert_eq!(f.store.read_named(&home).unwrap(), Some(strays));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_login_whose_identity_cannot_be_written_is_taken_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        let own = f.accounts[0].config_dir();
+        let allow = |mode| {
+            std::fs::set_permissions(&own, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        assert!(signs_in(&f, Some("work"), "uuid-work").is_err());
+        allow(0o700);
+        write(&marker_path(&own), "no");
+        assert!(signs_in(&f, Some("work"), "uuid-work").is_err());
+    }
+
+    #[test]
+    fn a_login_without_a_marker_still_says_whose_the_label_is() {
+        let f = fixture();
+        std::fs::remove_file(marker_path(&f.accounts[0].config_dir())).unwrap();
+        let made_in = f.home.with_file_name("sign-in");
+        let login = blob("uuid-stranger", "new");
+        f.store.write_named(&made_in, &login).unwrap();
+        let config = AnthropicConfig {
+            accounts: f.accounts.clone(),
+            accounts_dir: None,
+            ..Default::default()
+        };
+        store_sign_in(&config, &f.home, Some("work"), &made_in, &f.store).unwrap();
+        let identity = account_identity(&f.accounts[0]);
+        assert_eq!(identity.as_deref(), Some("uuid-stranger"));
+    }
+
+    #[test]
     fn a_login_that_cannot_be_told_or_read_replaces_nothing() {
         let f = fixture();
         let made_in = f.home.with_file_name("sign-in");
@@ -1922,7 +2072,7 @@ pub(crate) mod tests {
             }
             store_sign_in(&config, &f.home, Some("work"), &made_in, &f.store)
         };
-        let empty = r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}"#;
+        let empty = r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":9}}"#;
         for login in [None, Some("{}"), Some("no"), Some(empty)] {
             assert_eq!(refusal(store(login)), AccountFailure::MissingLogin);
         }
@@ -1937,10 +2087,19 @@ pub(crate) mod tests {
             f.store.read_named(&own).unwrap().as_deref(),
             Some(WORK_SAVED)
         );
-        // An older Claude Code names the account beside the login only.
+        // An older Claude Code names the account beside the login only. The app
+        // reads no login that does not name it.
         write(&made_in.join(CLAUDE_JSON), &marker("uuid-work", "x@x.test"));
         store(Some(nameless)).unwrap();
-        assert_eq!(secret(f.store.read_named(&own).unwrap()), "new");
+        let kept = f.store.read_named(&own).unwrap().unwrap();
+        assert_eq!(blob_account_uuid(&kept).as_deref(), Some("uuid-work"));
+        assert_eq!(secret(Some(kept)), "new");
+
+        // A record that cannot be read is not the lack of one.
+        write(&identity_path(&own), "no");
+        let unread = refusal(store(Some(&blob("uuid-work", "newer"))));
+        assert_eq!(unread, AccountFailure::StorageUnavailable);
+        std::fs::remove_file(identity_path(&own)).unwrap();
 
         *f.store.fail_read_named.borrow_mut() = Some(own);
         let unread = refusal(store(Some(&blob("uuid-work", "newer"))));

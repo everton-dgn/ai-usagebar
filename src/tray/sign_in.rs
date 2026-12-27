@@ -286,16 +286,20 @@ fn sign_in(
     profile: Option<&str>,
     canceled: &AtomicBool,
 ) -> Result<(), Failure> {
+    let label = account.label.as_deref();
+    // Before the shell, which can take longer than a switch.
+    let in_use = match label {
+        Some(_) => None,
+        None => account_in_use(config, account.provider, &KeychainStore),
+    };
+    let in_use = in_use.as_deref();
     let path = search_path(canceled);
     if canceled.load(Ordering::Relaxed) {
         return Err(Failure::Canceled);
     }
-    let whose = managed_label(config, account, &KeychainStore);
-    let whose = whose.as_deref();
     match account.provider {
         Provider::ClaudeCli => {
             let cli = find("claude", &path).ok_or(Failure::MissingClaudeCode)?;
-            let label = account.label.as_deref();
             let config_dir = claude_config_dir(config, label).ok_or(Failure::NotStarted)?;
             let home = cli_account::home_claude_json().map_err(|_| Failure::NotStarted)?;
             let browser = std::env::current_exe().map_err(|_| Failure::NotStarted)?;
@@ -304,8 +308,15 @@ fn sign_in(
             claude(
                 &cli, &path, place.dir, &browser, profile, canceled, PATIENCE,
             )?;
-            cli_account::store_sign_in(&config.anthropic, &home, whose, place.dir, place.store)
-                .map_err(|error| not_stored(&error, || place.email()))
+            cli_account::store_sign_in(
+                &config.anthropic,
+                &home,
+                label,
+                in_use,
+                place.dir,
+                place.store,
+            )
+            .map_err(|error| not_stored(&error, || place.email()))
         }
         Provider::Codex => {
             let cli = find("codex", &path).ok_or(Failure::MissingCodex)?;
@@ -316,23 +327,19 @@ fn sign_in(
                 open_page(page, profile, canceled, BROWSER_PATIENCE, deadline)
             };
             let login = codex(&cli, &path, open, canceled, PATIENCE)?;
-            crate::openai::account::store_sign_in(&config.openai, whose, &login)
+            crate::openai::account::store_sign_in(&config.openai, label, in_use, &login)
                 .map_err(|error| not_stored(&error, || crate::openai::account::email_of(&login)))
         }
     }
 }
 
-/// The label of `account`, also for the card of the default login while that is
-/// a managed account's: a switch may move it before the person is done.
-fn managed_label(
+/// The managed account that the default login of `provider` belongs to.
+fn account_in_use(
     config: &Config,
-    account: &Account,
+    provider: Provider,
     store: &dyn CredentialStore,
 ) -> Option<String> {
-    if account.label.is_some() {
-        return account.label.clone();
-    }
-    match account.provider {
+    match provider {
         Provider::ClaudeCli => {
             let live = store.read_default().ok()?;
             cli_account::resolve_active_label(live.as_deref(), &config.anthropic.all_accounts())
@@ -890,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn the_card_of_the_default_login_signs_in_the_account_it_shows() {
+    fn the_account_in_use_is_the_one_of_the_default_login() {
         use crate::config::{AnthropicAccount, OpenAiAccount};
         let root = tempfile::tempdir().unwrap();
         let at = |file: &str| root.path().join(file);
@@ -915,28 +922,19 @@ mod tests {
             r#"{"oauthAccount":{"accountUuid":"uuid-work"}}"#,
         );
         let store = cli_account::tests::FakeStore::default();
-        let label = |provider, label: Option<&str>| {
-            let account = Account {
-                provider,
-                label: label.map(str::to_owned),
-                profile_file: at("profile"),
-            };
-            managed_label(&config, &account, &store)
-        };
-        assert_eq!(label(Provider::ClaudeCli, None), None);
-        assert_eq!(label(Provider::Codex, None), None);
+        let in_use = |provider| account_in_use(&config, provider, &store);
+        assert_eq!(in_use(Provider::ClaudeCli), None);
+        assert_eq!(in_use(Provider::Codex), None);
         let live = r#"{"claudeAiOauth":{"accessToken":"a","accountUuid":"uuid-work"}}"#;
         store.write_default(live).unwrap();
-        assert_eq!(label(Provider::ClaudeCli, None).as_deref(), Some("work"));
+        assert_eq!(in_use(Provider::ClaudeCli).as_deref(), Some("work"));
         write(
             "codex/auth.json",
             r#"{"tokens":{"account_id":"acct-home"}}"#,
         );
         let marker = crate::openai::account::marker_path(&config.openai.accounts[0]);
         std::fs::write(marker, r#"{"account_id":"acct-home"}"#).unwrap();
-        assert_eq!(label(Provider::Codex, None).as_deref(), Some("home"));
-        let gone = label(Provider::ClaudeCli, Some("gone"));
-        assert_eq!(gone.as_deref(), Some("gone"));
+        assert_eq!(in_use(Provider::Codex).as_deref(), Some("home"));
         assert!(login_files(&config).contains(at("codex/home.json").to_str().unwrap()));
     }
 

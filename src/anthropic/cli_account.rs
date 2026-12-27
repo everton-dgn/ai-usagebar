@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
-use super::creds::{CredentialsFile, CredsTarget, read_default_with};
+use super::creds::{CredentialsFile, CredsTarget, is_unusable, read_default_with};
 use crate::cache::{LockGuard, acquire_lock};
 use crate::config::{AnthropicAccount, AnthropicConfig};
 use crate::error::{AccountFailure, AppError, Result};
@@ -691,7 +691,8 @@ pub fn adopt_current(
 
 /// Store the login that Claude Code has just made in `made_in`, a configuration
 /// directory of its own, where this app reads the account `label`, or in the
-/// default slot without one.
+/// default slot without one. That one is for the account `in_use` when the
+/// sign-in began, and goes to the account's own slot if a switch took it there.
 ///
 /// The browser decides which account signs in, so a login of another account
 /// is refused before anything is written. The slot is looked up under the
@@ -700,6 +701,7 @@ pub fn store_sign_in(
     config: &AnthropicConfig,
     home_claude_json: &Path,
     label: Option<&str>,
+    in_use: Option<&str>,
     made_in: &Path,
     store: &dyn CredentialStore,
 ) -> Result<()> {
@@ -731,19 +733,14 @@ pub fn store_sign_in(
     let _locks = lock_for_mutation(home_claude_json)
         .map_err(|error| error.for_account(AccountFailure::LockUnavailable))?;
     let accounts = config.all_accounts();
-    let account = label.map(|label| config.account(label)).transpose()?;
     let live = store.read_default().map_err(storage)?;
     let live_id = live.as_deref().and_then(blob_account_uuid);
+    let moved =
+        live_id.is_some() && resolve_active_label(live.as_deref(), &accounts).as_deref() != in_use;
+    let label = label.or(in_use.filter(|_| moved));
+    let account = label.map(|label| config.account(label)).transpose()?;
     let known = match &account {
-        Some(account) => {
-            let dir = account.config_dir();
-            // A record that cannot be read does not make the account anybody's.
-            if recorded_identity(&dir).is_none() && identity_path(&dir).exists() {
-                let unread = format!("could not read the identity record of {label:?}");
-                return Err(storage(AppError::Other(unread)));
-            }
-            account_identity(account)
-        }
+        Some(account) => account_identity(account),
         None => {
             let file = home_claude_json.with_file_name(".claude/.credentials.json");
             match read_default_with(&file, || Ok(live.clone())) {
@@ -760,6 +757,18 @@ pub fn store_sign_in(
             }
         }
     };
+    // A record that cannot be read does not make its account anybody's, and a
+    // label without an account must not take the login of that one.
+    let unread = accounts.iter().find(|other| {
+        let dir = other.config_dir();
+        label.is_some_and(|label| other.label == label || known.is_none())
+            && recorded_identity(&dir).is_none()
+            && !matches!(read_optional(&identity_path(&dir)), Ok(None))
+    });
+    if let Some(account) = unread {
+        let unread = format!("could not read the identity record of {:?}", account.label);
+        return Err(storage(AppError::Other(unread)));
+    }
     let is_managed = |id: &str| {
         let mut others = accounts.iter();
         others.any(|account| account_identity(account).as_deref() == Some(id))
@@ -843,8 +852,17 @@ pub fn store_sign_in(
             files.try_for_each(|file| crate::cache::atomic_write(file, &marked(file)?))
         })
         .map_err(|error| {
+            let now = match &own_dir {
+                Some(dir) => store.read_named(dir),
+                None => store.read_default(),
+            };
+            // A slot that refused the login has nothing to take back.
+            let back = match now {
+                Ok(now) if now == held => Ok(()),
+                _ => put(held.as_deref()),
+            };
             // The other session leaves its own slot only once it is back here.
-            let undone = put(held.as_deref()).and_then(|()| match &sent_home {
+            let undone = back.and_then(|()| match &sent_home {
                 Some((home, there)) => restore_named(store, home, there.as_deref()),
                 None => Ok(()),
             });
@@ -853,15 +871,19 @@ pub fn store_sign_in(
 }
 
 /// The document of a slot that holds `there`, once the `session` of its own
-/// account is back in it. None while a login is there, unless it is an old one
-/// of the account `id`, which has just signed in again.
+/// account is back in it. None while a login is there, unless nobody can use it
+/// or it is an old one of the account `id`, which has just signed in again.
 fn back_home(session: &str, there: Option<&str>, id: &str) -> Option<String> {
     let mut document: Map<String, Value> = match there {
         Some(there) => serde_json::from_str(there).ok()?,
         None => Map::new(),
     };
-    if document.contains_key("claudeAiOauth") && blob_account_uuid(there?).as_deref() != Some(id) {
-        return None;
+    if let Some(login) = document.get("claudeAiOauth") {
+        // Signing out can leave a login with nothing in it.
+        let ended = serde_json::from_value(login.clone()).is_ok_and(|it| is_unusable(&it));
+        if !ended && blob_account_uuid(there?).as_deref() != Some(id) {
+            return None;
+        }
     }
     let mut session: Map<String, Value> = serde_json::from_str(session).ok()?;
     document.insert("claudeAiOauth".into(), session.remove("claudeAiOauth")?);
@@ -1075,6 +1097,8 @@ pub(crate) mod tests {
         pub(crate) refuse_delete_named: RefCell<Option<PathBuf>>,
         /// Reading this slot reports an error.
         fail_read_named: RefCell<Option<PathBuf>>,
+        /// Writing to this slot reports an error and changes nothing.
+        refuse_write_named: RefCell<Option<PathBuf>>,
     }
 
     impl CredentialStore for FakeStore {
@@ -1096,6 +1120,9 @@ pub(crate) mod tests {
             Ok(self.named.borrow().get(config_dir).cloned())
         }
         fn write_named(&self, config_dir: &Path, blob: &str) -> Result<()> {
+            if self.refuse_write_named.borrow().as_deref() == Some(config_dir) {
+                return Err(AppError::Other("injected write refusal".into()));
+            }
             self.named
                 .borrow_mut()
                 .insert(config_dir.to_path_buf(), blob.to_string());
@@ -1905,6 +1932,16 @@ pub(crate) mod tests {
     /// Sign in as `uuid`, for the account `label` or the default login. What
     /// the slots held is still there when the login is refused.
     fn signs_in(f: &Fixture, label: Option<&str>, uuid: &str) -> Result<()> {
+        signs_in_since(f, label, None, uuid)
+    }
+
+    /// The same, begun while the account `in_use` was so.
+    fn signs_in_since(
+        f: &Fixture,
+        label: Option<&str>,
+        in_use: Option<&str>,
+        uuid: &str,
+    ) -> Result<()> {
         let made_in = f.home.with_file_name("sign-in");
         let email = format!("{uuid}@new.test");
         write(&made_in.join(CLAUDE_JSON), &marker(uuid, &email));
@@ -1922,7 +1959,7 @@ pub(crate) mod tests {
             (default.clone(), named.clone(), files)
         };
         let before = slots();
-        let stored = store_sign_in(&config, &f.home, label, &made_in, &f.store);
+        let stored = store_sign_in(&config, &f.home, label, in_use, &made_in, &f.store);
         if stored.is_err() {
             assert_eq!(slots(), before, "a refused login changes nothing");
         }
@@ -1966,6 +2003,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_login_for_the_default_slot_follows_its_account_through_a_switch() {
+        let f = fixture();
+        let own = f.accounts[1].config_dir();
+        let signs_in = |uuid| signs_in_since(&f, None, Some("personal"), uuid);
+        // The login beside the account is not the one that ended.
+        signs_in("uuid-personal").unwrap();
+        assert_eq!(secret(f.store.read_default().unwrap()), "new");
+        let beside = f.store.read_named(&own).unwrap();
+        assert_eq!(beside.as_deref(), Some(PERSONAL_STALE));
+
+        *f.store.default.borrow_mut() = Some(PERSONAL_LIVE.into());
+        let opts = CliSwitchOpts::default();
+        switch_cli_account(&f.home, &f.accounts, "work", opts, &f.store).unwrap();
+        let refused = refusal(signs_in("uuid-work"));
+        assert_eq!(refused, AccountFailure::WrongAccount);
+        signs_in("uuid-personal").unwrap();
+        assert_eq!(secret(f.store.read_named(&own).unwrap()), "new");
+        assert_eq!(f.store.default.borrow().as_deref(), Some(WORK_SAVED));
+
+        // Nobody else took the slot.
+        *f.store.default.borrow_mut() = None;
+        signs_in("uuid-personal").unwrap();
+        assert_eq!(secret(f.store.read_default().unwrap()), "new");
+    }
+
+    #[test]
     fn a_login_of_another_account_is_refused_before_it_is_kept() {
         let f = fixture();
         for (label, uuid) in [
@@ -1995,6 +2058,12 @@ pub(crate) mod tests {
         std::fs::remove_file(marker_path(&f.accounts[0].config_dir())).unwrap();
         let doubled = refusal(signs_in(&f, Some("work"), "uuid-personal"));
         assert_eq!(doubled, AccountFailure::WrongAccount);
+        // Nobody can tell that it is not the other's.
+        let record = identity_path(&f.accounts[1].config_dir());
+        write(&record, "no");
+        let refused = refusal(signs_in(&f, Some("work"), "uuid-stranger"));
+        assert_eq!(refused, AccountFailure::StorageUnavailable);
+        std::fs::rename(&record, record.with_extension("old")).unwrap();
         signs_in(&f, Some("work"), "uuid-stranger").unwrap();
         let identity = account_identity(&f.accounts[0]);
         assert_eq!(identity.as_deref(), Some("uuid-stranger"));
@@ -2101,8 +2170,11 @@ pub(crate) mod tests {
             document["mcpOAuth"] = serde_json::json!({"own": 2});
             document.to_string()
         };
+        let ended = r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0,
+            "accountUuid":"uuid-home"}}"#;
         for (there, after) in [
             (with_mcp("{}"), "only one"),
+            (with_mcp(ended), "only one"),
             // Two accounts that signed in to each other's.
             (with_mcp(&blob("uuid-work", "old")), "only one"),
             (with_mcp(&blob("uuid-home", "theirs")), "theirs"),
@@ -2116,6 +2188,14 @@ pub(crate) mod tests {
             assert!(home.contains(r#""mcpOAuth":{"own":2}"#), "{home}");
             assert_eq!(secret(Some(home)), after, "{there}");
         }
+
+        // A slot that takes nothing still has the session that was in it.
+        f.store.write_named(&own, &strays).unwrap();
+        f.store.delete_named(&home).unwrap();
+        *f.store.refuse_write_named.borrow_mut() = Some(own.clone());
+        let refused = signs_in(&f, Some("work"), "uuid-work");
+        assert!(matches!(refused, Err(AppError::Other(_))), "{refused:?}");
+        *f.store.refuse_write_named.borrow_mut() = None;
 
         // The slots of the others are not this login's to repair.
         f.store.delete_named(&own).unwrap();
@@ -2183,7 +2263,7 @@ pub(crate) mod tests {
             accounts_dir: None,
             ..Default::default()
         };
-        let store = || store_sign_in(&config, &f.home, Some("work"), &made_in, &f.store);
+        let store = || store_sign_in(&config, &f.home, Some("work"), None, &made_in, &f.store);
         store().unwrap();
         let identity = account_identity(&f.accounts[0]);
         assert_eq!(identity.as_deref(), Some("uuid-stranger"));
@@ -2213,7 +2293,7 @@ pub(crate) mod tests {
                 Some(login) => f.store.write_named(&made_in, login).unwrap(),
                 None => f.store.delete_named(&made_in).unwrap(),
             }
-            store_sign_in(&config, &f.home, Some("work"), &made_in, &f.store)
+            store_sign_in(&config, &f.home, Some("work"), None, &made_in, &f.store)
         };
         let empty = r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":9}}"#;
         for login in [None, Some("{}"), Some("no"), Some(empty)] {

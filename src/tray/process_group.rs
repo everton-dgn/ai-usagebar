@@ -35,6 +35,9 @@ impl ProcessGroup {
     }
 
     fn begin(command: &mut Command, own: bool) -> Option<Self> {
+        for secret in crate::vendor::vendor_secret_env_vars_to_remove(&[]) {
+            command.env_remove(secret);
+        }
         let command = command
             .stderr(Stdio::null())
             .current_dir(std::env::temp_dir());
@@ -115,6 +118,15 @@ mod tests {
         let canceled = AtomicBool::new(true);
         let late = Instant::now() + SOON;
         assert_eq!(slow.wait(&canceled, late), Err(GaveUp::Canceled));
+    }
+
+    #[test]
+    fn the_keys_of_the_providers_stay_with_this_app() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "[ -z \"$OPENROUTER_API_KEY\" ] && [ -n \"$KEPT\" ]"]);
+        command.env("OPENROUTER_API_KEY", "k").env("KEPT", "k");
+        let group = ProcessGroup::spawn(&mut command).unwrap();
+        assert_eq!(wait(&group, SOON), Ok(true));
     }
 
     #[test]

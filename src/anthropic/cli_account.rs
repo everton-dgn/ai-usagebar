@@ -842,6 +842,11 @@ pub fn store_sign_in(
         marked(file)?;
     }
 
+    // Whose session the terminals use: nobody's once it signed out there.
+    let in_terminals = live
+        .as_deref()
+        .filter(|live| !has_ended(live))
+        .and_then(|live| resolve_active_label(Some(live), &accounts));
     // The slot that got a session back, and what it held before.
     let mut sent_home = None;
     let held = match (&own_dir, label) {
@@ -853,8 +858,7 @@ pub fn store_sign_in(
                 && let Some(owner) =
                     blob_account_uuid(session).and_then(|id| owner_of(&id, &accounts))
                 && owner.label != label
-                && (active.as_deref() != Some(owner.label.as_str())
-                    || live.as_deref().is_some_and(has_ended))
+                && in_terminals.as_deref() != Some(owner.label.as_str())
             {
                 let home = owner.config_dir();
                 let there = store.read_named(&home).map_err(storage)?;
@@ -2091,9 +2095,15 @@ pub(crate) mod tests {
         assert_eq!(in_use().as_deref(), Some("personal"));
         // What the item still says does not send the login elsewhere, nor over
         // the one that took the place of its account's.
-        let own = f.accounts[0].config_dir();
+        let [own, other] = [0, 1].map(|at| f.accounts[at].config_dir());
+        let stray = blob("uuid-personal", "only one");
+        f.store.write_named(&own, &stray).unwrap();
+        f.store.delete_named(&other).unwrap();
         signs_in_since(&f, None, Some("work"), "uuid-work").unwrap();
         assert_eq!(secret(f.store.read_named(&own).unwrap()), "new");
+        let sent = f.store.read_named(&other).unwrap().unwrap();
+        assert_eq!(blob_account_uuid(&sent).as_deref(), Some("uuid-personal"));
+        assert_eq!(secret(Some(sent)), "only one");
         assert_eq!(f.store.read_default().unwrap(), Some(ended("uuid-work")));
         signs_in_since(&f, None, Some("personal"), "uuid-personal").unwrap();
         assert_eq!(secret(f.store.read_default().unwrap()), "new");

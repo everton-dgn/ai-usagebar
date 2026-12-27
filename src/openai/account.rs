@@ -458,7 +458,6 @@ pub fn store_sign_in(
     let known = match label {
         Some(label) => own.or(marker_account_id(find(&config.accounts, label)?)),
         // Signing out in a terminal meanwhile does not make the slot anybody's.
-        // An API key there is another way to sign in, and stays.
         None => own.or_else(|| {
             let account = in_use.filter(|_| signed_out)?;
             identity(find(&config.accounts, account).ok()?)
@@ -483,7 +482,9 @@ pub fn store_sign_in(
         // The account in use has its only login in the default slot.
         (Some(known), None) => known == id,
         (Some(known), Some(_)) => known == id && !taken,
-        (None, _) => !taken,
+        // What signed in there since then says no account, and stays.
+        (None, None) => !taken && (in_use.is_none() || signed_out),
+        (None, Some(_)) => !taken,
     };
     if !allowed {
         return Err(
@@ -1173,7 +1174,10 @@ mod tests {
 
         let key = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"k"}"#;
         std::fs::write(&fx.default, key).unwrap();
-        store("acct-main", "late").unwrap_err();
+        for id in ["acct-main", "acct-free"] {
+            let refused = failure(store(id, "late").unwrap_err());
+            assert_eq!(refused, AccountFailure::WrongAccount, "{id}");
+        }
         assert_eq!(std::fs::read_to_string(&fx.default).unwrap(), key);
     }
 

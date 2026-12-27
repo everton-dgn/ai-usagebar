@@ -49,11 +49,11 @@ principal muda de lugar, até medir a barra de novo. Quando um aplicativo demora
 responder, a faixa fica no lugar enquanto o macOS confirma espaço livre ao lado
 dos ícones. Se um ícone novo surgir nesse momento, ela pode cobri-lo por cerca de
 dois segundos. Quando um aplicativo que não tinha ícone cria o primeiro, a faixa
-pode sumir ou cobri-lo até localizá-lo: cerca de um segundo no macOS 27, que informa quantos
-ícones há na barra, e até cinco nas versões anteriores ou se outro ícone sair no
-mesmo instante. Enquanto o macOS não permite medir os menus, use o ícone
-principal do AI Usage. A faixa fica no monitor principal e acompanha o modo de
-apresentação do aplicativo em primeiro plano.
+pode sumir ou cobri-lo até localizá-lo: de um a dois segundos no macOS 27, que
+informa quantos ícones há na barra, e até cinco nas versões anteriores ou se
+outro ícone sair no mesmo instante. Enquanto o macOS não permite medir os menus,
+use o ícone principal do AI Usage. A faixa fica no monitor principal e acompanha
+o modo de apresentação do aplicativo em primeiro plano.
 
 ## Atualização e alertas
 

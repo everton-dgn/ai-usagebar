@@ -53,8 +53,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
   casos o macOS precisa confirmar espaço livre antes dos ícones.
 - A faixa central volta a exibir os provedores quando um aplicativo trava
   ao iniciar e o macOS confirma espaço livre antes dos ícones da barra.
-- Quando um aplicativo cria o primeiro ícone na barra, a faixa central volta em
-  cerca de um segundo no macOS 27. Antes podia ficar escondida por quase cinco.
+- Quando um aplicativo cria o primeiro ícone na barra, a faixa central se ajusta
+  em cerca de um segundo no macOS 27, no máximo dois nas medições. Antes levava
+  até cinco, quase sempre escondida.
 - A faixa central pisca menos quando um aplicativo demora a responder. Ela fica
   parada enquanto o sistema confirma que a barra está livre ao lado dos ícones.
   Antes, sumia na segunda falha seguida.

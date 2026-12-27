@@ -43,7 +43,7 @@ pub(crate) const VENDOR_SECRET_ENV_VARS: &[&str] = &[
     "OLLAMA_API_KEY",
 ];
 
-/// Env var names a `[[custom]]` provider reads its token from. They are not
+/// Env var names that the config gives to a provider or account. They are not
 /// known until the config is parsed, so they cannot sit in the static list
 /// above, but they are exactly as secret as `DEEPSEEK_API_KEY` and must be
 /// scrubbed from every subprocess the same way.
@@ -52,7 +52,7 @@ fn registered_secret_env_vars() -> &'static Mutex<BTreeSet<&'static str>> {
     REGISTERED.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
-/// Extra env var names (custom providers' `api_key_env`) that must be
+/// Extra env var names (each `api_key_env` of the config) that must be
 /// scrubbed from every child process. Additive and idempotent; names that are
 /// not valid env var names, or already in [`VENDOR_SECRET_ENV_VARS`], are
 /// ignored.
@@ -448,17 +448,16 @@ impl VendorId {
     /// One sentence telling the user where this provider's credential comes
     /// from, for a UI that has an error card and no room for a manual.
     ///
-    /// The app reads credentials other products already saved on this Mac; it
-    /// has no sign-in flow or API-key field of its own. So the sentence names a
+    /// The app reads credentials other products already saved on this Mac. It
+    /// has no API-key field, and only starts a sign-in for the Claude Code and
+    /// Codex accounts, whose cards say so instead. So the sentence names a
     /// graphical app to sign in to where one exists, and otherwise states the
     /// limitation. It never asks the user to run a command or edit a file. The
     /// match is exhaustive, so a new provider cannot be added without saying
     /// where its credential comes from.
     pub const fn sign_in_hint(self) -> &'static str {
         match self {
-            VendorId::Anthropic => {
-                "Needs a saved Claude Code sign-in on this Mac. Signing in is not available in this app."
-            }
+            VendorId::Anthropic => "Needs a saved Claude Code sign-in on this Mac.",
             VendorId::Openai => "Sign in to the Codex app on this Mac, then Refresh.",
             VendorId::Copilot => {
                 "Needs a saved GitHub CLI sign-in with Copilot access. Signing in is not available \

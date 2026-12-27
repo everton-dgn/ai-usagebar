@@ -104,6 +104,8 @@ pub struct Chip {
     pub id: String,
     /// The value comes from the cache after a failed refresh.
     pub stale: bool,
+    /// The account needs a new sign-in that this app can start.
+    pub sign_in: bool,
     /// The value's color, when it is a percentage and coloring is on.
     pub level: Option<Level>,
     /// The account in use, when the bar shows more than one of its provider.
@@ -354,23 +356,19 @@ pub fn text(chips: &[Chip]) -> String {
 
 /// Rendered by the macOS status item only; the Linux test build never calls it.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn tooltip(payload: &Value, view: &View) -> String {
+pub fn tooltip(payload: &Value, view: &View, portuguese: bool) -> String {
     let lines: Vec<String> = displayed_entries(payload, view)
         .into_iter()
         .map(|entry| {
             let id = entry.get("id").and_then(Value::as_str).unwrap_or("");
             let window = view.window_for(id);
             let name = entry_name(entry, view.names).unwrap_or("AI Usage");
-            let stale = if entry.get("stale").and_then(Value::as_bool) == Some(true) {
-                " · cached"
-            } else {
-                ""
-            };
-            format!(
-                "{} · {}{stale}",
-                safe_text(name, 48),
-                headline(entry, window)
-            )
+            let mut line = safe_text(name, 48);
+            if !needs_sign_in(entry) || is_ready(entry) {
+                line = format!("{line} · {}", headline(entry, window));
+            }
+            let stale = entry.get("stale").and_then(Value::as_bool) == Some(true);
+            line + state_note(stale, needs_sign_in(entry), portuguese)
         })
         .collect();
     if lines.is_empty() {
@@ -378,6 +376,25 @@ pub fn tooltip(payload: &Value, view: &View) -> String {
     } else {
         lines.join("\n")
     }
+}
+
+/// What follows a provider's value in a tooltip.
+pub fn state_note(stale: bool, sign_in: bool, portuguese: bool) -> &'static str {
+    match (sign_in, stale, portuguese) {
+        (true, _, false) => " · sign-in expired",
+        (true, _, true) => " · sessão expirada",
+        (false, true, false) => " · cached",
+        (false, true, true) => " · em cache",
+        (false, false, _) => "",
+    }
+}
+
+/// Whether one of the person's own accounts waits for a sign-in. A provider
+/// that nobody signed in to is not theirs just because it is on by default.
+fn needs_sign_in(entry: &Value) -> bool {
+    let own =
+        entry["id"].as_str().is_some_and(|id| id.contains('@')) || entry["signed_out"] != true;
+    own && entry["sign_in_needed"] == true
 }
 
 fn displayed_entries<'a>(payload: &'a Value, view: &View) -> Vec<&'a Value> {
@@ -393,7 +410,11 @@ fn displayed_entries<'a>(payload: &'a Value, view: &View) -> Vec<&'a Value> {
         let ready: Vec<&Value> = entries
             .iter()
             .copied()
-            .filter(|entry| entry.get("status").and_then(Value::as_str) != Some("error"))
+            .filter(|entry| {
+                // An account shows that it needs the person also without a last
+                // reading.
+                entry.get("status").and_then(Value::as_str) != Some("error") || needs_sign_in(entry)
+            })
             .collect();
         if !ready.is_empty() {
             return ready;
@@ -512,13 +533,16 @@ fn chip(entry: &Value, view: &View) -> Chip {
     Chip {
         id: id.to_owned(),
         stale: entry.get("stale").and_then(Value::as_bool) == Some(true),
+        sign_in: needs_sign_in(entry),
         active_account: false,
         level: (show_value && view.color_value_for(id))
             .then(|| used_percent(entry, window))
             .flatten()
             .map(|used| level(used, view.thresholds)),
         mark: mark_for(id),
-        value: (show_value && !name.is_empty()).then(|| headline(entry, window)),
+        // The sign-in mark says more than the "!" of an entry without a value.
+        value: (show_value && !name.is_empty() && (is_ready(entry) || !needs_sign_in(entry)))
+            .then(|| headline(entry, window)),
         name,
     }
 }
@@ -862,7 +886,7 @@ mod tests {
         assert_eq!(shown[0].value.as_deref(), Some("40%"));
         assert_eq!(shown[1].value, None);
         assert_eq!(view.window_for("openai"), UsageWindow::Weekly);
-        assert!(!tooltip(&report, &view).contains("Kilo"));
+        assert!(!tooltip(&report, &view, false).contains("Kilo"));
     }
 
     #[test]
@@ -920,7 +944,7 @@ mod tests {
         assert_eq!(shown[1].mark, None);
         assert_eq!(shown[1].text(), "Kilo 5%");
         assert_eq!(text(&shown), "Work Claude 21%     Kilo 5%");
-        assert!(tooltip(&report, &named).starts_with("Work Claude · 21%"));
+        assert!(tooltip(&report, &named, false).starts_with("Work Claude · 21%"));
         // Hidden values leave the mark alone, or the name without a mark.
         let bare = chips(
             &report,
@@ -1026,7 +1050,7 @@ mod tests {
             let chip = &chips(&report, &view)[0];
             assert_eq!(chip.value.as_deref(), Some("76%"));
             assert_eq!(chip.level, Some(Level::Yellow));
-            assert_eq!(tooltip(&report, &view), "Claude · conta3 · 76%");
+            assert_eq!(tooltip(&report, &view, false), "Claude · conta3 · 76%");
             assert_eq!(
                 selected_id(&report, HIGHEST_PROVIDER, window, None),
                 Some("anthropic@work")
@@ -1168,5 +1192,48 @@ mod tests {
             ),
             "Claude 90%"
         );
+    }
+
+    #[test]
+    fn an_account_to_sign_in_again_stays_in_the_bar_and_says_so() {
+        let report = json!({"entries":[
+            {"id":"anthropic@work", "display_name":"Work", "status":"error", "sign_in_needed":true},
+            {"id":"anthropic@old", "display_name":"Old", "status":"ready", "stale":true, "sign_in_needed":true, "sections":[
+                {"type":"metric", "label":"Weekly (7d)", "percent":62, "window_secs":604800}
+            ]},
+            {"id":"openai", "display_name":"Codex", "status":"error", "sign_in_needed":true},
+            {"id":"anthropic", "display_name":"Claude", "status":"error", "sign_in_needed":true, "signed_out":true},
+            {"id":"openai@new", "display_name":"New", "status":"error", "sign_in_needed":true, "signed_out":true},
+            {"id":"openai@down", "display_name":"Down", "status":"error"}
+        ]});
+        let view = view("", true, true, UsageWindow::Auto, None);
+        let shown: Vec<_> = chips(&report, &view)
+            .into_iter()
+            .map(|chip| (chip.id, chip.value, chip.sign_in))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("anthropic@work".to_owned(), None, true),
+                ("anthropic@old".to_owned(), Some("62%".to_owned()), true),
+                ("openai".to_owned(), None, true),
+                ("openai@new".to_owned(), None, true),
+            ]
+        );
+        assert_eq!(
+            tooltip(&report, &view, true),
+            "Work · sessão expirada\nOld · 62% · sessão expirada\n\
+             Codex · sessão expirada\nNew · sessão expirada"
+        );
+        assert_eq!(state_note(true, false, false), " · cached");
+        assert_eq!(state_note(false, false, false), "");
+
+        // With nothing else to show, one that nobody signed in to stands in,
+        // and asks for nothing.
+        let unused = json!({"entries":[
+            {"id":"anthropic", "display_name":"Claude", "status":"error", "sign_in_needed":true, "signed_out":true}
+        ]});
+        assert!(chips(&unused, &view).iter().all(|chip| !chip.sign_in));
+        assert!(!tooltip(&unused, &view, true).contains("sessão expirada"));
     }
 }

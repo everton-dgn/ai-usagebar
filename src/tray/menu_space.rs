@@ -6,14 +6,21 @@
 //! An unreadable edge cannot establish new space for the overlay.
 
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationPresentationOptions,
     NSRunningApplication, NSWorkspace,
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGRect};
-use objc2_foundation::MainThreadMarker;
+use objc2_foundation::{
+    MainThreadMarker, NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration,
+    NSString, ns_string,
+};
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
@@ -43,6 +50,116 @@ pub fn bar_available(mtm: MainThreadMarker) -> bool {
             | NSApplicationPresentationOptions::HideMenuBar
             | NSApplicationPresentationOptions::AutoHideMenuBar,
     )
+}
+
+/// Whether the menu bar shows, and whose menus. The system takes about a
+/// millisecond to tell each, so the answer holds until `BarWatch` reports a
+/// change. In case one goes unreported, it does not hold for long.
+#[derive(Default)]
+pub struct BarState {
+    answer: Cell<Option<(Instant, bool, Option<i32>)>>,
+    expired: Cell<bool>,
+}
+
+const BAR_STATE_RECHECK: Duration = Duration::from_millis(750);
+
+impl BarState {
+    pub fn get(&self, ask: impl FnOnce() -> (bool, Option<i32>)) -> (bool, Option<i32>) {
+        // Before asking: the answer can miss a change reported meanwhile.
+        if !self.expired.take()
+            && let Some((asked, available, owner)) = self.answer.get()
+            && asked.elapsed() < BAR_STATE_RECHECK
+        {
+            return (available, owner);
+        }
+        let (available, owner) = ask();
+        self.answer.set(Some((Instant::now(), available, owner)));
+        (available, owner)
+    }
+
+    pub fn expire(&self) {
+        self.expired.set(true);
+    }
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and this class does not
+    // implement Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AiubBarObserver"]
+    #[ivars = Box<dyn Fn()>]
+    struct BarObserver;
+
+    impl BarObserver {
+        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+        fn observe(
+            &self,
+            _key: Option<&NSString>,
+            _object: Option<&AnyObject>,
+            _change: Option<&AnyObject>,
+            _context: *mut c_void,
+        ) {
+            // AppKit reports on the main thread, where what this calls lives.
+            if MainThreadMarker::new().is_some() {
+                (self.ivars())();
+            }
+        }
+    }
+);
+
+/// Calls back when another app takes the menu bar over, and when the one in
+/// front hides or shows it.
+pub struct BarWatch {
+    observer: Retained<BarObserver>,
+    observed: Observed,
+}
+
+type Observed = [(Retained<NSObject>, &'static NSString); 2];
+
+impl BarWatch {
+    pub fn new(mtm: MainThreadMarker, changed: impl Fn() + 'static) -> Self {
+        let app = NSApplication::sharedApplication(mtm);
+        let observed = [
+            (
+                Retained::into_super(Retained::into_super(app)),
+                ns_string!("currentSystemPresentationOptions"),
+            ),
+            (
+                Retained::into_super(NSWorkspace::sharedWorkspace()),
+                ns_string!("menuBarOwningApplication"),
+            ),
+        ];
+        Self::over(mtm, observed, changed)
+    }
+
+    pub fn over(mtm: MainThreadMarker, observed: Observed, changed: impl Fn() + 'static) -> Self {
+        let observer = BarObserver::alloc(mtm).set_ivars(Box::new(changed));
+        // SAFETY: NSObject's init takes no arguments and returns the object.
+        let observer: Retained<BarObserver> = unsafe { msg_send![super(observer), init] };
+        for (object, key) in &observed {
+            // SAFETY: the observer handles any key, and outlives the observation
+            // that `drop` ends.
+            unsafe {
+                object.addObserver_forKeyPath_options_context(
+                    &observer,
+                    key,
+                    NSKeyValueObservingOptions::empty(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+        Self { observer, observed }
+    }
+}
+
+impl Drop for BarWatch {
+    fn drop(&mut self) {
+        for (object, key) in &self.observed {
+            // SAFETY: `over` registered this observer for this key.
+            unsafe { object.removeObserver_forKeyPath(&self.observer, key) };
+        }
+    }
 }
 
 /// Where the menus shown in the menu bar end, as Accessibility reports them.
@@ -155,11 +272,28 @@ fn menu_end(
 fn children(element: &AXUIElement, timeout: f32) -> Option<Vec<CFRetained<AXUIElement>>> {
     // SAFETY: a plain setter on a live element.
     unsafe { element.set_messaging_timeout(timeout) };
-    let array = attribute(element, "AXChildren")
-        .ok()?
-        .downcast::<CFArray>()
-        .ok()?;
-    // SAFETY: an AXChildren value is an array of AXUIElements.
+    elements(element, "AXChildren", timeout)
+}
+
+/// How many children `element` has.
+fn count(element: &AXUIElement) -> Option<usize> {
+    let name = CFString::from_static_str("AXChildren");
+    let mut count = 0;
+    // SAFETY: `count` is a valid out-pointer for an integer.
+    let error = unsafe { element.attribute_value_count(&name, NonNull::from(&mut count)) };
+    (error == AXError::Success)
+        .then(|| usize::try_from(count).ok())
+        .flatten()
+}
+
+/// The elements in `element`'s attribute `name`, each to answer within `timeout`.
+fn elements(
+    element: &AXUIElement,
+    name: &'static str,
+    timeout: f32,
+) -> Option<Vec<CFRetained<AXUIElement>>> {
+    let array = attribute(element, name).ok()?.downcast::<CFArray>().ok()?;
+    // SAFETY: AXChildren and AXWindows are arrays of AXUIElements.
     let array: CFRetained<CFArray<AXUIElement>> = unsafe { CFRetained::cast_unchecked(array) };
     Some(
         array
@@ -328,7 +462,7 @@ fn checked_status_boundary<'a>(
 
 /// The system-wide hit test sees status items in front of the owner's
 /// menu bar. Only the menu bar itself counts as unused background.
-fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
+pub fn clear_menu_gap(owner: i32, right: f64, height: f64) -> bool {
     // SAFETY: any pid is accepted; a gone process fails the attribute read.
     let app = unsafe { AXUIElement::new_application(owner) };
     // SAFETY: a plain setter on a live element.
@@ -372,6 +506,14 @@ impl AppExtras {
     /// Whether the host no longer says where its items are.
     fn silent(&self) -> bool {
         self.refused || self.failures >= STALLED_AFTER
+    }
+
+    /// Some app has a new item. One that answered to have none can be it, and need
+    /// not wait for its next turn.
+    fn may_have_one_now(&mut self) {
+        if self.boundary == StatusBoundary::Empty {
+            self.retry_after = None;
+        }
     }
 
     /// The items moved. A host that was not answering still is not, and asking
@@ -444,6 +586,8 @@ trait Bar {
     /// Whether it is an app that finished launching.
     fn launched(&self, pid: i32) -> bool;
     fn extras(&self, pid: i32) -> ExtrasRead;
+    /// How many status items the system draws, or `None` when it does not say.
+    fn drawn(&self) -> Option<usize>;
     /// Whether the bar is empty right before `right`.
     fn clear_gap(&self, right: f64) -> bool;
 }
@@ -499,6 +643,10 @@ impl Bar for MenuBar {
         app_extras(pid, self.width, self.height)
     }
 
+    fn drawn(&self) -> Option<usize> {
+        drawn_items()
+    }
+
     fn clear_gap(&self, right: f64) -> bool {
         clear_menu_gap(self.owner, right, self.height)
     }
@@ -509,6 +657,8 @@ pub struct StatusItems {
     apps: HashMap<i32, AppExtras>,
     display_epoch: u64,
     menu_owner: Option<i32>,
+    /// How many items the system drew when it last said.
+    drawn: Option<usize>,
 }
 
 impl StatusItems {
@@ -560,6 +710,13 @@ impl StatusItems {
                 .map(|pid| (pid, known.remove(&pid).unwrap_or_else(|| new(pid))))
                 .collect();
         }
+        // Before the apps: an item that comes up meanwhile counts next time.
+        if let Some(drawn) = bar.drawn()
+            && let Some(before) = self.drawn.replace(drawn)
+            && drawn > before
+        {
+            self.apps.values_mut().for_each(AppExtras::may_have_one_now);
+        }
         for (&pid, extras) in &mut self.apps {
             if (owner_changed && pid == owner)
                 || extras.retry_after.is_none_or(|time| Instant::now() >= time)
@@ -583,6 +740,22 @@ impl StatusItems {
         });
         checked_status_boundary(self.apps.values(), own_start, |right| bar.clear_gap(right))
     }
+}
+
+/// One process draws every app's status items as of macOS 27. It alone is asked,
+/// and only for a count, which takes about a millisecond and has a new item
+/// within a tenth of a second.
+fn drawn_items() -> Option<usize> {
+    let id = ns_string!("com.apple.MenuBarAgent");
+    let agents = NSRunningApplication::runningApplicationsWithBundleIdentifier(id);
+    let pid = agents.firstObject()?.processIdentifier();
+    // SAFETY: any pid is accepted; a gone process makes later calls fail.
+    let agent = unsafe { AXUIElement::new_application(pid) };
+    // SAFETY: a plain setter on a live element.
+    unsafe { agent.set_messaging_timeout(EXTRAS_TIMEOUT) };
+    let windows = elements(&agent, "AXWindows", EXTRAS_TIMEOUT)?;
+    // One for each display, with an item for each app's.
+    windows.iter().map(|window| count(window)).sum()
 }
 
 fn app_extras(pid: i32, bar_width: f64, bar_height: f64) -> ExtrasRead {
@@ -683,6 +856,32 @@ mod tests {
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+    }
+
+    #[test]
+    fn the_state_of_the_bar_holds_until_it_expires() {
+        let state = BarState::default();
+        let ask = |owner| state.get(|| (true, Some(owner)));
+        let age = |millis| {
+            let (asked, available, owner) = state.answer.get().unwrap();
+            let asked = asked - Duration::from_millis(millis);
+            state.answer.set(Some((asked, available, owner)));
+        };
+        assert_eq!(ask(1), (true, Some(1)));
+        assert_eq!(ask(2), (true, Some(1)), "nothing changed since");
+        state.expire();
+        assert_eq!(ask(2), (true, Some(2)), "a change was reported");
+        age(650);
+        assert_eq!(ask(3), (true, Some(2)), "it held for too short");
+        age(100);
+        assert_eq!(ask(3), (true, Some(3)), "a change went unreported");
+        state.expire();
+        let meanwhile = state.get(|| {
+            state.expire();
+            (true, Some(4))
+        });
+        assert_eq!(meanwhile, (true, Some(4)));
+        assert_eq!(ask(5), (true, Some(5)), "the answer missed a change");
     }
 
     #[test]
@@ -1049,6 +1248,7 @@ mod tests {
         asked: RefCell<Vec<i32>>,
         listings: Cell<u8>,
         probed: Cell<Option<f64>>,
+        drawn: Cell<Option<usize>>,
     }
 
     impl FakeBar {
@@ -1095,6 +1295,10 @@ mod tests {
             read
         }
 
+        fn drawn(&self) -> Option<usize> {
+            self.drawn.get()
+        }
+
         fn clear_gap(&self, right: f64) -> bool {
             self.probed.set(Some(right));
             true
@@ -1131,6 +1335,52 @@ mod tests {
         bar.asked();
         items.scan(&bar, 2, None).unwrap();
         assert_eq!(bar.asked(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_new_item_has_the_apps_without_one_read_at_once() {
+        let item = |x| ExtrasRead::Complete(Some(x));
+        let (absent, hung) = (ExtrasRead::Absent, ExtrasRead::Incomplete(None));
+        let bar = FakeBar::default();
+        let mut items = StatusItems::default();
+        let mut scan = |drawn, second, third| {
+            bar.drawn.set(drawn);
+            bar.apps
+                .replace(vec![(1, item(1250.0)), (2, second), (3, third)]);
+            (items.scan(&bar, 9, None), bar.asked())
+        };
+        // The first count says nothing about what is new.
+        assert_eq!(
+            scan(Some(4), absent, hung),
+            (Err(UnreadStatusItems::Partial(Some(1250.0))), vec![1, 2, 3])
+        );
+        let free = || Ok(Some(1190.0));
+        assert_eq!(scan(Some(4), absent, hung).1, [1, 3]);
+        assert_eq!(scan(Some(4), absent, hung), (free(), vec![1, 3]));
+        // Neither does one that shrank or stayed, nor no answer at all.
+        for drawn in [Some(3), Some(3), None, Some(3), None] {
+            assert_eq!(scan(drawn, item(1100.0), hung), (free(), vec![1]));
+        }
+        // An app that hangs would only keep the scan waiting.
+        assert_eq!(
+            scan(Some(4), item(1100.0), hung),
+            (Ok(Some(1040.0)), vec![1, 2])
+        );
+    }
+
+    #[test]
+    fn a_new_item_of_another_app_costs_one_more_look() {
+        let bar = FakeBar::default();
+        let mut items = StatusItems::default();
+        bar.apps.replace(vec![
+            (1, ExtrasRead::Complete(Some(1250.0))),
+            (2, ExtrasRead::Absent),
+        ]);
+        for (drawn, asked) in [(4, vec![1, 2]), (5, vec![1, 2]), (5, vec![1])] {
+            bar.drawn.set(Some(drawn));
+            assert_eq!(items.scan(&bar, 9, None), Ok(Some(1250.0)));
+            assert_eq!(bar.asked(), asked, "{drawn} items");
+        }
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,7 +40,9 @@ use wry::{
 };
 
 use super::assets;
+use super::attempts::{Attempt, Attempts};
 use super::browse;
+use super::chrome::{Profile, Profiles};
 use super::hotkey::{self, HotkeyBinding};
 use super::icon::{Severity, tray_icon_rgba};
 use super::ipc::{self, Command, ItemSetting, Measurement, WindowChoice};
@@ -52,7 +54,8 @@ use super::panel::{
     close_on_outside_click, cocoa_popover_frame, fit_popover_height, fit_provider_popover_height,
     menu_bar_bottom_y,
 };
-use super::payload::{AccountSwitchFact, HostFacts, host_payload, wrap_report};
+use super::payload::{AccountSwitchFact, HostFacts, SignInFact, host_payload, wrap_report};
+use super::sign_in;
 use super::startup;
 use super::status_items::{self, ItemAction, MenuLine, ProviderItems};
 use super::strip::{
@@ -85,6 +88,17 @@ enum UserEvent {
     OutsideClick(f64, f64, f64),
     /// A click on a provider's own menu-bar item, or a pick in its menu.
     ProviderItem(ItemAction),
+    /// Nothing tells which Chrome profile this entry's account uses.
+    PickProfile {
+        id: String,
+        attempt: Attempt,
+        profiles: Profiles,
+    },
+    SignedIn {
+        id: String,
+        attempt: Attempt,
+        result: Result<(), sign_in::Failure>,
+    },
 }
 
 enum WorkerCmd {
@@ -95,6 +109,9 @@ enum WorkerCmd {
 }
 
 type SharedFacts = Arc<Mutex<HostFacts>>;
+
+/// How long quitting may take to end the sign-ins under way.
+const SIGN_INS_PATIENCE: Duration = Duration::from_secs(3);
 
 fn facts_snapshot(facts: &SharedFacts) -> HostFacts {
     facts.lock().map(|f| f.clone()).unwrap_or_default()
@@ -181,6 +198,9 @@ struct TrayState {
     language: String,
     /// The provider whose native menu is open.
     menu_provider: Option<String>,
+    /// The Chrome profiles that menu lists.
+    menu_profiles: Vec<String>,
+    sign_ins: Attempts,
     /// A provider click is waiting for its tab's height before showing.
     show_pending: bool,
     /// Identifies the render requested by the latest open/close, including a
@@ -317,6 +337,8 @@ fn run_loop() -> Result<(), String> {
         compact_popover: false,
         language: "en".into(),
         menu_provider: None,
+        menu_profiles: Vec::new(),
+        sign_ins: Attempts::default(),
         show_pending: false,
         presentation_revision: 0,
         presentation_screen: "dashboard",
@@ -367,6 +389,20 @@ fn run_loop() -> Result<(), String> {
             Event::UserEvent(UserEvent::Report(payload)) => apply_payload(&mut state, payload),
             Event::UserEvent(UserEvent::Entry(entry)) => apply_entry(&mut state, entry),
             Event::UserEvent(UserEvent::Facts) => apply_facts(&mut state),
+            Event::UserEvent(UserEvent::PickProfile {
+                id,
+                attempt,
+                profiles,
+            }) => {
+                if end_sign_in(&mut state, &id, &attempt, None) {
+                    pick_profile(&mut state, &id, &profiles);
+                }
+            }
+            Event::UserEvent(UserEvent::SignedIn {
+                id,
+                attempt,
+                result,
+            }) => finish_sign_in(&mut state, &id, &attempt, result),
             Event::UserEvent(UserEvent::AccessibilityChanged) => apply_strip_icon(&mut state),
             Event::UserEvent(UserEvent::Hotkey) => toggle_popover_from_keyboard(&mut state),
             Event::UserEvent(UserEvent::UserResized {
@@ -424,6 +460,8 @@ fn run_loop() -> Result<(), String> {
             Event::LoopDestroyed => {
                 save_panel_size(&mut state);
                 let _ = state.worker.send(WorkerCmd::Shutdown);
+                // Nothing else ends a CLI that still waits for the browser.
+                state.sign_ins.end_all_within(SIGN_INS_PATIENCE);
             }
             _ => {}
         }
@@ -489,7 +527,8 @@ fn host_facts(config: &Config) -> HostFacts {
     // would hang the launch behind a macOS access prompt. The refresh worker
     // fills in the active accounts with its first report.
     facts.accounts = account_facts(config, false);
-    facts.account_emails = account_emails(config);
+    let home = crate::anthropic::cli_account::home_claude_json().ok();
+    (facts.account_emails, facts.desktop_emails) = account_emails(config, home.as_deref());
     facts
 }
 
@@ -528,10 +567,14 @@ fn account_facts(config: &Config, live: bool) -> Vec<AccountSwitchFact> {
     out
 }
 
-/// Local account identity for the dropdown, never written to the usage cache.
-fn account_emails(config: &Config) -> std::collections::BTreeMap<String, String> {
+type Emails = std::collections::BTreeMap<String, String>;
+
+/// Local account identity for the dropdown, never written to the usage cache:
+/// of the CLIs' own logins, then of the Claude Desktop app's. `home` is the
+/// identity marker of Claude Code's default login.
+fn account_emails(config: &Config, home: Option<&Path>) -> (Emails, Emails) {
     use crate::anthropic::cli_account;
-    let mut emails = std::collections::BTreeMap::new();
+    let (mut emails, mut desktop) = (Emails::new(), Emails::new());
     if config.openai.enabled {
         let labels = std::iter::once(None).chain(
             config
@@ -554,10 +597,10 @@ fn account_emails(config: &Config) -> std::collections::BTreeMap<String, String>
     }
     if config.anthropic.enabled {
         let mut by_uuid = std::collections::BTreeMap::new();
-        if let Ok(home) = cli_account::home_claude_json()
-            && let Some(email) = cli_account::account_email_in(&home)
+        if let Some(home) = home
+            && let Some(email) = cli_account::account_email_in(home)
         {
-            if let Some(uuid) = cli_account::account_uuid_in(&home) {
+            if let Some(uuid) = cli_account::account_uuid_in(home) {
                 by_uuid.insert(uuid, email.clone());
             }
             emails.insert("anthropic".to_string(), email);
@@ -579,12 +622,39 @@ fn account_emails(config: &Config) -> std::collections::BTreeMap<String, String>
                     .filter(|email| !email.trim().is_empty())
                     .or_else(|| by_uuid.get(&profile.account_uuid).cloned())
                 {
-                    emails.insert(format!("anthropic@{}", profile.label), email);
+                    desktop.insert(format!("anthropic@{}", profile.label), email);
                 }
             }
         }
     }
-    emails
+    (emails, desktop)
+}
+
+/// Who last signed in for each Claude Code account, when that is someone else
+/// and the login saved for the account is theirs: an older one can be in its
+/// place. `owner` tells whose that is. This app saves no such login, but one
+/// made in a terminal is the account's all the same.
+fn other_sign_ins(config: &Config, owner: impl Fn(&str) -> Option<String>) -> Emails {
+    if !config.anthropic.enabled {
+        return Emails::new();
+    }
+    let accounts = config.anthropic.all_accounts();
+    accounts
+        .iter()
+        .filter_map(|account| {
+            let (uuid, email) = crate::anthropic::cli_account::other_sign_in(account)?;
+            (owner(&account.label)? == uuid)
+                .then(|| (format!("anthropic@{}", account.label), email))
+        })
+        .collect()
+}
+
+/// Whose the login is that the entry of the Claude Code account `label` reads,
+/// with the account `active` in use.
+fn saved_login_owner(config: &Config, label: &str, active: Option<&str>) -> Option<String> {
+    let (target, _) = config.anthropic.account_target_with(label, active).ok()?;
+    let (login, _) = crate::anthropic::creds::resolve(&target).ok()?;
+    login.claude_ai_oauth.account_uuid
 }
 
 /// Give the default login's card the e-mail of the account its credential
@@ -606,22 +676,49 @@ fn default_card_follows_the_live_login(
     };
 }
 
-/// Replace identities and account facts, preserving pending switches/errors.
-fn refresh_account_facts(facts: &SharedFacts) {
-    let config = Config::load().unwrap_or_default();
-    if config.anthropic.enabled {
-        crate::anthropic::cli_account::record_identities(&config.anthropic.all_accounts());
+/// What a look at the accounts found. The menus wait for the facts, so all that
+/// reads files is done before `put` has them.
+struct AccountReading {
+    accounts: Vec<AccountSwitchFact>,
+    account_emails: Emails,
+    desktop_emails: Emails,
+    other_sign_ins: Emails,
+    sign_in_ids: std::collections::BTreeSet<String>,
+    login_files: std::collections::BTreeSet<String>,
+}
+
+impl AccountReading {
+    fn take(config: &Config) -> Self {
+        let accounts = account_facts(config, true);
+        let home = crate::anthropic::cli_account::home_claude_json().ok();
+        let (mut account_emails, desktop_emails) = account_emails(config, home.as_deref());
+        let active = accounts
+            .iter()
+            .find(|fact| fact.vendor == "anthropic")
+            .and_then(|fact| fact.active.as_deref());
+        default_card_follows_the_live_login(&mut account_emails, active);
+        let owner = |label: &str| saved_login_owner(config, label, active);
+        let other_sign_ins = other_sign_ins(config, owner);
+        Self {
+            accounts,
+            account_emails,
+            desktop_emails,
+            other_sign_ins,
+            sign_in_ids: sign_in::entry_ids(config),
+            login_files: sign_in::login_files(config),
+        }
     }
-    let fresh = account_facts(&config, true);
-    let mut emails = account_emails(&config);
-    let active = fresh
-        .iter()
-        .find(|fact| fact.vendor == "anthropic")
-        .and_then(|fact| fact.active.as_deref());
-    default_card_follows_the_live_login(&mut emails, active);
-    with_facts(facts, |f| {
-        f.account_emails = emails;
-        f.accounts = fresh
+
+    /// Replace identities and account facts, preserving pending switches/errors.
+    fn put(self, f: &mut HostFacts) {
+        let before = ["anthropic", "openai"].map(|id| (id, whose_card(f, id)));
+        f.account_emails = self.account_emails;
+        f.desktop_emails = self.desktop_emails;
+        f.other_sign_ins = self.other_sign_ins;
+        f.sign_in_ids = self.sign_in_ids;
+        f.login_files = self.login_files;
+        f.accounts = self
+            .accounts
             .into_iter()
             .map(|mut fact| {
                 if let Some(old) = f.accounts.iter().find(|old| old.vendor == fact.vendor) {
@@ -632,7 +729,34 @@ fn refresh_account_facts(facts: &SharedFacts) {
                 fact
             })
             .collect();
-    });
+        for (id, whose) in before {
+            let failed = matches!(
+                f.sign_ins.get(id),
+                Some(SignInFact::Failed(_) | SignInFact::WrongAccount(_))
+            );
+            if failed && whose_card(f, id) != whose {
+                f.sign_ins.remove(id);
+            }
+        }
+    }
+}
+
+/// The account that the card `id` is for: its label, when it has one, and its
+/// e-mail. The card of a default login passes to another account with it, and
+/// what went wrong with a sign-in was not that one's.
+fn whose_card(f: &HostFacts, id: &str) -> (Option<String>, Option<String>) {
+    let fact = f.accounts.iter().find(|fact| fact.vendor == id);
+    let label = fact.and_then(|fact| fact.active.clone());
+    (label, f.account_emails.get(id).cloned())
+}
+
+fn refresh_account_facts(facts: &SharedFacts) {
+    let config = Config::load().unwrap_or_default();
+    if config.anthropic.enabled {
+        crate::anthropic::cli_account::record_identities(&config.anthropic.all_accounts());
+    }
+    let reading = AccountReading::take(&config);
+    with_facts(facts, |f| reading.put(f));
 }
 
 /// Keep credential mutations isolated from the UI and refresh worker. Only a
@@ -644,12 +768,7 @@ fn run_account_switch(facts: &SharedFacts, vendor: &str, label: &str) {
     let error = result
         .err()
         .map_or_else(String::new, |error| error.message().to_owned());
-    with_facts(facts, |f| {
-        for fact in f.accounts.iter_mut().filter(|fact| fact.vendor == vendor) {
-            fact.switching = false;
-            fact.error.clone_from(&error);
-        }
-    });
+    with_facts(facts, |f| f.end_switch(vendor, &error));
 }
 
 async fn push_report(proxy: &EventLoopProxy<UserEvent>, facts: &SharedFacts) {
@@ -701,12 +820,13 @@ async fn refreshed_entry_with(
         })),
     }?;
     facts.retain_stable_emails(&refresh_facts());
-    super::payload::attach_account_email(&mut entry, &facts);
+    super::payload::attach_host_facts(&mut entry, &facts);
     Some(entry)
 }
 
 fn apply_payload(state: &mut TrayState, payload: Value) {
     state.payload = payload;
+    forget_settled_sign_ins(state, None);
     stamp_facts(state);
     apply_strip_icon(state);
     if state.js_ready {
@@ -726,6 +846,7 @@ fn stamp_facts(state: &mut TrayState) {
         "refresh_minutes",
         "version",
         "accounts",
+        "sign_ins",
     ] {
         obj.insert(key.into(), stamped[key].clone());
     }
@@ -742,6 +863,9 @@ fn apply_entry(state: &mut TrayState, entry: Value) {
     let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
+    // The browser said that all went well, but maybe to another account.
+    let unsettled = entry["sign_in_needed"] == true
+        && facts_snapshot(&state.facts).sign_ins.get(&id) == Some(&SignInFact::Done);
     let Some(entries) = state
         .payload
         .get_mut("entries")
@@ -756,9 +880,14 @@ fn apply_entry(state: &mut TrayState, entry: Value) {
         Some(slot) => *slot = entry,
         None => entries.push(entry),
     }
+    forget_settled_sign_ins(state, Some(&id));
+    stamp_facts(state);
     apply_strip_icon(state);
     if state.js_ready {
         push_to_webview(state);
+    }
+    if unsettled && !state.popover_open {
+        prepare_popover(state, Some(id));
     }
 }
 
@@ -779,7 +908,8 @@ fn apply_strip_icon(state: &mut TrayState) {
         color_value: state.menu_bar_color_value,
         thresholds: state.color_thresholds,
     };
-    let tooltip = menu_bar::tooltip(&state.payload, &view);
+    let portuguese = state.language == "pt-BR";
+    let tooltip = menu_bar::tooltip(&state.payload, &view, portuguese);
     let chips = if state.menu_bar_chart {
         Vec::new()
     } else {
@@ -800,7 +930,10 @@ fn apply_strip_icon(state: &mut TrayState) {
             // item to its left. tray-icon's macOS set_title(None) leaves the
             // old title in NSStatusBarButton; an empty title clears it.
             state.tray.set_title(Some(""));
-            let tips: Vec<String> = chips.iter().map(status_items::tooltip_line).collect();
+            let tips: Vec<String> = chips
+                .iter()
+                .map(|chip| status_items::tooltip_line(chip, portuguese))
+                .collect();
             state.provider_items.sync(
                 &chips,
                 &tips,
@@ -1411,6 +1544,11 @@ const MENU_OPEN: isize = 13;
 const MENU_TOGGLE_COLOR: isize = 14;
 const MENU_CENTERED: isize = 15;
 const MENU_ACCESSIBILITY: isize = 16;
+const MENU_SIGN_IN: isize = 17;
+const MENU_DEFAULT_BROWSER: isize = 18;
+const MENU_CHROME_ACCESS: isize = 19;
+/// The first of a menu's Chrome profiles, past every other tag.
+const MENU_PROFILES: isize = 1000;
 
 /// Whether a provider's menu checks `choice`: "Same as the menu bar" while it
 /// has no window of its own, otherwise that window.
@@ -1421,6 +1559,68 @@ fn window_checked(own: Option<UsageWindow>, choice: UsageWindow) -> bool {
     }
 }
 
+fn entry<'a>(payload: &'a Value, id: &str) -> Option<&'a Value> {
+    let entries = payload.get("entries")?.as_array()?;
+    entries
+        .iter()
+        .find(|entry| entry["id"].as_str() == Some(id))
+}
+
+/// The entry's name in the popover.
+fn entry_title(state: &TrayState, id: &str) -> String {
+    let reported = || entry(&state.payload, id)?["display_name"].as_str();
+    state
+        .strip_names
+        .get(id)
+        .map(String::as_str)
+        .or_else(reported)
+        .unwrap_or(id)
+        .to_owned()
+}
+
+/// What a provider's menu offers while its account needs a new sign-in: the
+/// Chrome profile it uses, then any other.
+fn sign_in_lines(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
+    let facts = facts_snapshot(&state.facts);
+    if !entry(&state.payload, id).is_some_and(|it| super::payload::offers_sign_in(it, &facts)) {
+        return Vec::new();
+    }
+    let pt = state.language == "pt-BR";
+    let label = |en: &str, br: &str| (if pt { br } else { en }).to_owned();
+    let email = facts.account_emails.get(id).cloned();
+    let (profiles, used) = sign_in::profiles(id, email);
+    let again = label("Sign in again", "Entrar de novo");
+    let mut lines = Vec::new();
+    let blocked = matches!(profiles, Profiles::Blocked(_));
+    if !profiles.needs_pick(used.as_ref()) {
+        lines.push(MenuLine::Pick {
+            title: match &used {
+                Some(used) if !blocked => format!("{again} ({})", used.title),
+                _ => again.clone(),
+            },
+            tag: MENU_SIGN_IN,
+            checked: false,
+        });
+    }
+    if blocked {
+        lines.extend(blocked_lines(pt));
+    }
+    if profiles.listed().len() > 1 {
+        let title = if used.is_some() {
+            label("Sign in with another profile", "Entrar em outro perfil")
+        } else {
+            again
+        };
+        let used = used.as_ref().map(|profile| profile.dir.as_str());
+        lines.push(MenuLine::Submenu {
+            title,
+            lines: profile_lines(state, profiles.listed(), used),
+        });
+    }
+    lines.push(MenuLine::Separator);
+    lines
+}
+
 fn provider_menu(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
     state.menu_provider = Some(id.to_owned());
     let pt = state.language == "pt-BR";
@@ -1428,21 +1628,9 @@ fn provider_menu(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
     let item = state.menu_bar_items.get(id).cloned().unwrap_or_default();
     let window = menu_bar::own_window(&item);
     let hide_value = item.hide_value.unwrap_or(state.menu_bar_hide_value);
-    let name = state
-        .strip_names
-        .get(id)
-        .cloned()
-        .or_else(|| {
-            state.payload["entries"]
-                .as_array()?
-                .iter()
-                .find(|entry| entry["id"].as_str() == Some(id))?["display_name"]
-                .as_str()
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| id.to_owned());
-    let mut lines = vec![
-        MenuLine::Heading(name),
+    let mut lines = vec![MenuLine::Heading(entry_title(state, id))];
+    lines.extend(sign_in_lines(state, id));
+    lines.extend([
         MenuLine::Pick {
             title: label("Open", "Abrir"),
             tag: MENU_OPEN,
@@ -1450,7 +1638,7 @@ fn provider_menu(state: &mut TrayState, id: &str) -> Vec<MenuLine> {
         },
         MenuLine::Separator,
         MenuLine::Heading(label("Window", "Janela")),
-    ];
+    ]);
     for (tag, choice) in MENU_WINDOWS {
         let title = match choice {
             UsageWindow::Auto => label("Same as the menu bar", "Igual ao menu bar"),
@@ -1521,6 +1709,27 @@ fn apply_provider_menu_pick(state: &mut TrayState, tag: isize) {
                     right: false,
                 },
             );
+        }
+        return;
+    }
+    if tag == MENU_SIGN_IN {
+        request_sign_in(state, &id, None);
+        return;
+    }
+    if tag == MENU_DEFAULT_BROWSER {
+        request_sign_in(state, &id, Some(sign_in::Page::DefaultBrowser));
+        return;
+    }
+    if tag == MENU_CHROME_ACCESS {
+        menu_space::accessibility_prompt::open_settings("Privacy_FilesAndFolders");
+        return;
+    }
+    if tag >= MENU_PROFILES {
+        let picked = usize::try_from(tag - MENU_PROFILES)
+            .ok()
+            .and_then(|index| state.menu_profiles.get(index).cloned());
+        if let Some(dir) = picked {
+            request_sign_in(state, &id, Some(sign_in::Page::Picked(dir)));
         }
         return;
     }
@@ -1626,22 +1835,16 @@ fn set_menu_bar_window(state: &mut TrayState, window: UsageWindow) {
 /// Start a switch the popover asked for. Only a vendor and label the host
 /// itself reported are accepted, and never while one is already running.
 fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
-    let allowed = facts_snapshot(&state.facts).accounts.iter().any(|fact| {
+    let facts = facts_snapshot(&state.facts);
+    let known = facts.accounts.iter().any(|fact| {
         fact.vendor == vendor
-            && !fact.switching
             && fact.active.as_deref() != Some(label)
             && fact.labels.iter().any(|known| known == label)
     });
-    if !allowed {
+    if !known || facts.turns(vendor).is_none() {
         return;
     }
-    with_facts(&state.facts, |f| {
-        for fact in f.accounts.iter_mut().filter(|fact| fact.vendor == vendor) {
-            fact.target = label.to_string();
-            fact.switching = true;
-            fact.error.clear();
-        }
-    });
+    with_facts(&state.facts, |f| f.begin_switch(vendor, label));
     apply_facts(state);
     let facts = state.facts.clone();
     let proxy = state.proxy.clone();
@@ -1657,17 +1860,184 @@ fn request_account_switch(state: &mut TrayState, vendor: &str, label: &str) {
         });
     if spawned.is_err() {
         with_facts(&state.facts, |f| {
-            for fact in f
-                .accounts
-                .iter_mut()
-                .filter(|fact| fact.vendor == failed_vendor)
-            {
-                fact.switching = false;
-                fact.error = "could not start the account switch".into();
-            }
+            f.end_switch(&failed_vendor, "could not start the account switch");
+        });
+        apply_facts(state);
+        let _ = state.worker.send(WorkerCmd::Refresh);
+    }
+}
+
+/// Sign the account of a report entry in again, in the Chrome profile it uses
+/// or where it was `picked`. Another click starts over: the page of the first
+/// one may be long closed.
+fn request_sign_in(state: &mut TrayState, id: &str, picked: Option<sign_in::Page>) {
+    let facts = facts_snapshot(&state.facts);
+    let Some(entry) = entry(&state.payload, id)
+        .filter(|entry| entry["sign_in_needed"] == true && facts.sign_in_ids.contains(id))
+    else {
+        return;
+    };
+    let page = match picked {
+        Some(page) => page,
+        None if matches!(facts.sign_ins.get(id), Some(SignInFact::WrongAccount(_)))
+            || super::payload::holds_another_account(entry) =>
+        {
+            sign_in::Page::Ask
+        }
+        None => sign_in::Page::Known,
+    };
+    let fact = sign_in::after_a_click(entry, &facts, || {
+        let id = id.to_owned();
+        let (facts, proxy) = (state.facts.clone(), state.proxy.clone());
+        state.sign_ins.start(&id.clone(), move |attempt| {
+            let whose = whose_card(&facts_snapshot(&facts), &id);
+            let result = match sign_in::run(&id, &page, whose.1.as_deref(), &attempt) {
+                Ok(sign_in::Outcome::PickProfile(profiles)) => {
+                    let _ = proxy.send_event(UserEvent::PickProfile {
+                        id,
+                        attempt,
+                        profiles,
+                    });
+                    return;
+                }
+                Ok(sign_in::Outcome::SignedIn) => {
+                    refresh_account_facts(&facts);
+                    Ok(())
+                }
+                Err(_) if whose_card(&facts_snapshot(&facts), &id) != whose => {
+                    Err(sign_in::Failure::Canceled)
+                }
+                Err(failure) => Err(failure),
+            };
+            let _ = proxy.send_event(UserEvent::SignedIn {
+                id,
+                attempt,
+                result,
+            });
+        })
+    });
+    with_facts(&state.facts, |f| {
+        f.sign_ins.insert(id.to_owned(), fact);
+    });
+    apply_facts(state);
+}
+
+/// Leave an entry's sign-in in `fact`, unless a later one took its place.
+fn end_sign_in(
+    state: &mut TrayState,
+    id: &str,
+    attempt: &Attempt,
+    fact: Option<SignInFact>,
+) -> bool {
+    let current = state.sign_ins.end(id, attempt);
+    if current {
+        with_facts(&state.facts, |f| {
+            match fact {
+                Some(fact) => f.sign_ins.insert(id.to_owned(), fact),
+                None => f.sign_ins.remove(id),
+            };
         });
         apply_facts(state);
     }
+    current
+}
+
+fn finish_sign_in(
+    state: &mut TrayState,
+    id: &str,
+    attempt: &Attempt,
+    result: Result<(), sign_in::Failure>,
+) {
+    let fact = match &result {
+        Ok(()) => Some(SignInFact::Done),
+        Err(sign_in::Failure::Canceled) => None,
+        Err(sign_in::Failure::WrongAccount(email)) => Some(SignInFact::WrongAccount(email.clone())),
+        Err(failure) => Some(SignInFact::Failed(failure.message())),
+    };
+    if !end_sign_in(state, id, attempt, fact) {
+        return;
+    }
+    match result {
+        Ok(()) => {
+            let _ = state.worker.send(WorkerCmd::RefreshEntry(id.to_owned()));
+        }
+        // The browser says nothing about these, or says that all went well.
+        Err(failure) if failure.needs_telling() && !state.popover_open => {
+            prepare_popover(state, Some(id.to_owned()));
+        }
+        Err(_) => {}
+    }
+}
+
+/// A sign-in that ended says nothing about an entry that works again.
+fn forget_settled_sign_ins(state: &mut TrayState, reported: Option<&str>) {
+    let needed: Vec<String> = state.payload["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["sign_in_needed"] == true)
+        .filter_map(|entry| entry["id"].as_str().map(str::to_owned))
+        .collect();
+    with_facts(&state.facts, |f| {
+        f.sign_ins.retain(|id, fact| match fact {
+            SignInFact::Waiting => true,
+            SignInFact::Done => needed.contains(id) && reported != Some(id),
+            // Every report has the accounts where they are now.
+            SignInFact::Failed(why) => {
+                needed.contains(id) && *why != sign_in::Failure::Switching.message()
+            }
+            SignInFact::WrongAccount(_) => needed.contains(id),
+        });
+    });
+}
+
+fn profile_lines(state: &mut TrayState, profiles: &[Profile], used: Option<&str>) -> Vec<MenuLine> {
+    state.menu_profiles = profiles.iter().map(|p| p.dir.clone()).collect();
+    profiles
+        .iter()
+        .zip(MENU_PROFILES..)
+        .map(|(profile, tag)| MenuLine::Pick {
+            title: profile.title.clone(),
+            tag,
+            checked: used == Some(profile.dir.as_str()),
+        })
+        .collect()
+}
+
+/// What is left to pick while macOS does not let this app list the profiles.
+fn blocked_lines(pt: bool) -> [MenuLine; 2] {
+    let pick = |en: &str, br: &str, tag| MenuLine::Pick {
+        title: (if pt { br } else { en }).to_owned(),
+        tag,
+        checked: false,
+    };
+    [
+        pick(
+            "Sign in with the default browser",
+            "Entrar pelo navegador padrão",
+            MENU_DEFAULT_BROWSER,
+        ),
+        pick(
+            "Allow choosing the Chrome profile…",
+            "Permitir a escolha do perfil do Chrome…",
+            MENU_CHROME_ACCESS,
+        ),
+    ]
+}
+
+fn pick_profile(state: &mut TrayState, id: &str, profiles: &Profiles) {
+    state.menu_provider = Some(id.to_owned());
+    let heading = if state.language == "pt-BR" {
+        format!("Perfil do Chrome de {}", entry_title(state, id))
+    } else {
+        format!("Chrome profile for {}", entry_title(state, id))
+    };
+    let mut lines = vec![MenuLine::Heading(heading)];
+    match profiles {
+        Profiles::Listed(profiles) => lines.extend(profile_lines(state, profiles, None)),
+        Profiles::Blocked(_) => lines.extend(blocked_lines(state.language == "pt-BR")),
+    }
+    state.provider_items.show_menu_at_mouse(&lines);
 }
 
 /// Act on a validated popover command. The boundary already checked shape,
@@ -1708,6 +2078,11 @@ fn handle_command(state: &mut TrayState, command: Command, control_flow: &mut Co
                 let _ = state
                     .worker
                     .send(WorkerCmd::RefreshEntry(id.as_str().to_owned()));
+            }
+        }
+        Command::SignIn { id } => {
+            if report_has_entry(&state.payload, id.as_str()) {
+                request_sign_in(state, id.as_str(), None);
             }
         }
         Command::SetShortcut { value } => set_shortcut(state, &value.0),
@@ -3165,6 +3540,134 @@ mod presentation_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktop_account_never_gives_a_cli_its_email() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profiles/app");
+        std::fs::create_dir_all(&profile).unwrap();
+        let home = dir.path().join("home.json");
+        let write = |file: &Path, body: Value| std::fs::write(file, body.to_string()).unwrap();
+        write(
+            &home,
+            json!({"oauthAccount": {"accountUuid": "u", "emailAddress": "cli@example.test"}}),
+        );
+        write(
+            &profile.join("meta.json"),
+            json!({"email": "app@example.test", "accountUuid": "other"}),
+        );
+        let mut config = Config::default();
+        config.openai.enabled = false;
+        config.anthropic.accounts_dir = None;
+        config.anthropic.desktop_profiles_dir = Some(dir.path().join("profiles"));
+
+        let (cli, desktop) = account_emails(&config, Some(&home));
+        let one = |id: &str, email: &str| Emails::from([(id.to_owned(), email.to_owned())]);
+        assert_eq!(cli, one("anthropic", "cli@example.test"));
+        assert_eq!(desktop, one("anthropic@app", "app@example.test"));
+
+        let mut facts = HostFacts::default();
+        facts.accounts.push(AccountSwitchFact {
+            vendor: "anthropic".into(),
+            ..Default::default()
+        });
+        facts.begin_switch("anthropic", "work");
+        AccountReading {
+            accounts: vec![AccountSwitchFact {
+                vendor: "anthropic".into(),
+                active: Some("home".into()),
+                ..Default::default()
+            }],
+            account_emails: cli.clone(),
+            desktop_emails: desktop.clone(),
+            other_sign_ins: one("anthropic@work", "other@example.test"),
+            sign_in_ids: ["anthropic".into()].into(),
+            login_files: ["/codex/work.json".into()].into(),
+        }
+        .put(&mut facts);
+        assert_eq!(facts.other_sign_ins["anthropic@work"], "other@example.test");
+        assert_eq!((facts.account_emails, facts.desktop_emails), (cli, desktop));
+        assert!(facts.sign_in_ids.contains("anthropic"));
+        assert!(facts.login_files.contains("/codex/work.json"));
+        let [fact] = &facts.accounts[..] else {
+            panic!("one vendor");
+        };
+        assert_eq!(fact.active.as_deref(), Some("home"));
+        assert!(
+            fact.switching && fact.target == "work",
+            "the switch goes on"
+        );
+    }
+
+    #[test]
+    fn an_account_that_someone_else_signed_in_to_says_who() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.anthropic.accounts_dir = Some(dir.path().to_owned());
+        let account = |uuid: &str| json!({"accountUuid": uuid, "emailAddress": format!("{uuid}@example.test")});
+        for (label, recorded, signed_in) in [("work", "work", "home"), ("home", "home", "home")] {
+            let own = dir.path().join(label);
+            std::fs::create_dir(&own).unwrap();
+            for (file, body) in [
+                (
+                    ".ai-usagebar-identity.json",
+                    json!({"oauth_account": account(recorded)}),
+                ),
+                (".claude.json", json!({"oauthAccount": account(signed_in)})),
+            ] {
+                std::fs::write(own.join(file), body.to_string()).unwrap();
+            }
+        }
+        let saved = |owner: &'static str| move |_: &str| Some(owner.to_owned());
+        let other = [("anthropic@work".to_owned(), "home@example.test".to_owned())];
+        assert_eq!(other_sign_ins(&config, saved("home")), other.into());
+        // An older login came back, or none says whose it is.
+        assert!(other_sign_ins(&config, saved("third")).is_empty());
+        assert!(other_sign_ins(&config, |_| None).is_empty());
+        config.anthropic.enabled = false;
+        assert!(other_sign_ins(&config, saved("home")).is_empty());
+    }
+
+    #[test]
+    fn a_failed_sign_in_stays_with_the_account_it_was_for() {
+        let reading = |label: Option<&str>, email: &str| AccountReading {
+            accounts: label
+                .map(|label| AccountSwitchFact {
+                    vendor: "openai".into(),
+                    active: Some(label.into()),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
+            account_emails: [("openai".to_owned(), email.to_owned())].into(),
+            desktop_emails: Emails::new(),
+            other_sign_ins: Emails::new(),
+            sign_in_ids: Default::default(),
+            login_files: Default::default(),
+        };
+        let wrong = SignInFact::WrongAccount(None);
+        // Two accounts can share an e-mail, and one that is not kept has no label.
+        let kept = [(Some("home"), "me@x.test"), (Some("work"), "me@x.test")];
+        let loose = [(None, "me@x.test"), (None, "other@x.test")];
+        for [(label, email), (next_label, next_email)] in [kept, loose] {
+            for (fact, follows) in [
+                (wrong.clone(), false),
+                (SignInFact::Failed("No."), false),
+                (SignInFact::Waiting, true),
+                (SignInFact::Done, true),
+            ] {
+                let mut facts = HostFacts::default();
+                reading(label, email).put(&mut facts);
+                facts.sign_ins.insert("openai".into(), fact.clone());
+                facts.sign_ins.insert("openai@home".into(), wrong.clone());
+                reading(label, email).put(&mut facts);
+                assert_eq!(facts.sign_ins.get("openai"), Some(&fact));
+                reading(next_label, next_email).put(&mut facts);
+                assert_eq!(facts.sign_ins.contains_key("openai"), follows, "{fact:?}");
+                assert_eq!(facts.sign_ins.get("openai@home"), Some(&wrong));
+            }
+        }
+    }
 
     #[test]
     fn the_default_card_names_the_account_its_credential_belongs_to() {

@@ -10,6 +10,7 @@ import MdiTab from "~icons/mdi/tab";
 import MdiViewAgendaOutline from "~icons/mdi/view-agenda-outline";
 import { ProviderIcon } from "@/components/ProviderIcon";
 import { AccountControl, AccountSwitchFailure, ProviderLinks } from "@/components/ProviderSection";
+import { SignedInAs, SignInAgain, SignInButton } from "@/components/SignInAgain";
 import { translateUsage, useI18n } from "@/lib/i18n";
 import type { Card, Layout, MetricRow, PanelView, Payload, Row } from "@/lib/types";
 import { accountSwitchFor, cardHasExtras, headlineLabel, nextUpdateLabel, prefsForCard, providerIconId, providerLinks, resetText, sendCommand, usageColor, usageGoal, visibleRowsFor } from "../model.js";
@@ -27,6 +28,7 @@ interface MacDashboardProps {
 }
 
 interface MacPanelHeaderProps {
+  cards: Card[];
   focusId?: string;
   view: PanelView;
   pinned: boolean;
@@ -36,8 +38,9 @@ interface MacPanelHeaderProps {
 }
 
 /** Provider clicks refresh just that account; the overview refreshes all. */
-export function MacPanelHeader({ focusId, view, pinned, onView, onPin, onOpenSettings }: MacPanelHeaderProps) {
+export function MacPanelHeader({ cards, focusId, view, pinned, onView, onPin, onOpenSettings }: MacPanelHeaderProps) {
   const { t } = useI18n();
+  const focused = focusId ? cards.find((card) => card.id === focusId) : undefined;
   const views: [PanelView, string, typeof MdiTab][] = [
     ["list", t("List"), MdiViewAgendaOutline],
     ["tabs", t("Tabs"), MdiTab],
@@ -48,6 +51,7 @@ export function MacPanelHeader({ focusId, view, pinned, onView, onPin, onOpenSet
         <h1>AI Usage</h1>
         <p>{t("Usage and balance")}</p>
       </div> : null}
+      {focused?.signIn ? <SignInButton className="mac-header-sign-in" id={focused.id} /> : null}
       <div className="mac-dashboard-actions">
         {!focusId ? (
           <div className="mac-view-switch" role="group" aria-label={t("Panel View")}>
@@ -352,6 +356,7 @@ export function MacDashboard({ cards, layout, nowMs, payload, focusId, onOpenCus
               ) : selected.error ? (
                 <div className="mac-empty-state">
                   <strong>{t(selected.errorTitle || "Usage unavailable")}</strong>
+                  <SignedInAs email={selected.signedInAs} />
                   <p>{t(selected.errorHint || selected.error)}</p>
                 </div>
               ) : (
@@ -360,6 +365,7 @@ export function MacDashboard({ cards, layout, nowMs, payload, focusId, onOpenCus
               {selected.error && rows.length ? <p className="mac-cached-note">{t(selected.errorTitle)}: {t(selected.errorHint)}</p>
                 : selected.warning && rows.length ? <p className="mac-cached-note" title={selected.warning.raw}>{t(selected.warning.title)}{selected.warning.hint ? `: ${t(selected.warning.hint)}` : ""}</p>
                 : null}
+              <SignInAgain className="px-[14px] pb-[13px]" id={selected.id} signIn={selected.signIn ?? null} noteOnly={!!focusId} />
               {(hasExtras || links.length > 0) && onToggleCollapse ? (
                 <button type="button" className="plain-btn flex w-full justify-center py-[5px] text-label-2" aria-expanded={expanded} aria-label={t(expanded ? "Show less" : "Show more")} onClick={() => onToggleCollapse(selected.id)}>
                   {expanded ? <MdiChevronUp /> : <MdiChevronDown />}

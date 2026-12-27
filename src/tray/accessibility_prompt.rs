@@ -146,10 +146,7 @@ define_class!(
 
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: &NSButton) {
-            let url = NSURL::URLWithString(&NSString::from_str(
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-            )).expect("static System Settings URL");
-            if !NSWorkspace::sharedWorkspace().openURL(&url) {
+            if !open_settings("Privacy_Accessibility") {
                 self.ivars().status.setStringValue(&NSString::from_str(
                     "Abra Ajustes do Sistema > Privacidade e Segurança > Acessibilidade.",
                 ));
@@ -157,6 +154,13 @@ define_class!(
         }
     }
 );
+
+/// Open a list of System Settings > Privacy & Security. Whether it opened.
+pub fn open_settings(list: &str) -> bool {
+    let url = format!("x-apple.systempreferences:com.apple.preference.security?{list}");
+    NSURL::URLWithString(&NSString::from_str(&url))
+        .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url))
+}
 
 fn label(mtm: MainThreadMarker, text: &str, frame: NSRect) -> Retained<NSTextField> {
     let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);

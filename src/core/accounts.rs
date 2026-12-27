@@ -132,13 +132,13 @@ impl Failure {
                 "A sessão atual não está cadastrada no aplicativo, e o cadastro de contas ainda não está disponível na interface. A troca foi cancelada para preservar seu acesso."
             }
             Self::MissingLogin => {
-                "Esta conta está sem uma sessão salva, e conectar contas ainda não está disponível na interface."
+                "Esta conta está sem uma sessão salva. Use \"Entrar de novo\" no cartão dela."
             }
             Self::InvalidAccountState => {
                 "A identidade salva desta conta está inválida ou duplicada. Confira as contas conectadas antes de trocar."
             }
             Self::WrongAccount => {
-                "A sessão salva nesta conta pertence a outra conta. Esta conta precisa de um novo login no Claude Code, e conectar contas ainda não está disponível na interface."
+                "A sessão salva nesta conta pertence a outra conta. Use \"Entrar de novo\" no cartão dela."
             }
             Self::UnidentifiedLogin => {
                 "Uma sessão do Claude Code envolvida nesta troca não informa a qual conta pertence. A troca foi cancelada para não guardar nem ativar uma sessão na conta errada. Um novo login no Claude Code regrava essa informação."

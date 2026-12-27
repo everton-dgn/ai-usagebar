@@ -8,12 +8,21 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Adicionado
 
+- Login rápido para contas do Claude Code e do Codex com a sessão expirada. A
+  barra mostra um triângulo laranja no canto do ícone do provedor, inclusive em
+  conta sem leitura salva, que antes sumia. **Entrar de novo**, no painel ou no
+  clique direito, abre a página no perfil do Chrome da conta e atualiza os dados
+  quando o login termina. Se o navegador entrar com outra conta, a sessão não é
+  gravada, nem na conta em uso nos terminais, e o cartão mostra o e-mail usado.
 - Opções globais da barra no clique direito do ícone principal: janela, valor,
   cor, só a conta em uso e centralização. Janela, valor e cor escolhidos ali
   valem para todos os provedores e descartam as escolhas individuais.
 
 ### Alterado
 
+- Quando a faixa central não cabe inteira na barra, ela mostra os primeiros
+  provedores, na ordem dos cartões do painel, até onde houver espaço. Antes
+  sumia toda, mesmo que faltassem poucos pontos.
 - README com captura da barra de menus em uso, preferências visuais e lista
   completa dos 24 provedores, sem identificação pessoal nas imagens.
 - Produto concentrado no aplicativo visual do macOS, com a interface existente.
@@ -33,6 +42,9 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 - A leitura dos ícones da barra gasta cerca de um terço da CPU: a lista de
   aplicativos abertos não é mais refeita a cada vez, e os processos sem interface
   são consultados com menos frequência.
+- O macOS avisa quando a barra de menus se esconde ou passa a outro aplicativo.
+  A faixa central reage na hora, e a pergunta que o AI Usage fazia a cada 150 ms
+  passa a ser feita a cada 750 ms, só por garantia.
 - Com o painel fechado, a atualização dos dados não deixa mais o aplicativo
   acordando cerca de 180 vezes por segundo. Vale do macOS 14 em diante.
 - A faixa central volta a aparecer quando o ícone do AI Usage é o primeiro da
@@ -41,6 +53,12 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
   casos o macOS precisa confirmar espaço livre antes dos ícones.
 - A faixa central volta a exibir os provedores quando um aplicativo trava
   ao iniciar e o macOS confirma espaço livre antes dos ícones da barra.
+- Quando um aplicativo cria o primeiro ícone na barra, a faixa central se ajusta
+  em cerca de um segundo no macOS 27, no máximo dois nas medições. Antes levava
+  até cinco, quase sempre escondida.
+- A faixa central pisca menos quando um aplicativo demora a responder. Ela fica
+  parada enquanto o sistema confirma que a barra está livre ao lado dos ícones.
+  Antes, sumia na segunda falha seguida.
 - A faixa central preserva a posição durante uma falha passageira na leitura
   dos ícones da barra. Aplicativos sem ícones são consultados com menos
   frequência para reduzir o uso de CPU.
@@ -50,8 +68,8 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 - Fechar o painel ao voltar para o mesmo aplicativo mantém visível a faixa
   central dos provedores na barra de menus.
 - A faixa central dos provedores se oculta em tela cheia e quando os menus
-  do aplicativo deixam pouco espaço. Ela volta ao centro do espaço livre
-  quando os indicadores cabem novamente.
+  do aplicativo não deixam espaço nem para o primeiro. Ela volta ao centro do
+  espaço livre quando os indicadores cabem novamente.
 - Na opção **Semanal**, a barra de menus mostra o consumo semanal geral do
   Claude. Em **Maior uso**, compara as cotas da conta. Limites por modelo,
   como Fable e Sonnet, continuam visíveis no painel.

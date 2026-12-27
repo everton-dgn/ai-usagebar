@@ -380,6 +380,7 @@ export default function App() {
 
   const macHeader = (
     <MacPanelHeader
+      cards={cards}
       focusId={focusId}
       view={layout.panelView}
       pinned={layout.pinned}

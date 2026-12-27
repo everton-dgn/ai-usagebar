@@ -307,11 +307,11 @@ async fn fetch_locked(
                         );
                     }
                     Err(e) if rotated => {
-                        cache.write_last_error(0, &rotated_token_lost_message(&e));
+                        let note = cache.write_last_error(0, &rotated_token_lost_message(&e));
                         note_refused_snapshot(cache, &creds_source);
                         return with_oauth_plan(
                             &plan_label,
-                            handle_auth_failure(cache, plan_label.clone(), false),
+                            handle_auth_failure(cache, plan_label.clone(), Some(note), refused()),
                         );
                     }
                     // When only the access token changed, a failed write loses
@@ -320,32 +320,38 @@ async fn fetch_locked(
                 }
             }
             Ok(Err(AppError::Http { status, body })) => {
-                cache.write_last_error(status, &body);
+                let (note, original) = if oauth::ends_the_session(status, &body) {
+                    // The popover reads the note under a cached reading.
+                    (format!("{NEW_SIGN_IN} ({body})"), refused())
+                } else {
+                    (body.clone(), AppError::Http { status, body })
+                };
+                let note = cache.write_last_error(status, &note);
                 if grant_refused {
                     note_refused_snapshot(cache, &creds_source);
                 }
                 return with_oauth_plan(
                     &plan_label,
-                    handle_auth_failure(cache, plan_label.clone(), false),
+                    handle_auth_failure(cache, plan_label.clone(), Some(note), original),
                 );
             }
             Ok(Err(e)) if e.is_transient() => {
                 return with_oauth_plan(
                     &plan_label,
-                    handle_auth_failure(cache, plan_label.clone(), true),
+                    handle_auth_failure(cache, plan_label.clone(), None, unreachable()),
                 );
             }
             Ok(Err(e)) => {
-                cache.write_last_error(0, &e.to_string());
+                let note = cache.write_last_error(0, &e.to_string());
                 return with_oauth_plan(
                     &plan_label,
-                    handle_auth_failure(cache, plan_label.clone(), false),
+                    handle_auth_failure(cache, plan_label.clone(), Some(note), e),
                 );
             }
             Err(_elapsed) => {
                 return with_oauth_plan(
                     &plan_label,
-                    handle_auth_failure(cache, plan_label.clone(), true),
+                    handle_auth_failure(cache, plan_label.clone(), None, unreachable()),
                 );
             }
         }
@@ -497,7 +503,7 @@ fn fallback_to_cache_silent(
 fn rotated_token_lost_message(err: &AppError) -> String {
     format!(
         "refreshed token could not be saved ({err}); the rotated refresh token is \
-         lost, so a new Claude Code sign-in is needed, which this app cannot do"
+         lost, so a new Claude Code sign-in is needed"
     )
 }
 
@@ -513,19 +519,28 @@ fn note_refused_snapshot(cache: &Cache, source: &creds::CredsSource) {
     }
 }
 
+const NEW_SIGN_IN: &str = "a new Claude Code sign-in is needed";
+
 /// The one place a *synthesized* error beats the original: the refresh failed,
 /// and saying a new Claude Code sign-in is needed tells the user what to do
 /// about it, which the underlying OAuth error does not.
-fn handle_auth_failure(cache: &Cache, plan_label: String, transient: bool) -> Result<FetchOutcome> {
-    let original = if transient {
-        AppError::Transport("no cache and refresh failed transiently".into())
-    } else {
-        AppError::Credentials(
-            "token refresh failed; a new Claude Code sign-in is needed, which this app cannot do"
-                .into(),
-        )
-    };
-    crate::outcome::fallback(cache, None, original, |bytes| {
+fn refused() -> AppError {
+    AppError::Credentials(format!("token refresh failed; {NEW_SIGN_IN}"))
+}
+
+fn unreachable() -> AppError {
+    AppError::Transport("no cache and refresh failed transiently".into())
+}
+
+/// `note` is what this failure left in the cache, if it did: the file may keep
+/// an older one when it cannot be written.
+fn handle_auth_failure(
+    cache: &Cache,
+    plan_label: String,
+    note: Option<(u16, String)>,
+    original: AppError,
+) -> Result<FetchOutcome> {
+    crate::outcome::fallback(cache, note, original, |bytes| {
         parse_payload(bytes, plan_label)
     })
 }

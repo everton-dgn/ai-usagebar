@@ -226,7 +226,7 @@ pub fn resolve(target: &CredsTarget) -> Result<(CredentialsFile, CredsSource)> {
 /// leftover snapshot whose refresh token has already rotated. File-first
 /// (the #15 table) then 400s "Refresh token expired" while `claude` itself
 /// still works. A locked Keychain is still not "no credentials".
-fn read_default_with(
+pub(super) fn read_default_with(
     path: &Path,
     keychain_read: impl Fn() -> Result<Option<String>>,
 ) -> Result<(CredentialsFile, CredsSource)> {
@@ -288,13 +288,14 @@ fn read_named_with(
 
 /// A named account with no usable login in the Keychain or on disk. The
 /// popover classifies it by "sign-in is needed".
-pub const NO_SAVED_LOGIN_MESSAGE: &str = "no saved Claude Code login for this account; a Claude Code sign-in is needed, which this app cannot do";
+pub const NO_SAVED_LOGIN_MESSAGE: &str =
+    "no saved Claude Code login for this account; a Claude Code sign-in is needed";
 
 /// Parse a credentials JSON blob from any source (`source` only labels errors).
 fn parse(raw: &str, source: &str) -> Result<CredentialsFile> {
     serde_json::from_str(raw).map_err(|e| {
         AppError::Credentials(format!(
-            "could not parse {source}: {e}. A new Claude Code sign-in is needed, which this app cannot do."
+            "could not parse {source}: {e}. A new Claude Code sign-in is needed."
         ))
     })
 }

@@ -68,7 +68,7 @@ try {
   assert.doesNotMatch(identity, /Uso atual/);
   for (const pinned of [false, true]) {
     const header = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' },
-      React.createElement(MacPanelHeader, { focusId: 'anthropic', pinned, onPin() {}, onOpenSettings() {} })));
+      React.createElement(MacPanelHeader, { cards: [card], focusId: 'anthropic', pinned, onPin() {}, onOpenSettings() {} })));
     assert.equal((header.match(/<button/g) || []).length, 4);
     assert.doesNotMatch(header, /AI Usage|mac-view-switch/);
     assert.match(header, /mac-pin-button/);
@@ -76,7 +76,7 @@ try {
     assert.match(header, /aria-label="Redefinir tamanho do painel"/);
   }
   const overviewHeader = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' },
-    React.createElement(MacPanelHeader, { view: 'list', pinned: true, onView() {}, onPin() {}, onOpenSettings() {} })));
+    React.createElement(MacPanelHeader, { cards: [card], view: 'list', pinned: true, onView() {}, onPin() {}, onOpenSettings() {} })));
   assert.match(overviewHeader, /AI Usage/);
   assert.match(overviewHeader, /aria-label="Lista" aria-pressed="true"/);
   assert.match(overviewHeader, /aria-label="Abas" aria-pressed="false"/);
@@ -336,7 +336,7 @@ try {
     assert.ok(note.includes(`>Não foi possível trocar para esta conta: ${shownReason}</span>`), note || html);
     // Control, bidi and line-break characters never reach the card; markup stays text.
     assert.doesNotMatch(note, /[\u0000-\u001f\u007f‪-‮⁦-⁩]|<b>/);
-    // No sign-in exists in this app, so the note names no command, terminal or button.
+    // The note names no command, terminal or button.
     assert.doesNotMatch(note, /<button|terminal|`/i);
   }
   // Only the failed target says so: not the account in use, another login, or a running switch.
@@ -375,6 +375,72 @@ try {
   assert.match(frozen, /Em cache/);
   assert.match(frozen, /class="mac-cached-note" title="Refresh token expired">Sessão expirada: /);
   assert.doesNotMatch(frozen, /HTTP 400/);
+  assert.doesNotMatch(frozen, /sign-in-again/);
+
+  // A session that ended has its way back on the card, and only there.
+  const signInCard = (entry, sign_ins) => projectCards(parseHostPayload({
+    entries: [{ id: 'anthropic@work', display_name: 'Work', sign_in_needed: true, ...entry }], sign_ins,
+  }), nowMs)[0];
+  const ended = { stale: true, sections: [
+    { type: 'metric', label: 'Session', percent: 40, severity: 'low' },
+    { type: 'text', label: 'HTTP 400', value: 'Refresh token expired' },
+  ] };
+  const failed = { status: 'error', error: 'HTTP 401: authentication rejected', sections: [] };
+  const waiting = { 'anthropic@work': { waiting: true, error: '' } };
+  const gaveUp = { 'anthropic@work': { waiting: false, error: 'The sign-in took too long.' } };
+  // A provider's own panel has the button in its header, not under the meters.
+  const ownPanel = (shown, focusId = shown.id) => React.createElement(React.Fragment, {},
+    React.createElement(MacPanelHeader, { cards: [card, shown], focusId, onPin() {}, onOpenSettings() {} }),
+    React.createElement(MacDashboard, { cards: [card, shown], layout: emptyLayout(), nowMs, payload, focusId, onOpenCustomize() {} }));
+  const views = (shown) => [
+    ownPanel(shown),
+    React.createElement(MacDashboard, { cards: [shown], layout: emptyLayout(), nowMs, payload, onOpenCustomize() {} }),
+    React.createElement(TooltipProvider, {}, React.createElement(ProviderSection, { card: shown, layout: emptyLayout(), nowMs, payload })),
+  ].map((view) => renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' }, view)));
+  for (const entry of [ended, failed]) {
+    for (const html of views(signInCard(entry))) {
+      assert.equal(html.match(/<button[^>]*>Entrar de novo<\/button>/g)?.length, 1);
+      assert.match(html, /Sessão expirada/);
+      assert.match(html, /Entre de novo para atualizar esta conta\./);
+      assert.doesNotMatch(html, /role="(status|alert)"/);
+    }
+    for (const html of views(signInCard(entry, waiting))) {
+      assert.match(html, /<p role="status">Termine o login no navegador\./);
+      assert.equal(html.match(/<button[^>]*>Entrar de novo<\/button>/g)?.length, 1);
+    }
+    for (const html of views(signInCard(entry, gaveUp))) {
+      assert.match(html, /<p role="alert">O login demorou demais\.<\/p>/);
+      assert.equal(html.match(/<button[^>]*>Entrar de novo<\/button>/g)?.length, 1);
+    }
+    for (const html of views(signInCard({ ...entry, sign_in_needed: false }, waiting))) {
+      assert.doesNotMatch(html, /sign-in-again|mac-header-sign-in/);
+    }
+    // The host would not find an account by an id that was cut.
+    assert.equal(signInCard({ ...entry, id: `anthropic@${'w'.repeat(200)}` }).signIn, null);
+    for (const signIns of [undefined, waiting, gaveUp]) {
+      const shown = signInCard(entry, signIns);
+      const [own] = views(shown);
+      const button = own.search(/<button[^>]*mac-header-sign-in/);
+      assert.ok(button >= 0 && button < own.indexOf('mac-pin-button'));
+      assert.equal(own.includes('sign-in-again'), !!signIns, 'the card only says how the sign-in goes');
+      const other = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' }, ownPanel(shown, card.id)));
+      assert.doesNotMatch(other, /Entrar de novo|sign-in-again/, 'another account has the button');
+    }
+  }
+  // The saved session of another account, and a sign-in that ended in one, say which.
+  const other = 'other@example.test';
+  const strayed = { status: 'error', error: 'the Claude Code login saved for this account belongs to another account', sections: [] };
+  for (const html of views(signInCard({ ...strayed, signed_in_as: other }))) {
+    assert.match(html, /A sessão salva é de outra conta<\/(strong|span)><span[^>]*>Login feito com other@example\.test<\/span>/);
+  }
+  const refused = { 'anthropic@work': { waiting: false, error: "That was another account. Try again in this one's Chrome profile." } };
+  const refusedAs = { 'anthropic@work': { ...refused['anthropic@work'], signed_in_as: other } };
+  for (const html of views(signInCard(failed, refusedAs))) {
+    assert.match(html, /<p role="alert">O login foi de outra conta\.[^<]*<span[^>]*>Login feito com other@example\.test<\/span><\/p>/);
+  }
+  for (const html of [...views(signInCard(strayed)), ...views(signInCard(failed, refused))]) {
+    assert.doesNotMatch(html, /Login feito com/, 'nobody is named without an address');
+  }
   const fresh = renderToStaticMarkup(React.createElement(LanguageProvider, { language: 'pt-BR' },
     React.createElement(MacDashboard, { cards: [card], layout: emptyLayout(), nowMs, payload, focusId: 'anthropic', onOpenCustomize() {} })));
   assert.doesNotMatch(fresh, /mac-cached-note/);

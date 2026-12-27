@@ -265,6 +265,7 @@ body:has(.mac-panel) {
 }
 
 .mac-panel .mac-dashboard-header[data-focused="true"] {
+  flex-wrap: nowrap;
   justify-content: flex-end;
 }
 
@@ -646,6 +647,26 @@ body:has(.mac-panel) {
   background: var(--blue);
   color: white;
   cursor: pointer;
+}
+
+.mac-header-sign-in {
+  align-self: center;
+  height: 29px;
+  margin: 0;
+  padding-block: 0;
+  white-space: nowrap;
+}
+
+.sign-in-again {
+  display: flex;
+  flex-direction: column;
+}
+
+.sign-in-again p {
+  margin: 0;
+  color: var(--label-2);
+  font-size: 11px;
+  line-height: 1.35;
 }
 
 .mac-dashboard-status {

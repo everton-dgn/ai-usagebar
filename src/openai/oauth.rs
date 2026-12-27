@@ -94,14 +94,17 @@ pub async fn refresh(
     let body = crate::vendor::read_body_capped(resp, crate::vendor::MAX_BODY_BYTES).await?;
     let body = String::from_utf8_lossy(&body).into_owned();
     if !status.is_success() {
-        let msg = crate::anthropic::oauth::parse_error_body(&body)
-            .unwrap_or_else(|| "Refresh failed".into());
+        let msg =
+            crate::anthropic::oauth::error_code(&body).unwrap_or_else(|| "Refresh failed".into());
         return Err(AppError::Http {
             status: status.as_u16(),
             body: msg,
         });
     }
-    serde_json::from_str(&body).map_err(|e| AppError::Schema(format!("openai token response: {e}")))
+    serde_json::from_str(&body).map_err(|e| {
+        let fault = crate::anthropic::oauth::at_fault(&e);
+        AppError::Schema(format!("openai token response: {fault}"))
+    })
 }
 
 pub fn needs_refresh(expires_at_secs: i64, now_secs: i64) -> bool {
@@ -201,12 +204,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_400_returns_http_with_description() {
+    async fn a_refusal_carries_the_code_and_none_of_the_prose() {
         let mut server = mockito::Server::new_async().await;
         server
             .mock("POST", "/oauth/token")
             .with_status(400)
-            .with_body(r#"{"error":"invalid_grant","error_description":"Refresh expired"}"#)
+            .with_body(
+                r#"{"error":{"code":"refresh_token_reused","message":"https://auth.test/x"}}"#,
+            )
             .create_async()
             .await;
         let client = reqwest::Client::new();
@@ -216,7 +221,7 @@ mod tests {
         match err {
             AppError::Http { status, body } => {
                 assert_eq!(status, 400);
-                assert_eq!(body, "Refresh expired");
+                assert_eq!(body, "refresh_token_reused");
             }
             other => panic!("expected Http error, got {other:?}"),
         }

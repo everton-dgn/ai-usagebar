@@ -41,6 +41,9 @@ struct Entry {
     /// it declared `brand`. The asset itself stays with the frontend — each
     /// ships its own artwork — so this names the provider, never a file.
     brand: Option<String>,
+    /// The usage comes from the Claude Desktop app's own login. The id does not
+    /// tell it from a Claude Code account with the same label.
+    desktop: bool,
     plan: Option<String>,
     sections: Vec<ReportSection>,
     error: Option<String>,
@@ -194,6 +197,7 @@ fn entry_from_state(tab: &TabId, state: &TabState, now: chrono::DateTime<Utc>) -
         short_name: tab_short_name(tab),
         icon: tab_icon(tab),
         brand: tab_brand(tab),
+        desktop: tab.desktop,
         plan: match state {
             TabState::Error { plan, .. } => plan
                 .as_deref()
@@ -383,6 +387,11 @@ fn render_json_entries(entries: &[Entry]) -> String {
     .to_string()
 }
 
+#[cfg(test)]
+pub(crate) fn json_row(tab: &TabId, state: &TabState) -> serde_json::Value {
+    json_rows(&[entry_from_state(tab, state, Utc::now())]).remove(0)
+}
+
 fn json_rows(entries: &[Entry]) -> Vec<serde_json::Value> {
     entries
         .iter()
@@ -450,6 +459,9 @@ fn json_rows(entries: &[Entry]) -> Vec<serde_json::Value> {
             if let Some(email) = &entry.email {
                 row["email"] = json!(email.as_str());
             }
+            if entry.desktop {
+                row["desktop"] = json!(true);
+            }
             row
         })
         .collect()
@@ -479,6 +491,7 @@ mod tests {
             short_name: VendorId::Anthropic.short_name().into(),
             icon: VendorId::Anthropic.bar_icon().into(),
             brand: Some(VendorId::Anthropic.slug().into()),
+            desktop: false,
             plan: Some("Claude Max 20x".into()),
             sections,
             error: None,

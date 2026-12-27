@@ -12,6 +12,7 @@ são operações diferentes.
 | Atualizar | Consulta novamente os dados das entradas monitoradas |
 | Personalizar ou ocultar | Muda a apresentação do cartão ou da barra |
 | Trocar conta Claude ou Codex | Ativa uma conta já cadastrada e disponível para troca |
+| Entrar de novo no Claude ou no Codex | Abre o login no perfil do Chrome da conta e atualiza a conta quando ele termina |
 
 A interface ainda não oferece uma jornada completa de cadastro e login para
 todos os provedores nem um formulário geral para chaves de API. Remover os
@@ -39,6 +40,63 @@ contínua.
 O filtro da barra **Só a conta em uso** altera quais itens aparecem. Ele
 não cadastra nem ativa contas.
 
+### Entrar de novo numa conta com a sessão expirada
+
+Quando a sessão de uma conta do Claude Code ou do Codex expira, a barra mostra
+um triângulo laranja no canto inferior direito do ícone do provedor.
+Uma conta sem leitura salva aparece só com o ícone e o triângulo. A conta
+padrão em que ninguém entrou ainda nunca leva o triângulo e só aparece na barra
+quando não há outra para mostrar.
+
+Há dois caminhos para o login, e os dois abrem a página no navegador:
+
+- no painel, o botão **Entrar de novo**: no topo do painel que o clique no item da
+  conta abre, e no cartão da conta no painel geral;
+- na barra, o clique direito no item da conta, que mostra o nome do perfil do
+  Chrome e permite escolher outro em **Entrar em outro perfil**.
+
+O perfil vem, nesta ordem, do arquivo em que o aplicativo o guarda (uma linha
+com a pasta do perfil, como `Profile 6`), do único perfil existente ou do único
+perfil conectado ao Google com o e-mail da conta. O arquivo é `.chrome-profile`
+na pasta da conta do Claude Code e, no Codex, `.auth.json.chrome-profile` ao
+lado do `auth.json`, com o nome do arquivo de sessão da conta. Sem nenhum deles, o
+aplicativo pergunta. O perfil escolhido fica nesse arquivo quando o login
+termina. Sem o Chrome, a página abre no navegador padrão.
+
+O macOS 27 impede que outros aplicativos leiam a pasta do Chrome e não pede
+autorização. Enquanto isso vale, só o perfil guardado nesse arquivo
+funciona: o menu não mostra o nome dele e oferece **Entrar pelo navegador
+padrão**. Para escolher entre os perfis, use **Permitir a escolha do perfil do
+Chrome…** e ligue **Google Chrome** em **Ajustes do Sistema > Privacidade e
+Segurança > Arquivos e Pastas > AI Usage**. O aplicativo lê de lá só a lista de
+perfis, com o nome e o e-mail de cada um.
+
+Quem conduz o login é o próprio Claude Code ou Codex instalado no Mac; o
+aplicativo não recebe a senha. O login acontece numa pasta separada, e o
+aplicativo só guarda a sessão se ela estiver completa e for da mesma conta. Até
+lá, a sessão anterior e a dos terminais ficam como estão. Se o navegador autorizar
+outra conta, nada é gravado: o cartão avisa e mostra o e-mail com que o login foi
+feito, quando o provedor o informa. O próximo clique pergunta o perfil, se o
+aplicativo puder listar mais de um.
+
+No Claude Code, essa pasta é `~/Library/Caches/ai-usagebar/claude-sign-in/anthropic@<conta>`,
+com uma cópia do `settings.json` da conta e um item próprio no Chaves. O aplicativo
+apaga os dois quando o login termina e, se for interrompido antes disso, no próximo
+login da conta. A sessão aceita vai para o lugar em que o aplicativo lê a conta, sem
+mexer nos logins de servidores MCP guardados ali. O cartão padrão só aceita a conta
+dona da sessão em uso; sem essa sessão, ou se ela não informar a conta, aceita
+qualquer uma.
+
+A espera termina em dez minutos, ou quando o aplicativo é fechado. Clicar de
+novo abre outra página e abandona a anterior. O Codex aceita um login por vez.
+Trocar a conta ativa não interrompe os logins em andamento, nem o do cartão
+padrão: o lugar da sessão é decidido no fim, com a troca concluída. Durante uma troca, e até a leitura
+seguinte, o aplicativo não começa outro login daquele provedor: o cartão pede para
+tentar de novo.
+
+O login renova contas já cadastradas. Cadastrar uma conta nova continua fora da
+interface.
+
 ### De quem é cada sessão do Claude
 
 A conta em uso é a dona da sessão guardada no item padrão do Chaves, lida do
@@ -46,7 +104,7 @@ identificador de conta que o Claude Code grava junto do token
 (`claudeAiOauth.accountUuid`). O arquivo `~/.claude.json` não decide isso: toda
 sessão aberta do Claude Code regrava esse arquivo, e ele já apontou uma conta
 enquanto os terminais usavam outra. O aplicativo só escreve nele depois de uma
-troca.
+troca ou de um login da conta em uso.
 
 Cada conta cadastrada guarda, na própria pasta, o registro
 `.ai-usagebar-identity.json` com a conta a que o rótulo pertence. O registro é
@@ -58,8 +116,8 @@ rótulo o token pertence é o identificador gravado nele.
 | Situação | O que acontece |
 | --- | --- |
 | A sessão em uso pertence a outra conta cadastrada | A troca guarda essa sessão na conta dona dela, nunca na que o arquivo apontava |
-| Uma sessão salva está na pasta de outra conta | Na próxima troca ela volta para a conta dona, desde que essa conta esteja sem sessão |
-| A sessão salva de uma conta pertence a outra e não tem para onde ir | O cartão informa que a sessão é de outra conta e não mostra consumo; a troca para essa conta é recusada |
+| Uma sessão salva está na pasta de outra conta | Na próxima troca, ou no próximo login daquela pasta, ela volta para a conta dona, desde que essa conta esteja sem sessão. No login, também volta quando o lugar da dona guarda uma sessão antiga da conta que acabou de entrar |
+| A sessão salva de uma conta pertence a outra e não tem para onde ir | O cartão informa que a sessão é de outra conta, com o e-mail dela quando a pasta o tem, e não mostra consumo; a troca para essa conta é recusada |
 | A sessão em uso não informa a conta | A estrela não aparece e a troca é cancelada, sem substituir essa sessão. Uma sessão salva na pasta errada ainda pode voltar para a conta dona |
 | A sessão salva de uma conta não informa a conta | O cartão avisa e não mostra consumo; a troca para essa conta é recusada |
 | Dois rótulos apontam a mesma conta | Nenhum dos dois é tratado como dono até a duplicidade ser desfeita |
@@ -67,11 +125,11 @@ rótulo o token pertence é o identificador gravado nele.
 | Uma conta cadastrada não tem identidade registrada nem login feito na própria pasta | O cartão informa **Conta sem identidade registrada** e não mostra consumo, mesmo com uma sessão salva |
 | O Chaves nega a leitura da sessão de uma conta que não participa da troca | A troca entre as outras contas segue; o reparo daquela sessão fica para uma troca seguinte. A troca só é recusada se ela fosse gravar por cima da única cópia conhecida da sessão de outra conta |
 
-Uma conta sem sessão própria precisa de um novo login no Claude Code. Para um
-rótulo passar a representar outra conta, cadastre um rótulo novo: o registro
-existente mantém o rótulo antigo na conta original. Se o registro tiver sido
-criado a partir de um login já errado, feche o aplicativo, entre na conta certa
-pelo Claude Code usando a pasta desse rótulo, remova o arquivo
+Uma conta sem sessão própria precisa de um novo login: use **Entrar de novo** no
+painel. Para um rótulo passar a representar outra conta, cadastre um rótulo
+novo: o registro existente mantém o rótulo antigo na conta original. Se o
+registro tiver sido criado a partir de um login já errado, feche o aplicativo,
+entre na conta certa pelo Claude Code usando a pasta desse rótulo, remova o arquivo
 `.ai-usagebar-identity.json` dessa pasta e só então abra o aplicativo de novo.
 O registro é recriado com a identidade que a pasta tiver naquele momento, então
 removê-lo antes do login certo recria o mesmo erro.

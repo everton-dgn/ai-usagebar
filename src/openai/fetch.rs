@@ -118,22 +118,30 @@ pub async fn fetch_snapshot_routed(
                 if let Err(e) = creds::write_back(creds_path, &auth)
                     && rotated
                 {
-                    cache.write_last_error(0, &rotated_token_lost_message(&e));
-                    return handle_auth_failure(cache, plan_hint.as_deref(), false);
+                    let note = cache.write_last_error(0, &rotated_token_lost_message(&e));
+                    return handle_auth_failure(cache, plan_hint.as_deref(), Some(note), refused());
                 }
             }
             Ok(Err(AppError::Http { status, body })) => {
-                cache.write_last_error(status, &body);
-                return handle_auth_failure(cache, plan_hint.as_deref(), false);
+                let (note, original) = if crate::anthropic::oauth::ends_the_session(status, &body) {
+                    // The popover reads the note under a cached reading.
+                    (format!("{NEW_SIGN_IN} ({body})"), refused())
+                } else {
+                    (body.clone(), AppError::Http { status, body })
+                };
+                let note = cache.write_last_error(status, &note);
+                return handle_auth_failure(cache, plan_hint.as_deref(), Some(note), original);
             }
             Ok(Err(e)) if e.is_transient() => {
-                return handle_auth_failure(cache, plan_hint.as_deref(), true);
+                return handle_auth_failure(cache, plan_hint.as_deref(), None, unreachable());
             }
             Ok(Err(e)) => {
-                cache.write_last_error(0, &e.to_string());
-                return handle_auth_failure(cache, plan_hint.as_deref(), false);
+                let note = cache.write_last_error(0, &e.to_string());
+                return handle_auth_failure(cache, plan_hint.as_deref(), Some(note), e);
             }
-            Err(_) => return handle_auth_failure(cache, plan_hint.as_deref(), true),
+            Err(_) => {
+                return handle_auth_failure(cache, plan_hint.as_deref(), None, unreachable());
+            }
         }
     }
 
@@ -251,20 +259,28 @@ fn rotated_token_lost_message(err: &AppError) -> String {
     )
 }
 
+const NEW_SIGN_IN: &str = "sign in to Codex again";
+
 /// The one place a *synthesized* error beats the original: the refresh failed,
 /// and "sign in to Codex again" tells the user what to do about it, which the
 /// underlying OAuth error does not.
+fn refused() -> AppError {
+    AppError::Credentials(format!("openai: token refresh failed; {NEW_SIGN_IN}"))
+}
+
+fn unreachable() -> AppError {
+    AppError::Transport("openai: no cache and refresh failed transiently".into())
+}
+
+/// `note` is what this failure left in the cache, if it did: the file may keep
+/// an older one when it cannot be written.
 fn handle_auth_failure(
     cache: &Cache,
     plan_hint: Option<&str>,
-    transient: bool,
+    note: Option<(u16, String)>,
+    original: AppError,
 ) -> Result<FetchOutcome> {
-    let original = if transient {
-        AppError::Transport("openai: no cache and refresh failed transiently".into())
-    } else {
-        AppError::Credentials("openai: token refresh failed; sign in to Codex again".into())
-    };
-    crate::outcome::fallback(cache, None, original, |bytes| {
+    crate::outcome::fallback(cache, note, original, |bytes| {
         parse_payload(bytes, plan_hint)
     })
 }

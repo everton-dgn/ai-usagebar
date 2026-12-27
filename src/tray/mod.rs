@@ -19,11 +19,19 @@ mod strip;
 #[cfg(target_os = "macos")]
 mod assets;
 #[cfg(target_os = "macos")]
+mod attempts;
+#[cfg(target_os = "macos")]
 mod center_bar;
+#[cfg(target_os = "macos")]
+mod chrome;
 #[cfg(target_os = "macos")]
 mod host_macos;
 #[cfg(target_os = "macos")]
 mod menu_space;
+#[cfg(target_os = "macos")]
+mod process_group;
+#[cfg(target_os = "macos")]
+mod sign_in;
 #[cfg(target_os = "macos")]
 #[path = "startup_macos.rs"]
 mod startup;
@@ -36,6 +44,9 @@ pub use account_worker::run_if_requested as run_account_worker;
 pub use browse::http_url;
 pub use icon::{Severity, tray_icon_rgba};
 pub use payload::{POLL_INTERVAL, host_payload, worst_severity, wrap_report};
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub use sign_in::open_page_if_requested as open_sign_in_page;
 pub use strip::{
     BARS_PIXEL_SIDE, StripContent, StripStyle, bars_rgba, content_from_payload, parse_strip_ipc,
     parse_strip_names, parse_strip_thresholds,

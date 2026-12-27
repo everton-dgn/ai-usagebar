@@ -17,15 +17,20 @@ mod menu_bar {
     pub struct Chip {
         pub id: String,
         pub stale: bool,
+        pub sign_in: bool,
         pub level: Option<Level>,
         pub active_account: bool,
         pub mark: Option<&'static str>,
         pub name: String,
         pub value: Option<String>,
     }
+
+    pub fn state_note(_stale: bool, sign_in: bool, _portuguese: bool) -> &'static str {
+        if sign_in { " · sign-in expired" } else { "" }
+    }
 }
 #[cfg(target_os = "macos")]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 #[path = "../src/tray/center_bar.rs"]
 mod center_bar;
 #[cfg(target_os = "macos")]
@@ -38,11 +43,15 @@ mod native_menu_space;
 #[cfg(target_os = "macos")]
 mod menu_space {
     pub(crate) use super::native_menu_space::{
-        MenuEnd, UnreadStatusItems, accessibility_prompt, camera_housing, centered_x, free_span,
-        stable_menu_end,
+        MenuEnd, UnreadStatusItems, accessibility_prompt, centered_x, free_span, stable_menu_end,
     };
     use objc2_foundation::MainThreadMarker;
-    use std::{sync::Mutex, time::Instant};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        sync::Mutex,
+        time::Instant,
+    };
 
     pub struct Fixture<T>(Mutex<T>);
     impl<T: Copy> Fixture<T> {
@@ -63,39 +72,116 @@ mod menu_space {
     pub static EXTRAS_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static OWN_START: Fixture<Option<f64>> = Fixture::new(None);
     pub static EXTRAS_READABLE: Fixture<bool> = Fixture::new(true);
+    /// Whether a probe finds the bar free.
+    pub static GAP_CLEAR: Fixture<bool> = Fixture::new(false);
     pub static GAP_TAKEN: Fixture<bool> = Fixture::new(false);
-    /// The strip asks whether the bar shows once per tick, and nowhere else.
+    /// A camera housing in place of the one that the display may have.
+    pub static HOUSING: Fixture<Option<(f64, f64)>> = Fixture::new(None);
+    /// The strip looks at the state of the bar once per tick, and nowhere else.
     pub static TICKS: Fixture<u64> = Fixture::new(0);
+    /// How often that took asking the system whether it shows, and for whom.
+    pub static ASKED: Fixture<u64> = Fixture::new(0);
+    pub static ASKED_OWNER: Fixture<u64> = Fixture::new(0);
     /// When the last scan began, and for which layout of the bar.
     pub static LAST_SCAN: Fixture<Option<(Instant, u64)>> = Fixture::new(None);
+    /// The tick that asked for it, or the one after that.
+    pub static LAST_SCAN_TICK: Fixture<u64> = Fixture::new(0);
     pub fn trusted() -> bool {
         TRUSTED.get()
     }
+    pub fn camera_housing(screen: &objc2_app_kit::NSScreen) -> Option<(f64, f64)> {
+        HOUSING
+            .get()
+            .or_else(|| super::native_menu_space::camera_housing(screen))
+    }
     pub fn bar_available(_: MainThreadMarker) -> bool {
-        TICKS.set(TICKS.get() + 1);
+        ASKED.set(ASKED.get() + 1);
         BAR_AVAILABLE.get()
     }
     pub fn menu_owner() -> Option<i32> {
+        ASKED_OWNER.set(ASKED_OWNER.get() + 1);
+        if let Some(meanwhile) = MEANWHILE.take() {
+            meanwhile();
+        }
         MENU_OWNER.get()
     }
 
+    #[derive(Default)]
+    pub struct BarState(super::native_menu_space::BarState);
+    impl BarState {
+        pub fn get(&self, ask: impl FnOnce() -> (bool, Option<i32>)) -> (bool, Option<i32>) {
+            TICKS.set(TICKS.get() + 1);
+            self.0.get(ask)
+        }
+        pub fn expire(&self) {
+            self.0.expire();
+        }
+    }
+
+    thread_local! {
+        static WATCHING: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+        static MEANWHILE: Cell<Option<fn()>> = const { Cell::new(None) };
+    }
+    /// Runs `act` once the system has said whether the bar shows, and before it
+    /// says for whom.
+    pub fn during_the_next_answer(act: fn()) {
+        MEANWHILE.set(Some(act));
+    }
+    pub struct BarWatch;
+    impl BarWatch {
+        pub fn new(_: MainThreadMarker, changed: impl Fn() + 'static) -> Self {
+            WATCHING.set(Some(Rc::new(changed)));
+            Self
+        }
+    }
+    impl Drop for BarWatch {
+        fn drop(&mut self) {
+            WATCHING.take();
+        }
+    }
+    /// The system reports that the state of the bar changed.
+    pub fn report_change() {
+        let changed = WATCHING.with_borrow(Clone::clone);
+        changed.expect("the strip watches the bar")();
+    }
+
     use std::sync::mpsc::{self, Receiver, Sender};
-    static NEXT_READ: Mutex<Option<(Sender<()>, Receiver<()>)>> = Mutex::new(None);
+    struct Gate(Mutex<Option<(Sender<()>, Receiver<()>)>>);
+    impl Gate {
+        fn delay_one(&self) -> (Receiver<()>, Sender<()>) {
+            let (started, observed) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            *self.0.lock().unwrap() = Some((started, wait));
+            (observed, release)
+        }
+        fn pass(&self) {
+            let next = self.0.lock().unwrap().take();
+            if let Some((started, wait)) = next {
+                started.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap();
+            }
+        }
+    }
+    static NEXT_READ: Gate = Gate(Mutex::new(None));
+    static NEXT_PROBE: Gate = Gate(Mutex::new(None));
     pub fn delay_one_read() -> (Receiver<()>, Sender<()>) {
-        let (started, observed) = mpsc::channel();
-        let (release, wait) = mpsc::channel();
-        *NEXT_READ.lock().unwrap() = Some((started, wait));
-        (observed, release)
+        NEXT_READ.delay_one()
+    }
+    pub fn delay_one_probe() -> (Receiver<()>, Sender<()>) {
+        NEXT_PROBE.delay_one()
     }
     pub fn app_menu_end(_owner: i32, _bar_width: f64) -> Option<MenuEnd> {
         let end = MENU_END.get().filter(|_| trusted());
-        let next_read = NEXT_READ.lock().unwrap().take();
-        if let Some((started, wait)) = next_read {
-            started.send(()).unwrap();
-            wait.recv_timeout(std::time::Duration::from_secs(3))
-                .unwrap();
-        }
+        NEXT_READ.pass();
         end
+    }
+    /// When the last probe of the bar began, and where.
+    pub static LAST_PROBE: Fixture<Option<(Instant, f64)>> = Fixture::new(None);
+    pub fn clear_menu_gap(_owner: i32, right: f64, _height: f64) -> bool {
+        LAST_PROBE.set(Some((Instant::now(), right)));
+        NEXT_PROBE.pass();
+        GAP_CLEAR.get()
     }
 
     #[derive(Default)]
@@ -110,14 +196,16 @@ mod menu_space {
             own_start: Option<f64>,
         ) -> Result<Option<f64>, UnreadStatusItems> {
             LAST_SCAN.set(Some((Instant::now(), display_epoch)));
+            LAST_SCAN_TICK.set(TICKS.get());
             OWN_START.set(own_start);
             if GAP_TAKEN.get() {
                 return Err(UnreadStatusItems::Taken);
             }
-            EXTRAS_READABLE
-                .get()
-                .then(|| EXTRAS_START.get())
-                .ok_or(UnreadStatusItems::Partial(EXTRAS_START.get()))
+            let start = EXTRAS_START.get();
+            if EXTRAS_READABLE.get() {
+                return Ok(start);
+            }
+            Err(UnreadStatusItems::Partial(start))
         }
     }
 }
@@ -134,6 +222,109 @@ fn wait_for(label: &str, mut condition: impl FnMut() -> bool) {
         NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
     }
     assert!(condition(), "{label}");
+}
+
+/// The triangle of an account to sign in again goes under the star, in the
+/// room that the star takes, and in the same place without one.
+#[cfg(target_os = "macos")]
+fn check_account_marks() {
+    use objc2::AnyThread;
+    use objc2_app_kit::{
+        NSAttributedStringNSStringDrawing as _, NSBitmapImageRep, NSColorSpace,
+        NSDeviceRGBColorSpace, NSGraphicsContext,
+    };
+    use objc2_foundation::{NSPoint, NSSize};
+
+    const SCALE: f64 = 8.0;
+    // Where a color is: its middle, from the left and from the bottom.
+    type Spot = Option<(f64, f64)>;
+    // The width, then the middles of the star, of the badge and of the mark.
+    let draw = |active_account, sign_in, value: Option<&str>, mark| -> (f64, Spot, Spot, Spot) {
+        let title = status_items::chip_title(&menu_bar::Chip {
+            id: "openai".into(),
+            name: "Codex".into(),
+            value: value.map(Into::into),
+            stale: false,
+            sign_in,
+            level: None,
+            active_account,
+            mark,
+        });
+        let size = NSSize::new(80.0, 24.0);
+        // SAFETY: AppKit allocates the planes of a plain RGBA bitmap.
+        let bitmap = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(), std::ptr::null_mut(),
+                (size.width * SCALE) as isize, (size.height * SCALE) as isize,
+                8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
+            )
+        }
+        .unwrap();
+        bitmap.setSize(size);
+        let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).unwrap();
+        NSGraphicsContext::setCurrentContext(Some(&context));
+        title.drawAtPoint(NSPoint::new(0.0, 4.0));
+        NSGraphicsContext::setCurrentContext(None);
+        let middle = |wanted: fn([f64; 4]) -> bool| -> Spot {
+            let (mut left, mut right, mut low, mut high) = (f64::MAX, 0.0f64, f64::MAX, 0.0f64);
+            for y in 0..bitmap.pixelsHigh() {
+                for x in 0..bitmap.pixelsWide() {
+                    let color = bitmap
+                        .colorAtX_y(x, y)
+                        .and_then(|color| {
+                            color.colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+                        })
+                        .unwrap();
+                    if wanted([
+                        color.redComponent(),
+                        color.greenComponent(),
+                        color.blueComponent(),
+                        color.alphaComponent(),
+                    ]) {
+                        let up = size.height - y as f64 / SCALE;
+                        let across = x as f64 / SCALE;
+                        (left, right) = (left.min(across), right.max(across));
+                        (low, high) = (low.min(up), high.max(up));
+                    }
+                }
+            }
+            (left <= right).then_some(((left + right) / 2.0, (low + high) / 2.0))
+        };
+        (
+            title.size().width,
+            middle(|[red, green, blue, alpha]| {
+                alpha > 0.9 && red > 0.9 && blue < 0.35 && green > 0.74
+            }),
+            middle(|[red, green, blue, alpha]| {
+                alpha > 0.9 && red > 0.9 && blue < 0.35 && (0.45..0.68).contains(&green)
+            }),
+            middle(|[_, _, _, alpha]| alpha > 0.5),
+        )
+    };
+    // A mark that covers all of its square, to see the corner that the badge takes.
+    let square = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M0 0h24v24H0z"/></svg>"#;
+    // The height of a line of text is not the same on every display.
+    let (_, _, _, mark) = draw(false, false, None, Some(square));
+    let (mark_across, mark_up) = mark.expect("the mark alone");
+    for value in [Some("11%"), None] {
+        let (plain, no_star, no_badge, _) = draw(false, false, value, Some(square));
+        assert_eq!((no_star, no_badge), (None, None));
+        let (starred, star, no_badge, _) = draw(true, false, value, Some(square));
+        assert!(starred > plain && star.is_some() && no_badge.is_none());
+        for (active, width) in [(false, plain), (true, starred)] {
+            let (badged, above, badge, _) = draw(active, true, value, Some(square));
+            assert!((badged - width).abs() < 0.01, "{badged} instead of {width}");
+            assert_eq!(above, star.filter(|_| active), "the badge moved the star");
+            let (across, up) = badge.expect("the badge of a session that ended");
+            let (right, down) = (across - mark_across, mark_up - up);
+            assert!((1.0..7.5).contains(&right), "{right} right of the middle");
+            assert!((1.0..7.5).contains(&down), "{down} below the middle");
+        }
+        // Without a mark, the name is what tells the provider.
+        let (named, _, no_badge, _) = draw(false, false, value, None);
+        let (badged, _, badge, _) = draw(false, true, value, None);
+        assert!(no_badge.is_none() && badge.is_some() && badged > named);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -213,6 +404,44 @@ fn main() {
         "closing the guide must stop its timer"
     );
     drop(guide);
+    // The watch hears of both properties, and stops observing them as it ends.
+    // AppKit observes them too, so only other objects can show the latter.
+    {
+        use native_menu_space::BarWatch;
+        use objc2_foundation::{
+            NSObject, NSObjectNSKeyValueObserverNotification,
+            NSObjectNSKeyValueObservingCustomization, ns_string,
+        };
+        let keys = [
+            ns_string!("currentSystemPresentationOptions"),
+            ns_string!("menuBarOwningApplication"),
+        ];
+        let change = |objects: [&NSObject; 2]| {
+            for (object, key) in objects.into_iter().zip(keys) {
+                object.willChangeValueForKey(key);
+                object.didChangeValueForKey(key);
+            }
+        };
+        let reports = Rc::new(Cell::new(0));
+        let count = || {
+            let reports = reports.clone();
+            move || reports.set(reports.get() + 1)
+        };
+        let watch = BarWatch::new(mtm, count());
+        change([&app, &objc2_app_kit::NSWorkspace::sharedWorkspace()]);
+        assert_eq!(reports.take(), 2, "the watch missed a change");
+        drop(watch);
+        let objects = keys.map(|_| NSObject::new());
+        let observed = || objects.each_ref().map(|it| !it.observationInfo().is_null());
+        assert_eq!(observed(), [false; 2]);
+        let pairs = [(objects[0].clone(), keys[0]), (objects[1].clone(), keys[1])];
+        let watch = BarWatch::over(mtm, pairs, count());
+        assert_eq!(observed(), [true; 2]);
+        change(objects.each_ref().map(|it| &**it));
+        assert_eq!(reports.take(), 2);
+        drop(watch);
+        assert_eq!(observed(), [false; 2], "the watch left an observer behind");
+    }
     let chart = tray_icon::TrayIconBuilder::new()
         .with_icon(tray_icon::Icon::from_rgba(vec![255; 16 * 16 * 4], 16, 16).unwrap())
         .with_menu_on_left_click(false)
@@ -536,6 +765,7 @@ fn main() {
     status_items::mark_open(&chart_button, true);
     check_fill(true);
     status_items::mark_open(&chart_button, false);
+    check_account_marks();
     let session_item = NSStatusBar::systemStatusBar().statusItemWithLength(-1.0);
     let session = status_items::ExpandedSession::attach(&session_item, |_| {});
     let supported = objc2_foundation::NSObjectProtocol::respondsToSelector(
@@ -565,6 +795,7 @@ fn main() {
             name: id.into(),
             value: Some("0%".into()),
             stale: false,
+            sign_in: false,
             level: None,
             active_account: false,
             mark: None,
@@ -572,7 +803,7 @@ fn main() {
         .collect();
     let tips = chips
         .iter()
-        .map(status_items::tooltip_line)
+        .map(|chip| status_items::tooltip_line(chip, false))
         .collect::<Vec<_>>();
     let primary = objc2_app_kit::NSScreen::screens(mtm)
         .firstObject()
@@ -707,6 +938,7 @@ fn main() {
             name: chip.name.clone(),
             value: Some("100% · 100%".into()),
             stale: false,
+            sign_in: false,
             level: None,
             active_account: false,
             mark: None,
@@ -714,7 +946,7 @@ fn main() {
         .collect();
     let wider_tips = wider
         .iter()
-        .map(status_items::tooltip_line)
+        .map(|chip| status_items::tooltip_line(chip, false))
         .collect::<Vec<_>>();
     items.sync(&wider, &wider_tips, true, None);
     assert_eq!(
@@ -730,6 +962,7 @@ fn main() {
             name: id.into(),
             value: Some("0%".into()),
             stale: false,
+            sign_in: false,
             level: None,
             active_account: false,
             mark: None,
@@ -737,7 +970,7 @@ fn main() {
         .collect();
     let more_tips = more
         .iter()
-        .map(status_items::tooltip_line)
+        .map(|chip| status_items::tooltip_line(chip, false))
         .collect::<Vec<_>>();
     items.sync(&more, &more_tips, true, None);
     assert_eq!(
@@ -927,11 +1160,17 @@ fn main() {
     menu_space::MENU_END.set(menu_end(Some(left), true));
     let screen = objc2_app_kit::NSScreen::screens(mtm).firstObject().unwrap();
     let housing = menu_space::camera_housing(&screen);
-    let centered = |left, right| {
+    let stack = panel
+        .contentView()
+        .and_then(|view| view.downcast::<objc2_app_kit::NSStackView>().ok())
+        .expect("centered providers' stack");
+    let whole = || stack.arrangedSubviews().iter().all(|view| !view.isHidden());
+    let between = |left, right| {
         let (left, right) = menu_space::free_span(left, right, housing);
         let expected = menu_space::centered_x(panel.frame().size.width, left, right);
         panel.isVisible() && Some(panel.frame().origin.x) == expected
     };
+    let centered = |left, right| whole() && between(left, right);
     wait_for(
         "shorter menus restore the strip without another activation",
         || centered(left, right),
@@ -1073,6 +1312,7 @@ fn main() {
     wait_for("room returns before fullscreen", || {
         centered(shifted_left, right - 50.0)
     });
+    menu_space::report_change();
     menu_space::BAR_AVAILABLE.set(false);
     unsafe {
         workspace.postNotificationName_object(
@@ -1080,7 +1320,11 @@ fn main() {
             None,
         );
     }
-    wait_for("fullscreen hides the panel", || !panel.isVisible());
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(600);
+    while std::time::Instant::now() < until {
+        assert!(!panel.isVisible(), "the strip showed in fullscreen");
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+    }
     items.sync(&more, &more_tips, true, None);
     assert!(
         !panel.isVisible(),
@@ -1090,6 +1334,125 @@ fn main() {
     wait_for("leaving fullscreen restores the current placement", || {
         centered(shifted_left, right - 50.0)
     });
+    // The strip acts on either change at the first tick after the system reports
+    // it, and as an app comes to the front. It also asks by itself every 750 ms,
+    // which is five or six ticks.
+    let ticked = || {
+        let seen = menu_space::TICKS.get();
+        wait_for("the strip checks the bar", || {
+            menu_space::TICKS.get() > seen
+        });
+    };
+    let activate = || unsafe {
+        workspace.postNotificationName_object(
+            objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
+            None,
+        );
+    };
+    let ask_again = || {
+        menu_space::report_change();
+        let asked = menu_space::ASKED.get();
+        wait_for("the strip asks the system again", || {
+            menu_space::ASKED.get() > asked
+        });
+    };
+    let leaves_within = |ticks: u64, label: &str| {
+        let seen = menu_space::TICKS.get();
+        wait_for(label, || !panel.isVisible());
+        let took = menu_space::TICKS.get() - seen;
+        assert!(took <= ticks, "{label}: only after {took} ticks");
+    };
+    let undo = || {
+        if !menu_space::BAR_AVAILABLE.get() {
+            ticked();
+            ticked();
+            assert!(!panel.isVisible(), "the strip returned to a hidden bar");
+        }
+        menu_space::BAR_AVAILABLE.set(true);
+        menu_space::MENU_OWNER.set(Some(44));
+        menu_space::EXTRAS_START.set(Some(right - 50.0));
+        menu_space::report_change();
+        wait_for("the strip returns once the change is undone", || {
+            centered(shifted_left, right - 50.0)
+        });
+        ask_again();
+    };
+    ask_again();
+    for change in [
+        || menu_space::BAR_AVAILABLE.set(false),
+        || menu_space::MENU_OWNER.set(Some(46)),
+    ] {
+        change();
+        menu_space::report_change();
+        leaves_within(1, "a reported change hides the strip");
+        undo();
+        change();
+        activate();
+        assert!(!panel.isVisible(), "the strip ignored an activation");
+        undo();
+        change();
+        leaves_within(6, "an unreported change hides the strip");
+        undo();
+    }
+    // That tick comes at once, instead of 150 ms after the last.
+    let soonest = (0..3).map(|_| {
+        ticked();
+        let reported = std::time::Instant::now();
+        menu_space::report_change();
+        ticked();
+        reported.elapsed()
+    });
+    let soonest = soonest.min().unwrap();
+    assert!(
+        soonest < std::time::Duration::from_millis(75),
+        "a report waited {soonest:?} for a tick"
+    );
+    // A report that comes in the middle of a tick is for the next one: while
+    // the system answers, after it said that the bar shows, or as the strip
+    // takes another size.
+    menu_space::during_the_next_answer(|| {
+        menu_space::BAR_AVAILABLE.set(false);
+        menu_space::report_change();
+    });
+    menu_space::report_change();
+    wait_for("the bar hides as the system answers", || {
+        !menu_space::BAR_AVAILABLE.get()
+    });
+    leaves_within(1, "a report while the system answers hides the strip");
+    undo();
+    let resized = block2::RcBlock::new(|_: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+        menu_space::BAR_AVAILABLE.set(false);
+        menu_space::report_change();
+    });
+    let notifications = objc2_foundation::NSNotificationCenter::defaultCenter();
+    // SAFETY: without a queue the block runs here, on the main thread, where the
+    // panel resizes.
+    let observer = unsafe {
+        notifications.addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSWindowDidResizeNotification),
+            Some(&panel),
+            None,
+            &resized,
+        )
+    };
+    menu_space::EXTRAS_START.set(Some(shifted_left + panel.frame().size.width - 1.0));
+    wait_for("the bar hides as the strip takes another size", || {
+        !menu_space::BAR_AVAILABLE.get()
+    });
+    // SAFETY: the observer comes from this center.
+    unsafe { notifications.removeObserver(observer.as_ref()) };
+    leaves_within(1, "a report while the strip resizes hides it");
+    undo();
+    // With no change, 12 ticks are 1.8 s: the strip asks two or three times.
+    let asked = || [menu_space::ASKED.get(), menu_space::ASKED_OWNER.get()];
+    let (looked, before) = (menu_space::TICKS.get(), asked());
+    wait_for("the strip keeps looking at the bar", || {
+        menu_space::TICKS.get() >= looked + 12
+    });
+    for (now, before) in asked().into_iter().zip(before) {
+        let times = now - before;
+        assert!(times <= 4, "12 ticks asked the system {times} times");
+    }
     menu_space::MENU_END.set(menu_end(Some(left), false));
     menu_space::MENU_OWNER.set(Some(45));
     unsafe {
@@ -1198,12 +1561,6 @@ fn main() {
             true,
         );
     };
-    let ticked = || {
-        let seen = menu_space::TICKS.get();
-        wait_for("the strip checks the bar", || {
-            menu_space::TICKS.get() > seen
-        });
-    };
     let before =
         |own: Option<f64>, others: f64| centered(left, own.map_or(others, |x| x.min(others)));
     let settle = |own: Option<f64>, others: f64| {
@@ -1296,9 +1653,9 @@ fn main() {
     let release_fresh = read_again(release_stale);
     assert!(!panel.isVisible(), "the strip came back over an item");
     release_fresh.send(()).unwrap();
-    ticked();
-    ticked();
-    assert!(!panel.isVisible(), "there is no room before the first item");
+    wait_for("the strip returns with what fits before the item", || {
+        !whole() && between(left, end - 20.0)
+    });
     // An item that does not rest keeps the strip away, but not for longer.
     for step in 0..6 {
         let dx = f64::from(step % 2) * 20.0;
@@ -1310,6 +1667,225 @@ fn main() {
     wait_for("the strip returns once the item rests", || {
         before(Some(end + 140.0), end + 40.0)
     });
+    // While an app is slow to answer, the strip stays put for one more reading,
+    // and past that only as long as the bar is seen to be free next to it.
+    settle(Some(end + 240.0), end + 160.0);
+    let roomy = panel.frame();
+    let in_place = || panel.isVisible() && panel.frame() == roomy;
+    let probed_after = |since: std::time::Instant| {
+        wait_for("the bar is probed next to the first item", || {
+            menu_space::LAST_PROBE
+                .get()
+                .is_some_and(|(at, start)| at >= since && start == end + 160.0)
+        });
+        // By then the strip has heard what the probe found.
+        ticked();
+        ticked();
+    };
+    // Has one answer go missing, and the next one with it. `third` is what the
+    // reading after those finds.
+    let miss_two = |third: &dyn Fn()| {
+        menu_space::EXTRAS_READABLE.set(false);
+        let release = park("worker found an app that does not answer");
+        let missed = std::time::Instant::now();
+        let release = read_again(release);
+        probed_after(missed);
+        assert!(in_place(), "a slow host flashed or moved the strip");
+        third();
+        let missed = menu_space::TICKS.get();
+        let release = read_again(release);
+        assert!(
+            menu_space::LAST_SCAN_TICK.get() >= missed + 2,
+            "the bar was read again before the strip could have left it"
+        );
+        release
+    };
+    let answers = || {
+        menu_space::EXTRAS_READABLE.set(true);
+        menu_space::EXTRAS_START.set(Some(end + 200.0));
+    };
+    let laid_out_anew = || centered(left, end + 200.0);
+    let rest = |items: &mut status_items::ProviderItems| {
+        items.highlight(None);
+        answers();
+        menu_space::EXTRAS_START.set(Some(end + 160.0));
+        wait_for("the strip rests", in_place);
+    };
+    // A probe that says no, or nothing at all, does not keep the strip a moment
+    // longer than the second missing answer.
+    for hangs in [false, true] {
+        menu_space::GAP_CLEAR.set(hangs);
+        let probe = hangs.then(menu_space::delay_one_probe);
+        let release = miss_two(&answers);
+        assert!(!panel.isVisible(), "the strip can cover an item");
+        if let Some((_, answer)) = probe {
+            answer.send(()).unwrap();
+        }
+        release.send(()).unwrap();
+        wait_for("the strip returns once the host answers", laid_out_anew);
+        rest(&mut items);
+    }
+    // One that finds the bar free does, however long the readings take, until a
+    // later one finds it taken or says nothing, or the known items move.
+    for ends in ["taken", "hangs", "moved"] {
+        // Under an open provider, too. Once it left, it forgets its place: the
+        // reading that brings it back can miss what the probe found.
+        items.highlight(Some(0));
+        menu_space::GAP_CLEAR.set(true);
+        let moves = || menu_space::EXTRAS_START.set(Some(end + 150.0));
+        let mut release = miss_two(match ends {
+            "moved" => &|| {},
+            _ => &answers,
+        });
+        if ends == "moved" {
+            // From the third on, at the usual pace.
+            let (scanned, _) = menu_space::LAST_SCAN.get().unwrap();
+            moves();
+            let (parked, next) = menu_space::delay_one_read();
+            release.send(()).unwrap();
+            wait_for_read("the bar is read again", parked);
+            let waited = menu_space::LAST_SCAN.get().unwrap().0 - scanned;
+            assert!(waited > std::time::Duration::from_millis(700), "{waited:?}");
+            release = next;
+        }
+        let hanging = std::time::Instant::now();
+        while hanging.elapsed() < std::time::Duration::from_millis(1600) {
+            ticked();
+            assert!(in_place(), "a slow host flashed or moved the strip");
+        }
+        match ends {
+            "taken" => {
+                let filled = std::time::Instant::now();
+                menu_space::GAP_CLEAR.set(false);
+                wait_for("the strip leaves once the bar fills up", || {
+                    !panel.isVisible()
+                });
+                assert!(filled.elapsed() < std::time::Duration::from_millis(500));
+                release.send(()).unwrap();
+            }
+            "hangs" => {
+                // The time counts from when the last one began to look.
+                let (probing, answer) = menu_space::delay_one_probe();
+                wait_for_read("a probe takes its time", probing);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let (began, _) = menu_space::LAST_PROBE.get().unwrap();
+                let (probing, hanging) = menu_space::delay_one_probe();
+                answer.send(()).unwrap();
+                let answer = hanging;
+                wait_for_read("a probe does not come back", probing);
+                wait_for("the strip leaves", || !panel.isVisible());
+                let stayed = began.elapsed().as_secs_f64();
+                assert!((0.75..1.1).contains(&stayed), "it stayed {stayed} s");
+                answer.send(()).unwrap();
+                release.send(()).unwrap();
+            }
+            _ => {
+                answers();
+                release.send(()).unwrap();
+                wait_for("another gap was seen free", || !panel.isVisible());
+            }
+        }
+        wait_for(
+            &format!("the strip is laid out anew: {ends}"),
+            laid_out_anew,
+        );
+        rest(&mut items);
+    }
+    // A probe that finds the bar taken can know more than a reading that began
+    // before it. Whichever answers first, and also with both at once, the strip
+    // leaves until the bar is read anew, and forgets its place.
+    for open in [false, true] {
+        for first in ["probe", "both", "reading"] {
+            let case = format!("open: {open}, first: {first}");
+            items.highlight(open.then_some(0));
+            menu_space::GAP_CLEAR.set(true);
+            let release = miss_two(&answers);
+            assert!(in_place(), "{case}");
+            let (probing, answer) = menu_space::delay_one_probe();
+            wait_for_read("the bar is probed once more", probing);
+            menu_space::GAP_CLEAR.set(false);
+            let (parked, next) = menu_space::delay_one_read();
+            if first == "reading" {
+                release.send(()).unwrap();
+                wait_for_read("the reading is taken in", parked);
+                let as_read = || if open { in_place() } else { laid_out_anew() };
+                assert!(as_read(), "{case}");
+                answer.send(()).unwrap();
+                wait_for(&format!("the strip leaves: {case}"), || !panel.isVisible());
+            } else {
+                answer.send(()).unwrap();
+                if first == "probe" {
+                    wait_for(&format!("the strip leaves: {case}"), || !panel.isVisible());
+                }
+                release.send(()).unwrap();
+                // No tick in between: the next one hears both.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                wait_for_read("the bar is read anew", parked);
+                assert!(!panel.isVisible(), "an older reading won: {case}");
+            }
+            next.send(()).unwrap();
+            wait_for(&format!("the strip returns: {case}"), laid_out_anew);
+            rest(&mut items);
+        }
+    }
+    // It stays if the probe found an item that the reading knows, or if the
+    // reading came before the strip would have left without a probe.
+    for misses in [1, 2] {
+        menu_space::GAP_CLEAR.set(true);
+        let nearer = || {
+            menu_space::EXTRAS_READABLE.set(true);
+            menu_space::EXTRAS_START.set(Some(end + 140.0));
+        };
+        let release = if misses == 2 {
+            miss_two(&nearer)
+        } else {
+            menu_space::EXTRAS_READABLE.set(false);
+            let release = park("worker found an app that does not answer");
+            menu_space::EXTRAS_READABLE.set(true);
+            read_again(release)
+        };
+        let (probing, answer) = menu_space::delay_one_probe();
+        wait_for_read("the bar is probed once more", probing);
+        menu_space::GAP_CLEAR.set(false);
+        let (parked, next) = menu_space::delay_one_read();
+        release.send(()).unwrap();
+        wait_for_read("the reading is taken in", parked);
+        answer.send(()).unwrap();
+        for _ in 0..3 {
+            ticked();
+            assert!(panel.isVisible(), "{misses} missing answers");
+        }
+        next.send(()).unwrap();
+        rest(&mut items);
+    }
+    // What a probe finds next to one item says nothing about another, not even
+    // when the bar is read again at once, as after a reading that took long.
+    menu_space::GAP_CLEAR.set(true);
+    let release = miss_two(&answers);
+    menu_space::EXTRAS_READABLE.set(false);
+    menu_space::EXTRAS_START.set(Some(end + 140.0));
+    let hanging = std::time::Instant::now();
+    while hanging.elapsed() < std::time::Duration::from_millis(800) {
+        ticked();
+    }
+    assert!(in_place(), "a slow host flashed or moved the strip");
+    let (probing, answer) = menu_space::delay_one_probe();
+    wait_for_read("the bar is probed once more", probing);
+    let release = read_again(release);
+    let release = read_again(release);
+    assert!(panel.isVisible(), "the first missing answer took the strip");
+    let (parked, next) = menu_space::delay_one_read();
+    answer.send(()).unwrap();
+    // No tick in between: the look must not get too old to count.
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    release.send(()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    ticked();
+    assert!(!panel.isVisible(), "another gap was seen free");
+    wait_for_read("the bar is read once more", parked);
+    next.send(()).unwrap();
+    rest(&mut items);
+    menu_space::GAP_CLEAR.set(false);
     // For a few milliseconds after a move, the others still report the place
     // they left. Not even a refresh in between has the bar read that soon.
     let read_at_rest = |items: &mut status_items::ProviderItems, own, since| {
@@ -1333,15 +1909,18 @@ fn main() {
     for moved in [false, true] {
         settle(Some(end + 15.0), end + 49.0);
         items.sync(&wide, &more_tips, true, Some(chart_item.clone()));
-        assert!(!panel.isVisible(), "longer titles do not fit");
+        assert!(
+            panel.isVisible() && !whole(),
+            "longer titles leave no room for them all"
+        );
         let release = park("worker parked before the titles shrink");
         if moved {
             place(Some(end + 10.0));
         }
         items.sync(&more, &more_tips, true, Some(chart_item.clone()));
         assert_eq!(
-            panel.isVisible(),
-            !moved,
+            (panel.isVisible(), whole()),
+            (!moved, !moved),
             "shorter titles take the last room only while the item stays put"
         );
         release.send(()).unwrap();
@@ -1414,6 +1993,222 @@ fn main() {
             before(Some(end + 220.0), end + 80.0)
         });
     }
+    // Where there is no room for all the providers, the first ones stay, laid
+    // out as if there were no others.
+    let crowd: Vec<_> = ["anthropic@home", "anthropic@work", "openai", "zai"]
+        .into_iter()
+        .map(|id| menu_bar::Chip {
+            id: id.into(),
+            value: Some("42%".into()),
+            ..more[0].clone()
+        })
+        .collect();
+    let crowd_tips: Vec<_> = crowd
+        .iter()
+        .map(|chip| status_items::tooltip_line(chip, false))
+        .collect();
+    place(None);
+    menu_space::EXTRAS_START.set(Some(right));
+    let widths: Vec<f64> = (1..=crowd.len())
+        .map(|count| {
+            items.sync(
+                &crowd[..count],
+                &crowd_tips[..count],
+                true,
+                Some(chart_item.clone()),
+            );
+            wait_for("the first providers fit", || {
+                stack.arrangedSubviews().len() >= count && centered(left, right)
+            });
+            panel.frame().size.width
+        })
+        .collect();
+    // Each of those that show takes clicks over the whole height of the bar.
+    let shows = |items: &status_items::ProviderItems, count: usize| {
+        let frames = items.frames();
+        let height = panel.frame().size.height;
+        frames.iter().all(|(_, frame)| frame.size.height == height)
+            && frames
+                .iter()
+                .map(|(id, _)| id)
+                .eq(crowd[..count].iter().map(|chip| &chip.id))
+    };
+    for count in (0..crowd.len()).rev() {
+        for room in [
+            widths[count] - 1.0,
+            count.checked_sub(1).map_or(1.0, |last| widths[last]),
+        ] {
+            menu_space::EXTRAS_START.set(Some(left + room));
+            wait_for("the strip keeps the providers that fit", || {
+                shows(&items, count) && (count == 0 || between(left, left + room))
+            });
+            let Some(last) = count.checked_sub(1) else {
+                assert!(!panel.isVisible(), "an empty strip stayed on screen");
+                continue;
+            };
+            assert_eq!(
+                panel.frame().size.width,
+                widths[last],
+                "a provider left out must leave neither its rule nor its gap"
+            );
+            let (_, frame) = items.frames().pop().unwrap();
+            let hit = stack
+                .hitTest(NSPoint::new(
+                    frame.mid().x - panel.frame().origin.x,
+                    frame.size.height / 2.0,
+                ))
+                .and_then(|view| view.downcast::<NSButton>().ok())
+                .expect("the last provider that fits takes clicks");
+            assert_eq!(hit.tag(), last as isize);
+        }
+    }
+    menu_space::EXTRAS_START.set(Some(right));
+    wait_for("every provider returns with the room", || {
+        shows(&items, crowd.len()) && centered(left, right)
+    });
+    // A rebuild meanwhile changes neither the strip an open popover hangs from,
+    // nor one that waits for an app to say where its items are. That answer can
+    // also be in already, for the rebuild to take it.
+    let mut rebuilt = crowd.clone();
+    rebuilt[3].id = "cursor".into();
+    let mut pause = std::time::Duration::from_millis(50);
+    let mut cases = vec![(false, true), (true, true), (false, false), (true, false)];
+    while let Some(&(open, unread)) = cases.last() {
+        items.sync(&crowd, &crowd_tips, true, Some(chart_item.clone()));
+        menu_space::EXTRAS_START.set(Some(left + widths[2]));
+        wait_for("the first three fit", || shows(&items, 3));
+        let placed = panel.frame();
+        items.highlight(open.then_some(0));
+        let release_retry = (!open && !unread).then(|| {
+            menu_space::EXTRAS_READABLE.set(false);
+            let release_unread = park("worker found an app that does not answer");
+            menu_space::EXTRAS_READABLE.set(true);
+            read_again(release_unread)
+        });
+        if unread {
+            menu_space::EXTRAS_READABLE.set(false);
+            let release_unread = park("worker found an app that does not answer");
+            menu_space::EXTRAS_READABLE.set(true);
+            release_unread.send(()).unwrap();
+            std::thread::sleep(pause);
+        }
+        let retry = unread.then(menu_space::delay_one_read);
+        items.sync(&rebuilt, &crowd_tips, true, Some(chart_item.clone()));
+        if let Some((asked, release)) = retry {
+            // Only the rebuild itself can have asked again: nothing else ran.
+            let taken = asked.recv_timeout(pause).is_ok();
+            release.send(()).unwrap();
+            if !taken {
+                wait_for_read("the answer came after the rebuild", asked);
+                pause *= 2;
+                assert!(pause.as_secs() < 2, "no rebuild took the answer");
+                items.highlight(None);
+                continue;
+            }
+        }
+        cases.pop();
+        assert!(panel.isVisible(), "a rebuild hid the strip");
+        NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.3));
+        assert!(shows(&items, 3), "a rebuild brought back what did not fit");
+        assert_eq!(panel.frame(), placed, "a rebuild widened the strip");
+        if let Some(release) = release_retry {
+            release.send(()).unwrap();
+        }
+        items.highlight(None);
+    }
+    // What shows can also take more room in place: longer values, a rule where
+    // there was a gap, or another order. A strip that has to stay cannot reach
+    // over what comes after it, not even until the bar is read again.
+    let chip = |id: &str, value: &str| menu_bar::Chip {
+        id: id.into(),
+        value: Some(value.into()),
+        ..more[0].clone()
+    };
+    let narrow = ["anthropic@home", "anthropic@work", "openai"].map(|id| chip(id, "4%"));
+    let show = |items: &mut status_items::ProviderItems, chips: &[menu_bar::Chip]| {
+        let tips: Vec<_> = chips
+            .iter()
+            .map(|chip| status_items::tooltip_line(chip, false))
+            .collect();
+        items.sync(chips, &tips, true, Some(chart_item.clone()));
+    };
+    let longer = ["anthropic@home", "anthropic@work", "openai"].map(|id| chip(id, "100%"));
+    let ruled = ["anthropic@home", "zai", "openai"].map(|id| chip(id, "4%"));
+    let reordered = ["anthropic@home", "openai", "anthropic@work"].map(|id| chip(id, "4%"));
+    for (wide, open, before_camera) in [
+        (&longer, true, false),
+        (&longer, true, true),
+        (&longer, false, false),
+        (&ruled, true, false),
+        (&reordered, true, false),
+    ] {
+        menu_space::HOUSING.set(None);
+        menu_space::EXTRAS_START.set(Some(right));
+        show(&mut items, &narrow[..2]);
+        wait_for("two accounts fit", || {
+            items.frames().len() == 2 && centered(left, right)
+        });
+        let edge = left + panel.frame().size.width;
+        if before_camera {
+            menu_space::HOUSING.set(Some((edge, right - 10.0)));
+        } else {
+            menu_space::EXTRAS_START.set(Some(edge));
+        }
+        show(&mut items, &narrow);
+        wait_for("two accounts take all the room", || {
+            items.frames().len() == 2 && panel.isVisible() && panel.frame().origin.x == left
+        });
+        items.highlight(open.then_some(0));
+        let release_retry = (!open).then(|| {
+            menu_space::EXTRAS_READABLE.set(false);
+            let release_unread = park("worker found an app that does not answer");
+            menu_space::EXTRAS_READABLE.set(true);
+            read_again(release_unread)
+        });
+        assert_eq!(items.frames().len(), 2, "the strip has to stay");
+        show(&mut items, wide);
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < until {
+            NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.01));
+            let ends = items.frames().into_iter().map(|(_, frame)| frame.max().x);
+            let end = ends.fold(panel.frame().max().x, f64::max);
+            assert!(
+                !panel.isVisible() || end <= edge,
+                "the strip grew {} points over what comes after it",
+                end - edge
+            );
+        }
+        if let Some(release) = release_retry {
+            release.send(()).unwrap();
+        }
+        wait_for("the one that still fits stays", || {
+            items.frames().len() == 1 && panel.frame().max().x <= edge
+        });
+        items.highlight(None);
+    }
+    menu_space::HOUSING.set(None);
+    // With room for it to grow, it does so to the right of an open popover.
+    menu_space::EXTRAS_START.set(Some(right));
+    show(&mut items, &narrow);
+    wait_for("three providers fit", || centered(left, right));
+    items.highlight(Some(0));
+    let placed = panel.frame();
+    show(&mut items, &longer);
+    wait_for("the strip makes room for longer values", || {
+        panel.frame().size.width > placed.size.width
+    });
+    assert_eq!(panel.frame().origin, placed.origin, "the strip moved");
+    assert_eq!(items.frames().len(), 3);
+    // One without providers has nothing to wait for.
+    items.highlight(None);
+    menu_space::EXTRAS_READABLE.set(false);
+    let release_unread = park("worker found an app that does not answer");
+    menu_space::EXTRAS_READABLE.set(true);
+    let release_retry = read_again(release_unread);
+    assert!(panel.isVisible());
+    show(&mut items, &[]);
+    assert!(!panel.isVisible(), "an empty strip stayed on screen");
+    release_retry.send(()).unwrap();
     chart_window.setFrame_display(original_chart, true);
     items.clear();
     // Providers in their own status items: where the menu bar tracks their

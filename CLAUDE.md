@@ -50,6 +50,9 @@ Uma correção lógica precisa de evidência da falha e do comportamento corrigi
 Rode a validação estreita e depois os gates aplicáveis. Não enfraqueça asserções,
 ignore falhas ou substitua uma prova nativa por compilação para declarar sucesso.
 
+Antes de cada merge, rode `make ci` neste Mac, no commit que vai entrar na `main`.
+Não dispare nem espere a CI do GitHub: o `ci.yml` só roda quando acionado à mão.
+
 Para ajustes nativos, confira PID, caminho e hash do aplicativo realmente aberto.
 Um binário de teste aprovado não é prova de instalação. Preserve certificado,
 identificador e localização ao atualizar um bundle; faça backup antes de

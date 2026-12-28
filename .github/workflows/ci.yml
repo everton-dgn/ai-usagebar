@@ -1,11 +1,9 @@
 name: CI
 
-# Validação do aplicativo visual para macOS com Apple Silicon. Não publica
-# versões nem artefatos.
+# Validação do aplicativo visual para macOS com Apple Silicon. Só roda quando
+# disparada à mão: antes de cada merge, `make ci` faz a validação no Mac. Não
+# publica versões nem artefatos.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 concurrency:

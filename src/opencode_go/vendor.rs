@@ -1,11 +1,8 @@
-//! OpenCode Go glue for the shared report: severity, projection constants and the
+//! OpenCode Go glue for the shared report: projection constants and the
 //! conversion of its fetch outcome into a [`VendorOutcome`](crate::vendor::VendorOutcome).
-use crate::pacing::PaceSeverity;
-use crate::pango::severity_for;
 use crate::vendor::VendorOutcome;
 
 use super::fetch::FetchOutcome;
-use super::types::Usage;
 
 /// Window lengths for pacing math. The usage endpoint reports only `status`,
 /// `percent`, and `resetsAt` — never a duration — so these are constants with
@@ -29,18 +26,6 @@ impl From<FetchOutcome> for VendorOutcome {
     fn from(outcome: FetchOutcome) -> Self {
         outcome.map(crate::usage::VendorSnapshot::OpenCodeGo)
     }
-}
-
-pub fn severity(usage: &Usage) -> PaceSeverity {
-    usage
-        .rolling
-        .iter()
-        .chain(usage.weekly.iter())
-        .chain(usage.monthly.iter())
-        .map(|window| window.percent as i32)
-        .max()
-        .map(severity_for)
-        .unwrap_or(PaceSeverity::Low)
 }
 
 #[cfg(test)]

@@ -1346,7 +1346,6 @@ impl Default for SuperGrokConfig {
 /// Connect-RPC dashboard call. Distinct from `[grok]` (Management API prepaid
 /// dollars) and `[supergrok]` (Grok Build subscription). No API key: the
 /// credential is the app's own session in `sand-secrets.json` (read-only).
-/// Linux and macOS; Windows fails closed at fetch time.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GrokbotConfig {
@@ -1354,8 +1353,7 @@ pub struct GrokbotConfig {
     /// session.
     pub enabled: bool,
     /// Override for the app's credential file (default
-    /// `~/.config/Grok Bot/sand-secrets.json` on Linux,
-    /// `~/Library/Application Support/Grok Bot/sand-secrets.json` on macOS),
+    /// `~/Library/Application Support/Grok Bot/sand-secrets.json`),
     /// mirroring `[cursor] db_path` and `[kimi] credentials_path`.
     pub secrets_path: Option<PathBuf>,
 }
@@ -1474,7 +1472,7 @@ pub struct CustomProviderConfig {
     /// Display name, 1 to 48 characters. Defaults to `id`.
     pub name: String,
     /// Exactly three lowercase ASCII letters, unique across built-in vendors
-    /// and other custom providers — it is the `{vendor_short}` bar tag.
+    /// and other custom providers — it is the report's `short_name`.
     pub short_name: String,
     /// A built-in vendor slug whose mark supporting frontends may use.
     /// `None` preserves the custom provider's `short_name` tag.
@@ -2286,18 +2284,13 @@ fn legacy_xdg_path() -> Option<PathBuf> {
 
 /// The config file actually in effect.
 ///
-/// A `--config` override (see [`set_override_path`]) wins outright so a test
-/// run never touches the real file. Otherwise [`default_path`] stays
-/// canonical, but on macOS a file at the documented
+/// [`default_path`] stays canonical, but on macOS a file at the documented
 /// `~/.config/ai-usagebar/config.toml` is honored when the canonical one does
 /// not exist — otherwise everyone who followed the README (and both desktop
 /// integrations, which read that path) silently got defaults. The legacy file
 /// is never moved or rewritten: it may hold API keys, and relocating a secret
 /// behind the user's back is not this tool's business.
 pub fn resolved_path() -> Option<PathBuf> {
-    if let Some(path) = override_path() {
-        return Some(path);
-    }
     let canonical = default_path();
     if let Some(p) = &canonical
         && p.exists()
@@ -2310,46 +2303,6 @@ pub fn resolved_path() -> Option<PathBuf> {
         return Some(legacy);
     }
     canonical
-}
-
-static PATH_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
-
-/// Point every config load, save, and hint at one explicit file — the
-/// `--config` flag. Takes precedence over the canonical and legacy locations.
-/// The file does not have to exist yet: loads treat it as defaults while
-/// Settings saves create it. Process-wide, so call it once at startup before
-/// any config is read.
-pub fn set_override_path(path: &std::path::Path) {
-    if let Ok(mut slot) = PATH_OVERRIDE.lock() {
-        *slot = Some(path.to_path_buf());
-    }
-}
-
-/// Drop the override again. Used only by tests so they can restore the
-/// process-wide state they changed.
-#[doc(hidden)]
-pub fn clear_override_path() {
-    if let Ok(mut slot) = PATH_OVERRIDE.lock() {
-        *slot = None;
-    }
-}
-
-fn override_path() -> Option<PathBuf> {
-    PATH_OVERRIDE.lock().ok().and_then(|slot| slot.clone())
-}
-
-/// Value of a `--config=PATH` argument, split at the OS-string level so a
-/// path with bytes Windows/Unix can store but UTF-8 cannot represent (an
-/// undecodable filename on Unix, a lone surrogate on Windows) survives
-/// intact instead of being mangled by `to_string_lossy`. `None` when the
-/// argument is not in that form. Used by both binaries' argv pre-parsers.
-#[doc(hidden)]
-pub fn config_flag_value(arg: &std::ffi::OsStr) -> Option<PathBuf> {
-    {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        let rest = arg.as_bytes().strip_prefix(b"--config=")?;
-        Some(std::ffi::OsString::from_vec(rest.to_vec()).into())
-    }
 }
 
 /// Expand a leading `~` (or `~/`) against the user's home directory. Anything
@@ -3082,100 +3035,11 @@ enabled = false
         );
     }
 
-    fn path_override_guard() -> std::sync::MutexGuard<'static, ()> {
-        static M: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        M.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    /// Serializes the override tests *and* guarantees the process-wide
-    /// override is dropped when the test ends — including via a panic, which
-    /// a bare set/clear pair does not survive. A leaked override makes every
-    /// later test in this process resolve a deleted temp file, turning one
-    /// failure into a cascade of confusing sibling failures.
-    struct ScopedPathOverride {
-        _serial: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl Drop for ScopedPathOverride {
-        fn drop(&mut self) {
-            clear_override_path();
-        }
-    }
-
-    fn scoped_path_override() -> ScopedPathOverride {
-        ScopedPathOverride {
-            _serial: path_override_guard(),
-        }
-    }
-
-    #[test]
-    fn override_path_wins_over_canonical_and_legacy() {
-        let _scoped = scoped_path_override();
-        let file = NamedTempFile::new().unwrap();
-        set_override_path(file.path());
-        assert_eq!(resolved_path().as_deref(), Some(file.path()));
-        assert_eq!(config_path_hint(), file.path().display().to_string());
-        clear_override_path();
-        // The usual locations decide again once the override is gone.
-        let p = resolved_path().expect("a config path must resolve");
-        assert!(p.ends_with("config.toml"));
-    }
-
-    #[test]
-    fn scoped_override_guard_clears_the_override_on_panic() {
-        // Silence the simulated failure's hook output; the assertion below is
-        // the real report.
-        let hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _scoped = scoped_path_override();
-            set_override_path(std::path::Path::new("panicked-override.toml"));
-            panic!("simulated mid-test failure");
-        }))
-        .is_err();
-        std::panic::set_hook(hook);
-        assert!(panicked, "the simulated failure must run");
-        let _serial = path_override_guard();
-        assert!(
-            override_path().is_none(),
-            "a panicking test must not leak the override into siblings"
-        );
-    }
-
     #[test]
     fn config_path_hint_ends_with_config_toml() {
-        let _g = path_override_guard();
         // Platform-resolved (Linux/macOS/Windows), but always ends in the
         // config filename — the trailing segment is what messages rely on.
         assert!(config_path_hint().ends_with("config.toml"));
-    }
-
-    #[test]
-    fn config_flag_value_splits_the_equals_form() {
-        use std::ffi::OsStr;
-        assert_eq!(
-            config_flag_value(OsStr::new("--config=work.toml")).as_deref(),
-            Some(std::path::Path::new("work.toml"))
-        );
-        assert_eq!(
-            config_flag_value(OsStr::new("--config=")).as_deref(),
-            Some(std::path::Path::new(""))
-        );
-        assert_eq!(config_flag_value(OsStr::new("--config")), None);
-        assert_eq!(config_flag_value(OsStr::new("--config-file")), None);
-        assert_eq!(config_flag_value(OsStr::new("account")), None);
-    }
-
-    /// The `--config=PATH` form must preserve a path the platform can store
-    /// but UTF-8 cannot represent — `to_string_lossy` would replace the bad
-    /// bytes with U+FFFD and produce a false "config file not found".
-    #[test]
-    fn config_flag_value_keeps_undecodable_bytes_intact() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-        let raw = OsString::from_vec(b"--config=caf\xe9.toml".to_vec());
-        let value = config_flag_value(&raw).expect("prefix matches");
-        assert_eq!(value.as_os_str().as_bytes(), b"caf\xe9.toml");
     }
 
     #[test]
@@ -3458,7 +3322,6 @@ enabled = false
 
     #[test]
     fn resolved_path_is_the_canonical_one_and_names_the_config_file() {
-        let _g = path_override_guard();
         // Hermetic: only asserts the shape, never which file happens to exist
         // on the machine running the tests.
         let p = resolved_path().expect("a config path must resolve");

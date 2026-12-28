@@ -455,9 +455,7 @@ impl RefreshInput {
             ),
             TabSource::Custom { name, .. } => (name.clone(), crate::report::tab_id(tab)),
         };
-        // The tolerance only shapes pacing footnotes, which the notification
-        // body never reads; any value behaves identically here.
-        let rows = sections_with_metadata_for(state, now, 0)
+        let rows = sections_with_metadata_for(state, now)
             .into_iter()
             .filter(|projected| projected.group.is_none())
             .filter_map(|projected| match projected.section {

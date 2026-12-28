@@ -585,9 +585,13 @@ mod tests {
         usage.assert_async().await;
         details.assert_async().await;
         assert_eq!(out.snapshot.reset_credits.available, 2);
+        let expiries = out.snapshot.reset_credits.credits.iter();
         assert_eq!(
-            out.snapshot.reset_credits.next_expiry(),
-            Some("2026-07-17T00:00:00Z".parse().unwrap())
+            expiries.map(|credit| credit.expires_at).collect::<Vec<_>>(),
+            [
+                Some("2026-07-17T00:00:00Z".parse().unwrap()),
+                Some("2026-08-01T00:00:00Z".parse().unwrap())
+            ]
         );
 
         // The redemption id is what spends a credit; it must not be written to

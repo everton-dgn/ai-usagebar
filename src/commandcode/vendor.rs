@@ -1,11 +1,8 @@
-//! Command Code glue for the shared report: severity, projection constants and the
-//! conversion of its fetch outcome into a [`VendorOutcome`](crate::vendor::VendorOutcome).
-use crate::pacing::PaceSeverity;
-use crate::pango::severity_for;
+//! Command Code glue for the shared report: the conversion of its fetch
+//! outcome into a [`VendorOutcome`](crate::vendor::VendorOutcome).
 use crate::vendor::VendorOutcome;
 
 use super::fetch::FetchOutcome;
-use super::types::Snapshot;
 
 impl From<FetchOutcome> for VendorOutcome {
     fn from(outcome: FetchOutcome) -> Self {
@@ -13,13 +10,8 @@ impl From<FetchOutcome> for VendorOutcome {
     }
 }
 
-pub fn severity(snap: &Snapshot) -> PaceSeverity {
-    severity_for(snap.worst_pct())
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::commandcode::types::{Credits, Snapshot, SpendWindow};
     use chrono::{DateTime, Utc};
 
@@ -60,7 +52,6 @@ mod tests {
             ..sample()
         };
         assert!(no_ledger.monthly_window().is_none());
-        assert_eq!(no_ledger.worst_pct(), 15);
 
         // No pool: no denominator.
         let no_pool = Snapshot {
@@ -68,18 +59,5 @@ mod tests {
             ..sample()
         };
         assert!(no_pool.monthly_window().is_none());
-    }
-
-    #[test]
-    fn severity_follows_the_window_closest_to_its_cap() {
-        let mut snapshot = sample();
-        assert_eq!(severity(&snapshot), severity_for(15));
-
-        snapshot.weekly = Some(SpendWindow {
-            used: 34.0,
-            cap: 35.0,
-            resets_at: None,
-        });
-        assert_eq!(severity(&snapshot), severity_for(97));
     }
 }

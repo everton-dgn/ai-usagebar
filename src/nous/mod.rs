@@ -1,39 +1,21 @@
 //! Nous Research OAuth and subscription usage integration.
 //!
 //! Credential storage and OAuth secrets stay inside this module. Shared UI
-//! integration receives only the display-safe [`AccountSnapshot`].
+//! integration receives only the display-safe [`types::AccountSnapshot`].
 
 pub mod credentials;
 pub mod fetch;
 pub mod oauth;
 pub mod types;
 
-pub use types::{
-    AccountSnapshot, DeviceCode, TokenResponse, parse_account, parse_device_code, parse_token,
-};
-
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
 
-    use super::types::{parse_account, parse_device_code, parse_token};
+    use super::types::{parse_account, parse_token};
 
     fn fixture(path: &str) -> Value {
         serde_json::from_str(path).expect("fixture JSON must be valid")
-    }
-
-    #[test]
-    fn official_device_fixture_uses_expected_fields() {
-        let value = fixture(include_str!("../../tests/fixtures/nous/device-code.json"));
-        let parsed = parse_device_code(&value).expect("official device fixture must parse");
-        assert_eq!(parsed.device_code, "test-device-code");
-        assert_eq!(parsed.user_code, "TEST-USER");
-        assert_eq!(
-            parsed.verification_uri,
-            "https://portal.nousresearch.com/device"
-        );
-        assert_eq!(parsed.expires_in, 900);
-        assert_eq!(parsed.interval, 5);
     }
 
     #[test]
@@ -53,16 +35,6 @@ mod tests {
         let parsed = parse_token(&value).expect("portal token response must parse");
         assert_eq!(parsed.token_type, "Bearer");
         assert_eq!(parsed.expires_in, 3600);
-    }
-
-    #[test]
-    fn portal_device_response_accepts_string_ttl_and_interval() {
-        let mut value = fixture(include_str!("../../tests/fixtures/nous/device-code.json"));
-        value["expires_in"] = serde_json::json!("900");
-        value["interval"] = serde_json::json!("5");
-        let parsed = parse_device_code(&value).expect("portal device response must parse");
-        assert_eq!(parsed.expires_in, 900);
-        assert_eq!(parsed.interval, 5);
     }
 
     #[test]
@@ -139,23 +111,6 @@ mod tests {
         .expect("total usable remains a displayable balance");
         assert_eq!(total_only.credits_remaining, None);
         assert_eq!(total_only.usage_percent(), None);
-    }
-
-    #[test]
-    fn device_code_requires_the_complete_verification_uri() {
-        let mut value = fixture(include_str!("../../tests/fixtures/nous/device-code.json"));
-        value
-            .as_object_mut()
-            .unwrap()
-            .remove("verification_uri_complete");
-        assert!(parse_device_code(&value).is_err());
-    }
-
-    #[test]
-    fn additive_device_code_fields_are_ignored() {
-        let mut value = fixture(include_str!("../../tests/fixtures/nous/device-code.json"));
-        value["future_field"] = serde_json::json!({"ignored": true});
-        assert!(parse_device_code(&value).is_ok());
     }
 
     #[test]

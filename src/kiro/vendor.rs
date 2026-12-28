@@ -1,16 +1,9 @@
-//! Kiro CLI glue for the shared report: severity, projection constants and the
-//! conversion of its fetch outcome into a [`VendorOutcome`](crate::vendor::VendorOutcome).
+//! Kiro CLI glue for the shared report: the conversion of its fetch
+//! outcome into a [`VendorOutcome`](crate::vendor::VendorOutcome).
 
-use crate::pacing::PaceSeverity;
-use crate::pango::severity_for;
-use crate::usage::KiroSnapshot;
 use crate::vendor::VendorOutcome;
 
 use super::fetch::FetchOutcome;
-
-pub fn severity(snap: &KiroSnapshot) -> PaceSeverity {
-    severity_for(snap.pct())
-}
 
 impl From<FetchOutcome> for VendorOutcome {
     fn from(o: FetchOutcome) -> Self {
@@ -21,6 +14,7 @@ impl From<FetchOutcome> for VendorOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::KiroSnapshot;
     use chrono::TimeZone;
     use chrono::{DateTime, Utc};
 
@@ -35,14 +29,6 @@ mod tests {
             limit: 10000.0,
             reset_at: Some(now() + chrono::Duration::days(1)),
         }
-    }
-
-    #[test]
-    fn severity_tracks_the_credit_percentage() {
-        let mut snap = sample_snap();
-        snap.used = 99.0;
-        snap.limit = 100.0;
-        assert_eq!(severity(&snap), PaceSeverity::Critical);
     }
 
     #[test]

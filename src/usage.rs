@@ -62,19 +62,6 @@ pub struct UsageWindow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cents(pub i64);
 
-impl Cents {
-    /// Format as `[-]$D.CC`. Negative values render `-$D.CC` (not `$-D.CC`),
-    /// matching claudebar's `_fmt_dollars` (claudebar:532-537).
-    pub fn fmt_dollars(self) -> String {
-        let (sign, abs) = if self.0 < 0 {
-            ("-", -self.0)
-        } else {
-            ("", self.0)
-        };
-        format!("{sign}${}.{:02}", abs / 100, abs % 100)
-    }
-}
-
 /// Anthropic-specific snapshot — three rolling windows plus optional
 /// pay-as-you-go credit balance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,12 +257,6 @@ impl CursorSnapshot {
             _ => None,
         }
     }
-
-    /// The binding pool — whichever is closest to (or furthest past) its cap.
-    /// Drives the bar color and the single generic `session_pct` alias.
-    pub fn worst_pct(&self) -> i32 {
-        self.auto_pct.max(self.api_pct)
-    }
 }
 
 /// Kiro CLI (AWS CodeWhisperer / Q Developer backend) — a single credit pool
@@ -361,20 +342,6 @@ impl KimiSnapshot {
     /// Percentage of the rolling rate-limit window consumed (0..=100).
     pub fn window_pct(&self) -> i32 {
         Self::pct(self.window_used, self.window_limit)
-    }
-
-    /// Worst percentage across the windows this snapshot actually has: the
-    /// rolling window, the weekly quota when present, and the monthly pool
-    /// when present.
-    pub fn worst_pct(&self) -> i32 {
-        let mut worst = self.window_pct();
-        if self.has_weekly {
-            worst = worst.max(self.weekly_pct());
-        }
-        if let Some(monthly) = self.monthly_pct {
-            worst = worst.max(monthly);
-        }
-        worst
     }
 }
 
@@ -614,14 +581,6 @@ impl SuperGrokPeriod {
             Self::Unknown => "Current period",
         }
     }
-
-    pub fn short(self) -> &'static str {
-        match self {
-            Self::Weekly => "wk",
-            Self::Monthly => "mo",
-            Self::Unknown => "period",
-        }
-    }
 }
 
 /// Grok Bot desktop app — the weekly included-usage pool from
@@ -687,9 +646,7 @@ pub struct OpenAiSnapshot {
     /// Optional credit balance + approximate message-count ranges.
     pub credits: Option<OpenAiCredits>,
     pub reset_credits: ResetCredits,
-    /// Source of the snapshot — Codex OAuth vs admin-key fallback. Drives
-    /// the placeholder set and the "OpenAI does not expose this for Plus"
-    /// tooltip when the OAuth path isn't available.
+    /// Source of the snapshot — Codex OAuth vs admin-key fallback.
     pub source: OpenAiSource,
 }
 
@@ -745,13 +702,6 @@ pub struct ResetCredit {
 impl ResetCredits {
     pub fn is_empty(&self) -> bool {
         self.available == 0
-    }
-
-    pub fn next_expiry(&self) -> Option<DateTime<Utc>> {
-        self.credits
-            .iter()
-            .filter_map(|credit| credit.expires_at)
-            .min()
     }
 }
 
@@ -926,69 +876,9 @@ pub struct ModelStudioSnapshot {
     pub weekly: Option<UsageWindow>,
 }
 
-/// Worst-of severity class for the Waybar bar text color. Mirrors
-/// claudebar:606-620 — "extra usage only matters when a rate limit hits 100%".
-pub fn anthropic_severity(snap: &AnthropicSnapshot) -> crate::pacing::PaceSeverity {
-    let mut max = snap.session.utilization_pct;
-    if snap.weekly.utilization_pct > max {
-        max = snap.weekly.utilization_pct;
-    }
-    if let Some(s) = &snap.sonnet
-        && s.utilization_pct > max
-    {
-        max = s.utilization_pct;
-    }
-    for sw in &snap.scoped {
-        if sw.window.utilization_pct > max {
-            max = sw.window.utilization_pct;
-        }
-    }
-    // Extra usage only promotes severity if a rate-limit window is at 100%.
-    let any_at_cap = snap.session.utilization_pct >= 100
-        || snap.weekly.utilization_pct >= 100
-        || snap
-            .sonnet
-            .as_ref()
-            .is_some_and(|s| s.utilization_pct >= 100)
-        || snap.scoped.iter().any(|s| s.window.utilization_pct >= 100);
-    if any_at_cap && let Some(extra) = snap.extra.as_ref() {
-        let p = extra.percent();
-        if p > max {
-            max = p;
-        }
-    }
-    crate::pango::severity_for(max)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pacing::PaceSeverity;
-    use chrono::Duration;
-
-    fn w(pct: i32) -> UsageWindow {
-        UsageWindow {
-            utilization_pct: pct,
-            resets_at: None,
-            window_duration: Duration::hours(5),
-        }
-    }
-
-    fn snap(s: i32, w_: i32, sonnet: Option<i32>, extra: Option<(i64, i64)>) -> AnthropicSnapshot {
-        AnthropicSnapshot {
-            plan: "Max 5x".into(),
-            session: w(s),
-            weekly: w(w_),
-            sonnet: sonnet.map(w),
-            scoped: vec![],
-            extra: extra.map(|(limit, spent)| ExtraUsage {
-                limit: Some(Cents(limit)),
-                spent: Cents(spent),
-                currency: None,
-                decimal_places: Some(2),
-            }),
-        }
-    }
 
     #[test]
     fn fmt_minor_honors_currency_and_scale() {
@@ -999,7 +889,7 @@ mod tests {
         assert_eq!(fmt_minor(14157, 2, Some("USD")), "$141.57");
         // Zero-exponent currency: no decimal point, no /100.
         assert_eq!(fmt_minor(500, 0, Some("JPY")), "¥500");
-        // Sign precedes the symbol, matching `fmt_dollars`.
+        // Sign precedes the symbol, as everywhere else.
         assert_eq!(fmt_minor(-150, 2, Some("BRL")), "-R$1.50");
         // Unknown code stays truthful as a suffix rather than guessing a symbol.
         assert_eq!(fmt_minor(1234, 2, Some("CHF")), "12.34 CHF");
@@ -1024,21 +914,6 @@ mod tests {
         };
         assert_eq!(capped.fmt_spent(), "$2.50");
         assert_eq!(capped.fmt_limit().as_deref(), Some("$50.00"));
-    }
-
-    #[test]
-    fn cents_format_positive() {
-        assert_eq!(Cents(0).fmt_dollars(), "$0.00");
-        assert_eq!(Cents(50).fmt_dollars(), "$0.50");
-        assert_eq!(Cents(250).fmt_dollars(), "$2.50");
-        assert_eq!(Cents(5000).fmt_dollars(), "$50.00");
-    }
-
-    #[test]
-    fn cents_format_negative_uses_leading_sign() {
-        // claudebar bug-fix: never "$-1.-50" — sign goes before the dollar sign.
-        assert_eq!(Cents(-150).fmt_dollars(), "-$1.50");
-        assert_eq!(Cents(-1).fmt_dollars(), "-$0.01");
     }
 
     #[test]
@@ -1068,56 +943,6 @@ mod tests {
             .percent(),
             33
         );
-    }
-
-    #[test]
-    fn severity_picks_worst_of_three_windows() {
-        let s = snap(40, 60, Some(80), None);
-        assert_eq!(anthropic_severity(&s), PaceSeverity::High); // 80 → high
-    }
-
-    #[test]
-    fn severity_ignores_extra_when_no_cap_hit() {
-        // Extra at 95% but no rate-limit at 100% → extra is NOT promoted.
-        let s = snap(50, 60, None, Some((10000, 9500)));
-        assert_eq!(anthropic_severity(&s), PaceSeverity::Mid); // capped at 60
-    }
-
-    #[test]
-    fn severity_promotes_extra_when_session_at_100() {
-        let s = snap(100, 50, None, Some((10000, 9500)));
-        assert_eq!(anthropic_severity(&s), PaceSeverity::Critical); // 100 → critical
-    }
-
-    #[test]
-    fn severity_falls_through_to_extra_when_extra_higher_than_capped_window() {
-        // session = 100, weekly = 50, extra = 100% → max should be 100.
-        let s = snap(100, 50, None, Some((10000, 10000)));
-        assert_eq!(anthropic_severity(&s), PaceSeverity::Critical);
-    }
-
-    fn with_scoped(mut s: AnthropicSnapshot, pct: i32) -> AnthropicSnapshot {
-        s.scoped.push(ScopedWindow {
-            label: "Fable".into(),
-            window: w(pct),
-        });
-        s
-    }
-
-    #[test]
-    fn severity_includes_scoped_windows() {
-        // The PR #19 scenario: overall weekly at 55 (Mid) but a scoped Fable
-        // week at 84 → the bar class must escalate to High.
-        let s = with_scoped(snap(10, 55, None, None), 84);
-        assert_eq!(anthropic_severity(&s), PaceSeverity::High);
-    }
-
-    #[test]
-    fn severity_promotes_extra_when_scoped_at_100() {
-        // A scoped window at cap counts as a rate-limit cap hit, so extra
-        // usage above the window max is promoted — same rule as session/weekly.
-        let s = with_scoped(snap(10, 50, None, Some((10000, 9900))), 100);
-        assert_eq!(anthropic_severity(&s), PaceSeverity::Critical);
     }
 
     #[test]

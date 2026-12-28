@@ -5,17 +5,12 @@
 //!
 //! The credential is the app's own OAuth session: `creds.rs` reads
 //! `sand-secrets.json` (read-only, never written), whose token fields are
-//! Chromium OSCrypt `v10` blobs. On Linux the file is
-//! `~/.config/Grok Bot/sand-secrets.json` and the key is one PBKDF2 round
-//! (`secret-tool lookup application "Grok Bot"`, `"peanuts"` fallback). On
-//! macOS it is `~/Library/Application Support/Grok Bot/sand-secrets.json`
-//! and the key is the login Keychain item `Grok Bot Safe Storage` /
-//! `Grok Bot Key` (1003 rounds, same scheme as Claude Desktop). `fetch.rs`
+//! Chromium OSCrypt `v10` blobs. The file is
+//! `~/Library/Application Support/Grok Bot/sand-secrets.json` and the key is
+//! the login Keychain item `Grok Bot Safe Storage` / `Grok Bot Key`
+//! (1003 rounds, same scheme as Claude Desktop). `fetch.rs`
 //! refreshes the session through Cursor's public OAuth client and persists
 //! rotations only in ai-usagebar's own vendor cache.
-//!
-//! Windows fails closed with a `Credentials` error: the app's DPAPI store
-//! has not been captured.
 
 pub mod creds;
 pub mod fetch;
@@ -47,11 +42,8 @@ pub fn secrets_path(cfg: &GrokbotConfig) -> Result<PathBuf> {
     Ok(secrets_path_in(cfg, &crate::cache::home_dir()?))
 }
 
-/// Resolve the desktop app's stored OAuth session.
-///
-/// Linux and macOS: decrypt `sand-secrets.json` with the platform OSCrypt
-/// key. Elsewhere this fails closed with a `Credentials` error that says so,
-/// rather than pretending the file was missing.
+/// Resolve the desktop app's stored OAuth session: decrypt `sand-secrets.json`
+/// with the key from the login Keychain.
 pub fn resolve_credentials(cfg: &GrokbotConfig) -> Result<creds::GrokbotCredentials> {
     let path = secrets_path(cfg)?;
     creds::read_at(&path, &creds::oscrypt_key()?)

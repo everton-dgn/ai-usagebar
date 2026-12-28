@@ -72,17 +72,6 @@ pub struct Snapshot {
 impl Eq for Snapshot {}
 
 impl Snapshot {
-    /// The window closest to its cap, which is what the bar text leads with.
-    pub fn worst_pct(&self) -> i32 {
-        self.five_hour
-            .iter()
-            .chain(self.weekly.iter())
-            .chain(self.monthly_window().iter())
-            .map(SpendWindow::pct)
-            .max()
-            .unwrap_or(0)
-    }
-
     /// Fraction of the monthly allowance already spent, when both are known.
     pub fn credits_spent(&self) -> Option<f64> {
         let pool = self.credit_pool?;
@@ -416,6 +405,10 @@ mod tests {
         assert_eq!(snapshot.credit_pool, Some(70.0));
         // The $70 allowance less the $42 still on the ledger.
         assert_eq!(snapshot.credits_spent(), Some(28.0));
+        let monthly = snapshot.monthly_window().expect("monthly window");
+        assert_eq!((monthly.used, monthly.cap), (28.0, 70.0));
+        assert_eq!(monthly.pct(), 40);
+        assert_eq!(monthly.resets_at, snapshot.period_end);
         // The billing period end doubles as the monthly credit reset.
         assert_eq!(
             snapshot.period_end.expect("period end").to_rfc3339(),
@@ -458,25 +451,5 @@ mod tests {
 
         assert!(snapshot.plan.is_none());
         assert!(snapshot.weekly.is_some());
-    }
-
-    #[test]
-    fn worst_window_leads_the_bar_text() {
-        let snapshot = Snapshot {
-            five_hour: Some(SpendWindow {
-                used: 1.0,
-                cap: 10.0,
-                resets_at: None,
-            }),
-            weekly: Some(SpendWindow {
-                used: 8.0,
-                cap: 10.0,
-                resets_at: None,
-            }),
-            ..Snapshot::default()
-        };
-
-        assert_eq!(snapshot.worst_pct(), 80);
-        assert_eq!(Snapshot::default().worst_pct(), 0);
     }
 }

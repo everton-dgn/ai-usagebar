@@ -7,18 +7,11 @@
 //!   "<account-id>": {"cursor-access-token": "djE…", "cursor-refresh-token": "djE…"}}}}
 //! ```
 //!
-//! On Linux the OSCrypt key derives (one PBKDF2 round — see
-//! [`crate::safe_storage::derive_key_linux`]) from the Secret Service item
-//! `application=Grok Bot`, falling back to Chromium's documented `"peanuts"`
-//! default when no secret is stored. The `secret-tool` lookup is a read-only
-//! subprocess; the secret arrives on stdout, never in argv.
-//!
-//! On macOS the same `v10` blobs are keyed by the login Keychain generic
-//! password `Grok Bot Safe Storage` / `Grok Bot Key` (1003 PBKDF2 rounds —
-//! Chromium's macOS OSCrypt, the same scheme as Claude Desktop). There is no
-//! `"peanuts"` fallback: a missing item is a credentials error. The Mac app
-//! also stores `cursor-accounts` as a JSON *string* wrapping the object Linux
-//! writes as an object; [`parse`] accepts both.
+//! The blobs are keyed by the login Keychain generic password
+//! `Grok Bot Safe Storage` / `Grok Bot Key` (1003 PBKDF2 rounds, the same
+//! scheme as Claude Desktop). A missing item is a credentials error. The Mac
+//! app stores `cursor-accounts` as a JSON *string* wrapping the object above;
+//! [`parse`] accepts both.
 //!
 //! Error messages are fixed strings: every input here is a credential and
 //! must never end up in a tooltip or a log line.
@@ -29,11 +22,6 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, Result};
-
-/// Chromium's documented OSCrypt default secret on Linux, used when the app
-/// stored no Secret Service item. Not a credential — it ships in every
-/// Chromium build's source.
-const FALLBACK_SECRET: &str = "peanuts";
 
 /// Login-Keychain generic-password service holding Grok Bot's OSCrypt secret.
 const MACOS_SERVICE: &str = "Grok Bot Safe Storage";
@@ -62,15 +50,9 @@ pub fn fingerprint_of(secret: &str) -> String {
     hex
 }
 
-/// The OSCrypt key for a known secret — the pure half of [`oscrypt_key`], so
-/// tests derive from a fixture secret without any subprocess.
-pub fn key_for(secret: Option<&str>) -> [u8; 16] {
-    crate::safe_storage::derive_key_linux(secret.unwrap_or(FALLBACK_SECRET).as_bytes())
-}
-
 /// The platform OSCrypt key.
 ///
-/// The Keychain item; a missing item is an error, not peanuts.
+/// The Keychain item; a missing item is an error.
 pub fn oscrypt_key() -> Result<[u8; 16]> {
     macos_oscrypt_key()
 }
@@ -240,9 +222,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn test_key() -> [u8; 16] {
-        // The documented default: exercises exactly the production Linux path
-        // for an app that stored no Secret Service secret.
-        key_for(None)
+        crate::safe_storage::derive_key(b"fixture-secret")
     }
 
     /// Seed a `sand-secrets.json` whose blobs are encrypted with the test key,
@@ -352,17 +332,12 @@ mod tests {
     fn an_undecryptable_blob_is_a_credential_error_without_the_blob() {
         let td = TempDir::new().unwrap();
         let path = seed_secrets(&td, "at-test", "rt-test");
-        let wrong_key = crate::safe_storage::derive_key_linux(b"somebody-elses-secret");
+        let wrong_key = crate::safe_storage::derive_key(b"somebody-elses-secret");
         let err = read_at(&path, &wrong_key).unwrap_err();
         assert!(matches!(err, AppError::Credentials(_)), "{err:?}");
         let message = err.to_string();
         assert!(message.contains("could not be decrypted"), "{message}");
         assert!(!message.contains("at-test"), "{message}");
-    }
-
-    #[test]
-    fn the_fallback_secret_is_chromiums_documented_default() {
-        assert_eq!(key_for(None), key_for(Some("peanuts")));
     }
 
     #[test]

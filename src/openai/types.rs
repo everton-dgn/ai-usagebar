@@ -635,8 +635,15 @@ mod tests {
             Some("Full reset (Weekly + 5 hr)")
         );
         assert_eq!(
-            s.reset_credits.next_expiry(),
-            Some("2026-07-17T00:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            s.reset_credits
+                .credits
+                .iter()
+                .map(|credit| credit.expires_at)
+                .collect::<Vec<_>>(),
+            vec![
+                Some("2026-07-17T00:00:00Z".parse::<DateTime<Utc>>().unwrap()),
+                None
+            ]
         );
     }
 

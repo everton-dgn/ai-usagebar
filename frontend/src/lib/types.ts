@@ -48,8 +48,8 @@ export interface Layout extends ProviderViewLayout {
   /** Provider id → starred metric keys (max 2). */
   stars: Record<string, string[]>;
   starsSeeded: boolean;
-  /** Menu-bar strip: compact bars glyph, or provider+values text. */
-  stripStyle: "bars" | "text";
+  /** Menu-bar strip style, always the compact bars glyph. */
+  stripStyle: "bars";
   theme: string;
   timeFormat: TimeFormat;
 }

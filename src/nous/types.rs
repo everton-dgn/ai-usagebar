@@ -1,8 +1,8 @@
 //! Strict, non-secret wire models for the Nous Research OAuth/account APIs.
 //!
 //! The wire payloads are deliberately parsed into private-ish, display-safe
-//! values.  Additive fields are ignored, but fields used by the device flow or
-//! credential exchange are required and validated before callers can use them.
+//! values.  Additive fields are ignored, but fields used by the credential
+//! exchange are required and validated before callers can use them.
 
 use std::fmt;
 
@@ -11,40 +11,7 @@ use serde_json::{Map, Value};
 
 use crate::identity::AccountEmail;
 
-const DEVICE_CODE: &str = "device_code";
-const USER_CODE: &str = "user_code";
-const VERIFICATION_URI: &str = "verification_uri";
-const VERIFICATION_URI_COMPLETE: &str = "verification_uri_complete";
 const MAX_OAUTH_FIELD_BYTES: usize = 64 * 1024;
-const MAX_VERIFICATION_URL_BYTES: usize = 8 * 1024;
-const PORTAL_HOST: &str = "portal.nousresearch.com";
-
-/// OAuth device authorization data returned by the portal.
-///
-/// Device/user codes are secret-bearing during the short authorization window;
-/// the custom `Debug` implementation intentionally does not print them.
-#[derive(Clone, PartialEq, Eq)]
-pub struct DeviceCode {
-    pub device_code: String,
-    pub user_code: String,
-    pub verification_uri: String,
-    pub verification_uri_complete: String,
-    pub expires_in: u64,
-    pub interval: u64,
-}
-
-impl fmt::Debug for DeviceCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DeviceCode")
-            .field("device_code", &"<redacted>")
-            .field("user_code", &"<redacted>")
-            .field("verification_uri", &self.verification_uri)
-            .field("verification_uri_complete", &"<redacted>")
-            .field("expires_in", &self.expires_in)
-            .field("interval", &self.interval)
-            .finish()
-    }
-}
 
 /// A validated OAuth token response.
 ///
@@ -103,26 +70,6 @@ impl AccountSnapshot {
         }
         Some(((monthly - remaining) / monthly * 100.0).clamp(0.0, 100.0))
     }
-}
-
-/// Parse the official device-code response, ignoring additive fields.
-pub fn parse_device_code(value: &Value) -> Result<DeviceCode, String> {
-    let object = object(value, "device-code response")?;
-    let device_code = required_nonempty_string(object, DEVICE_CODE)?;
-    let user_code = required_nonempty_string(object, USER_CODE)?;
-    let verification_uri = required_https_url(object, VERIFICATION_URI)?;
-    let verification_uri_complete = required_https_url(object, VERIFICATION_URI_COMPLETE)?;
-    let expires_in = required_positive_u64(object, "expires_in")?;
-    let interval = required_positive_u64(object, "interval")?;
-
-    Ok(DeviceCode {
-        device_code,
-        user_code,
-        verification_uri,
-        verification_uri_complete,
-        expires_in,
-        interval,
-    })
 }
 
 /// Parse a successful device/refresh token response.
@@ -300,22 +247,6 @@ fn required_nonempty_string(object: &Map<String, Value>, field: &str) -> Result<
     Ok(text.to_owned())
 }
 
-fn required_https_url(object: &Map<String, Value>, field: &str) -> Result<String, String> {
-    let value = required_nonempty_string(object, field)?;
-    let parsed =
-        reqwest::Url::parse(&value).map_err(|_| format!("field `{field}` must be an HTTPS URL"))?;
-    if value.len() > MAX_VERIFICATION_URL_BYTES
-        || parsed.scheme() != "https"
-        || parsed.host_str() != Some(PORTAL_HOST)
-        || parsed.port_or_known_default() != Some(443)
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(format!("field `{field}` must be an HTTPS URL"));
-    }
-    Ok(value)
-}
-
 fn required_positive_u64(object: &Map<String, Value>, field: &str) -> Result<u64, String> {
     let value = object
         .get(field)
@@ -426,25 +357,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_output_redacts_device_and_token_values() {
-        let device = DeviceCode {
-            device_code: "test-device-secret".into(),
-            user_code: "test-user-secret".into(),
-            verification_uri: "https://portal.nousresearch.com/device".into(),
-            verification_uri_complete:
-                "https://portal.nousresearch.com/device?code=test-user-secret".into(),
-            expires_in: 900,
-            interval: 5,
-        };
+    fn debug_output_redacts_token_values() {
         let token = TokenResponse {
             access_token: "test-access-secret".into(),
             refresh_token: "test-refresh-secret".into(),
             token_type: "Bearer".into(),
             expires_in: 3600,
         };
-        let output = format!("{device:?} {token:?}");
-        assert!(!output.contains("test-device-secret"));
-        assert!(!output.contains("test-user-secret"));
+        let output = format!("{token:?}");
         assert!(!output.contains("test-access-secret"));
         assert!(!output.contains("test-refresh-secret"));
     }
@@ -516,24 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn oauth_urls_are_structural_and_secret_fields_are_bounded() {
-        let mut device = serde_json::json!({
-            "device_code": "test-device",
-            "user_code": "TEST",
-            "verification_uri": "https://portal.nousresearch.com/device",
-            "verification_uri_complete": "https://portal.nousresearch.com/device?code=TEST",
-            "expires_in": 900,
-            "interval": 5
-        });
-        assert!(parse_device_code(&device).is_ok());
-
-        device["verification_uri_complete"] =
-            serde_json::json!("https://user@portal.nousresearch.com/device");
-        assert!(parse_device_code(&device).is_err());
-        device["verification_uri_complete"] =
-            serde_json::json!("https://portal.nousresearch.com.evil.test/device");
-        assert!(parse_device_code(&device).is_err());
-
+    fn an_oversized_token_field_is_rejected() {
         let token = serde_json::json!({
             "access_token": "x".repeat(MAX_OAUTH_FIELD_BYTES + 1),
             "refresh_token": "test-refresh",

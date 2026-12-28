@@ -191,11 +191,6 @@ impl Cache {
         }
     }
 
-    /// [`Cache::backoff_remaining_at`] against the real clock.
-    pub fn backoff_remaining(&self) -> Option<Duration> {
-        self.backoff_remaining_at(SystemTime::now())
-    }
-
     /// Read the payload regardless of age. `Err` if the file exists but is
     /// unreadable; `Ok(None)` if it just doesn't exist.
     ///
@@ -536,7 +531,7 @@ mod tests {
         assert!(cache.maybe_payload().unwrap().is_none());
         assert!(!cache.is_stale());
         assert!(cache.read_last_error().is_none());
-        assert!(cache.backoff_remaining().is_none());
+        assert!(cache.backoff_remaining_at(SystemTime::now()).is_none());
         assert!(cache.dir().is_dir());
     }
 
@@ -615,11 +610,13 @@ mod tests {
     fn a_429_arms_the_backoff_and_other_statuses_do_not() {
         let (_td, cache) = fixture();
         cache.write_last_error(500, "upstream down");
-        assert!(cache.backoff_remaining().is_none());
+        assert!(cache.backoff_remaining_at(SystemTime::now()).is_none());
         assert!(!cache.retry_after_path().exists());
 
         cache.write_last_error(429, "slow down");
-        let remaining = cache.backoff_remaining().expect("429 must arm the backoff");
+        let remaining = cache
+            .backoff_remaining_at(SystemTime::now())
+            .expect("429 must arm the backoff");
         // Written against the real clock a moment ago: within a few seconds of
         // the full window, never above it.
         assert!(remaining <= RATE_LIMIT_BACKOFF, "{remaining:?}");
@@ -744,10 +741,10 @@ mod tests {
     fn clear_last_error_also_clears_the_backoff() {
         let (_td, cache) = fixture();
         cache.write_last_error(429, "slow down");
-        assert!(cache.backoff_remaining().is_some());
+        assert!(cache.backoff_remaining_at(SystemTime::now()).is_some());
 
         cache.clear_last_error();
-        assert!(cache.backoff_remaining().is_none());
+        assert!(cache.backoff_remaining_at(SystemTime::now()).is_none());
         assert!(!cache.retry_after_path().exists());
     }
 

@@ -169,13 +169,6 @@ impl DesktopCreds {
         self.coordination_lock.as_deref()
     }
 
-    /// The file this source decrypts from, for diagnostics only.
-    pub fn blob_path(&self) -> &std::path::Path {
-        match &self.source {
-            BlobSource::ConfigJson(p) | BlobSource::ProfileDir(p) => p,
-        }
-    }
-
     /// Lift the inference token into [`OauthCreds`], plus a [`Writeback`] handle
     /// aimed at the same slot. `Err` if the blob is absent, undecryptable, or
     /// has no inference entry — the caller drops the account from the report.

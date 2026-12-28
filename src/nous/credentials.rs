@@ -87,7 +87,7 @@ impl NousCredential {
 }
 
 /// Versioned top-level credential document.  Unknown top-level values are
-/// preserved so logout does not erase future unrelated credential entries.
+/// preserved so a write does not erase future unrelated credential entries.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct CredentialDocument {
     pub version: u32,
@@ -138,8 +138,7 @@ impl CredentialDocument {
     }
 }
 
-/// Injectable current-owner lookup.  The trait keeps the UID source separate
-/// from store logic and lets tests/coordinators provide a deterministic UID.
+/// Current-owner lookup, which keeps the UID source separate from store logic.
 pub trait OwnerIdProvider: Send + Sync {
     fn current_uid(&self) -> io::Result<u32>;
 }
@@ -157,7 +156,7 @@ impl OwnerIdProvider for ProcessOwner {
     }
 }
 
-/// A file-backed credential store with an injectable path and owner policy.
+/// A file-backed credential store with an injectable path.
 pub struct CredentialStore {
     path: PathBuf,
     owner: Arc<dyn OwnerIdProvider>,
@@ -186,17 +185,6 @@ impl CredentialStore {
             path: path.into(),
             owner: Arc::new(ProcessOwner),
         }
-    }
-
-    pub fn with_owner_provider(path: impl Into<PathBuf>, owner: Arc<dyn OwnerIdProvider>) -> Self {
-        Self {
-            path: path.into(),
-            owner,
-        }
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     pub fn lock_path(&self) -> PathBuf {
@@ -248,25 +236,6 @@ impl CredentialStore {
         }
         document.validate()?;
         self.write_unlocked(document)
-    }
-
-    pub fn logout(&self) -> Result<()> {
-        let _lock = self.acquire_lock()?;
-        let Some(mut document) = self.read_unlocked()? else {
-            return Ok(());
-        };
-        if document.nous.is_none() {
-            return Ok(());
-        }
-        document.nous = None;
-        if document.other.is_empty() {
-            reject_symlink(&self.path)?;
-            fs::remove_file(&self.path).map_err(|source| io_at(&self.path, source))?;
-            sync_parent(self.parent())?;
-        } else {
-            self.write_unlocked(&document)?;
-        }
-        Ok(())
     }
 
     pub fn read_unlocked(&self) -> Result<Option<CredentialDocument>> {
@@ -632,32 +601,34 @@ mod tests {
     }
 
     #[test]
-    fn malformed_or_wrong_version_documents_fail_closed_and_logout_preserves_other_fields() {
+    fn malformed_or_wrong_version_documents_fail_closed_and_a_write_preserves_other_fields() {
         let root = TempDir::new().unwrap();
         let path = private_path(&root);
         let store = CredentialStore::at(&path);
         fs::write(&path, br#"{"version":2,"other":{"keep":true}}"#).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(store.read().is_err());
-        assert!(store.logout().is_err());
 
         let mut doc = document();
         doc.insert_other("future", serde_json::json!({"keep": true}));
         store.write(&doc).unwrap();
-        store.logout().unwrap();
+        // A token refresh rewrites the document it read, so the field has to
+        // survive parsing too.
+        let saved = store.read().unwrap().unwrap();
+        store.write(&saved).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert!(json.get("nous").is_none());
+        assert!(json.get("nous").is_some());
         assert_eq!(json["future"]["keep"], true);
     }
 
     #[test]
     fn lock_blocks_a_second_holder_until_the_first_is_released() {
         let root = TempDir::new().unwrap();
-        let store = CredentialStore::at(private_path(&root));
+        let path = private_path(&root);
+        let store = CredentialStore::at(&path);
         let first = store.acquire_lock().unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
-        let path = store.path().to_path_buf();
         let handle = thread::spawn(move || {
             let other = CredentialStore::at(path);
             started_tx.send(()).unwrap();

@@ -1,22 +1,9 @@
-//! Cursor glue for the shared report: severity, projection constants and the
-//! conversion of its fetch outcome into a [`VendorOutcome`](crate::vendor::VendorOutcome).
+//! Cursor glue for the shared report: the conversion of its fetch
+//! outcome into a [`VendorOutcome`](crate::vendor::VendorOutcome).
 
-use crate::pacing::PaceSeverity;
-use crate::pango::severity_for;
-use crate::usage::CursorSnapshot;
 use crate::vendor::VendorOutcome;
 
 use super::fetch::FetchOutcome;
-
-/// Severity keys on the binding pool. An unlimited plan has no cap, so it stays
-/// calm regardless of the (meaningless) percentages.
-pub fn severity(snap: &CursorSnapshot) -> PaceSeverity {
-    if snap.unlimited {
-        PaceSeverity::Low
-    } else {
-        severity_for(snap.worst_pct())
-    }
-}
 
 impl From<FetchOutcome> for VendorOutcome {
     fn from(o: FetchOutcome) -> Self {
@@ -27,6 +14,7 @@ impl From<FetchOutcome> for VendorOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::CursorSnapshot;
     use chrono::TimeZone;
     use chrono::{DateTime, Utc};
 
@@ -47,16 +35,6 @@ mod tests {
             reset_at: Some(now() + chrono::Duration::days(9)),
             cycle_start: None,
         }
-    }
-
-    #[test]
-    fn severity_keys_on_the_worst_pool() {
-        let mut snap = sample_snap();
-        snap.auto_pct = 10;
-        snap.api_pct = 95;
-        // Other Models at 95% must drive severity Critical even though Cursor
-        // Models is calm.
-        assert_eq!(severity(&snap), PaceSeverity::Critical);
     }
 
     #[test]

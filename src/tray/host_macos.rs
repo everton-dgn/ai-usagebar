@@ -44,7 +44,7 @@ use super::attempts::{Attempt, Attempts};
 use super::browse;
 use super::chrome::{Profile, Profiles};
 use super::hotkey::{self, HotkeyBinding};
-use super::icon::{Severity, tray_icon_rgba};
+use super::icon::tray_icon_rgba;
 use super::ipc::{self, Command, ItemSetting, Measurement, WindowChoice};
 use super::menu_bar::{self, UsageWindow};
 use super::menu_space;
@@ -59,8 +59,7 @@ use super::sign_in;
 use super::startup;
 use super::status_items::{self, ItemAction, MenuLine, ProviderItems};
 use super::strip::{
-    BARS_PIXEL_SIDE, BARS_POINT_SIDE, Stars, StripStyle, bar_fill, bars_layout, bars_rgba,
-    content_from_payload,
+    BARS_PIXEL_SIDE, BARS_POINT_SIDE, Stars, bar_fill, bars_from_payload, bars_layout, bars_rgba,
 };
 use crate::config::{Config, MenuBarItemConfig};
 
@@ -171,7 +170,6 @@ struct TrayState {
     theme: Theme,
     facts: SharedFacts,
     hotkey: Option<HotkeyBinding>,
-    strip_style: StripStyle,
     stars: Stars,
     strip_order: Vec<String>,
     strip_order_known: bool,
@@ -306,7 +304,6 @@ fn run_loop() -> Result<(), String> {
         theme,
         facts,
         hotkey: hotkey_binding,
-        strip_style: StripStyle::Bars,
         stars: Stars::new(),
         strip_order: Vec::new(),
         strip_order_known: false,
@@ -892,7 +889,7 @@ fn apply_entry(state: &mut TrayState, entry: Value) {
 }
 
 fn apply_strip_icon(state: &mut TrayState) {
-    let content = content_from_payload(&state.payload, &state.stars, &state.strip_order);
+    let bars = bars_from_payload(&state.payload, &state.stars, &state.strip_order);
     let visible = state
         .strip_order_known
         .then_some(state.strip_order.as_slice());
@@ -916,54 +913,40 @@ fn apply_strip_icon(state: &mut TrayState) {
         menu_bar::chips(&state.payload, &view)
     };
     let _ = state.tray.set_tooltip(Some(tooltip.as_str()));
-    match state.strip_style {
-        StripStyle::Bars => {
-            let fractions: Vec<f64> = content.bars.iter().map(|m| m.fraction).collect();
-            // Keep tray-icon's slot filled so the status item stays allocated,
-            // then replace the image with a 1×/2×/3× template that stays sharp
-            // on mixed-DPI monitors.
-            if let Ok(icon) = bars_icon(&fractions) {
-                let _ = state.tray.set_icon(Some(icon));
-            }
-            state.tray.set_icon_as_template(true);
-            // The chart item carries only the glyph; each provider has its own
-            // item to its left. tray-icon's macOS set_title(None) leaves the
-            // old title in NSStatusBarButton; an empty title clears it.
-            state.tray.set_title(Some(""));
-            let tips: Vec<String> = chips
-                .iter()
-                .map(|chip| status_items::tooltip_line(chip, portuguese))
-                .collect();
-            state.provider_items.sync(
-                &chips,
-                &tips,
-                state.menu_bar_centered,
-                state.tray.ns_status_item(),
-            );
-            let image = if state.menu_bar_chart {
-                template_bars_image(&fractions)
-            } else {
-                Some(status_items::template_main_image(f64::from(
-                    BARS_POINT_SIDE,
-                )))
-            };
-            if let Some(image) = image {
-                set_status_button_image(&state.tray, &image);
-            }
-        }
-        StripStyle::Text => {
-            if let Ok(icon) = static_icon() {
-                let _ = state.tray.set_icon(Some(icon));
-            }
-            state.tray.set_icon_as_template(true);
-            let title = content.title_line();
-            state
-                .tray
-                .set_title((!title.is_empty()).then_some(title.as_str()));
-        }
+    let fractions: Vec<f64> = bars.iter().map(|m| m.fraction).collect();
+    // Keep tray-icon's slot filled so the status item stays allocated,
+    // then replace the image with a 1×/2×/3× template that stays sharp
+    // on mixed-DPI monitors.
+    if let Ok(icon) = bars_icon(&fractions) {
+        let _ = state.tray.set_icon(Some(icon));
+    }
+    state.tray.set_icon_as_template(true);
+    // The chart item carries only the glyph; each provider has its own
+    // item to its left. tray-icon's macOS set_title(None) leaves the
+    // old title in NSStatusBarButton; an empty title clears it.
+    state.tray.set_title(Some(""));
+    let tips: Vec<String> = chips
+        .iter()
+        .map(|chip| status_items::tooltip_line(chip, portuguese))
+        .collect();
+    state.provider_items.sync(
+        &chips,
+        &tips,
+        state.menu_bar_centered,
+        state.tray.ns_status_item(),
+    );
+    let image = if state.menu_bar_chart {
+        template_bars_image(&fractions)
+    } else {
+        Some(status_items::template_main_image(f64::from(
+            BARS_POINT_SIDE,
+        )))
+    };
+    if let Some(image) = image {
+        set_status_button_image(&state.tray, &image);
     }
     // Icon/title updates can reset AppKit's button geometry. Fill and mark it
-    // after the update in either display mode.
+    // after the update.
     mark_open_item(state);
 }
 
@@ -973,7 +956,7 @@ fn bars_icon(fractions: &[f64]) -> Result<Icon, tray_icon::BadIcon> {
 }
 
 fn static_icon() -> Result<Icon, tray_icon::BadIcon> {
-    let (rgba, size) = tray_icon_rgba(BARS_PIXEL_SIDE, Severity::Low);
+    let (rgba, size) = tray_icon_rgba(BARS_PIXEL_SIDE);
     Icon::from_rgba(rgba, size, size)
 }
 
@@ -2193,7 +2176,6 @@ fn handle_command(state: &mut TrayState, command: Command, control_flow: &mut Co
             push_to_webview(state);
         }
         Command::Strip(layout) => {
-            state.strip_style = StripStyle::Bars;
             state.stars = layout.stars;
             state.strip_order = layout.order;
             state.strip_order_known = true;

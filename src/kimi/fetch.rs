@@ -20,7 +20,6 @@ use crate::usage::KimiSnapshot;
 use super::oauth::{self, Region};
 use super::types::{UsagesResponse, UserInfoResponse, humanize_membership_level};
 
-pub const BASE_URL: &str = "https://api.kimi.com";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(15);

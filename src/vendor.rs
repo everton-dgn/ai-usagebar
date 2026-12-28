@@ -178,30 +178,6 @@ pub enum VendorId {
     ModelStudio,
 }
 
-/// How a provider authenticates: a login saved by another product, an API
-/// key, or a local product's own session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AuthKind {
-    /// Another product's interactive login writes a credential file.
-    Oauth,
-    /// An API key, from the environment or an inline `api_key` in config.
-    ApiKey,
-    /// No credential of its own — a local product's session or state file is
-    /// the login, and there is nothing for the user to paste.
-    Local,
-}
-
-impl AuthKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            AuthKind::Oauth => "oauth",
-            AuthKind::ApiKey => "apikey",
-            AuthKind::Local => "local",
-        }
-    }
-}
-
 impl VendorId {
     pub fn slug(self) -> &'static str {
         match self {
@@ -299,10 +275,8 @@ impl VendorId {
         }
     }
 
-    /// Compact three-letter code for the bar. This is the single source for
-    /// `{vendor_short}` in every renderer, the `usage --json` `short_name`
-    /// field, and any frontend that wants a Waybar-style provider tag; a
-    /// second copy in a placeholder map or a QML file is how the table forks.
+    /// Compact three-letter code. This is the single source for the report's
+    /// `short_name` field; a second copy elsewhere is how the table forks.
     pub const fn short_name(self) -> &'static str {
         match self {
             VendorId::Anthropic => "cld",
@@ -365,47 +339,6 @@ impl VendorId {
             VendorId::Ollama => "ollama",
             VendorId::OrcaRouter => "orcarouter",
             VendorId::ModelStudio => "modelstudio",
-        }
-    }
-
-    /// How a provider proves who you are. This is the fact a frontend needs to
-    /// say what an unconfigured provider is still missing, and it is the one
-    /// thing neither `usage --json` nor the config file carries: the report
-    /// lists only *enabled* providers, so the switched-off and the
-    /// never-credentialed are exactly the rows it cannot describe.
-    pub const fn auth_kind(self) -> AuthKind {
-        match self {
-            VendorId::Anthropic
-            | VendorId::Openai
-            | VendorId::Copilot
-            | VendorId::NousResearch
-            | VendorId::CommandCode => AuthKind::Oauth,
-            VendorId::AnthropicApi
-            | VendorId::Zai
-            | VendorId::Openrouter
-            | VendorId::Deepseek
-            | VendorId::Kimi
-            | VendorId::Kilo
-            | VendorId::Novita
-            | VendorId::Moonshot
-            | VendorId::Grok
-            | VendorId::Minimax
-            | VendorId::OpenCodeGo
-            | VendorId::Ollama
-            | VendorId::OrcaRouter => AuthKind::ApiKey,
-            // No credential of their own: another local product's session is
-            // the login. Antigravity has no credential file at all (the binary
-            // probes whichever local server answers), Cursor and Kiro read the
-            // IDE's and kiro-cli's own state, SuperGrok uses the Grok Build
-            // CLI's login, Grok Bot reads the desktop app's own
-            // OSCrypt-protected session file, and Model Studio reads the `bl`
-            // CLI's own console-login file.
-            VendorId::Supergrok
-            | VendorId::Antigravity
-            | VendorId::Cursor
-            | VendorId::Kiro
-            | VendorId::Grokbot
-            | VendorId::ModelStudio => AuthKind::Local,
         }
     }
 
@@ -581,9 +514,8 @@ mod tests {
         assert_eq!(VendorId::Zai.display_name(), "Z.AI");
     }
 
-    /// `{vendor_short}` is a documented format placeholder and now also rides
-    /// the `usage --json` report, so a duplicate or a re-typed code would make
-    /// two providers indistinguishable in a bar that shows nothing else.
+    /// The report carries this code, so a duplicate or a re-typed one would make
+    /// two providers indistinguishable wherever nothing else is shown.
     #[test]
     fn every_vendor_short_name_is_a_unique_three_letter_code() {
         let mut seen = std::collections::BTreeSet::new();

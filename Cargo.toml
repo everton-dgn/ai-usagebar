@@ -51,7 +51,6 @@ sha2 = { version = "0.11", default-features = false }
 # the OAuth token the Cursor IDE already wrote there. "bundled" statically
 # links SQLite via cc, so the app does not depend on the system SQLite.
 rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
-unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

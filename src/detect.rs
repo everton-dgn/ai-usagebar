@@ -61,7 +61,7 @@ pub fn has_local_credentials(vendor: VendorId, config: &Config) -> bool {
         )
         .is_ok_and(|paths| crate::supergrok::direct::read_billing_key(&paths.auth).is_ok()),
         // Check the active account and encrypted token fields without a
-        // `secret-tool` / Keychain subprocess or decrypting the session.
+        // Keychain subprocess or decrypting the session.
         VendorId::Grokbot => crate::grokbot::secrets_path(&config.grokbot)
             .map(|path| crate::grokbot::creds::secrets_present_at(&path))
             .unwrap_or(false),

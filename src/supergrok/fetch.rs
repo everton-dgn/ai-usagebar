@@ -355,7 +355,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cached.snapshot.reset_credits.available, 2);
-        assert_eq!(cached.snapshot.reset_credits.next_expiry(), Some(expiry));
+        assert_eq!(
+            cached.snapshot.reset_credits.credits[0].expires_at,
+            Some(expiry)
+        );
     }
 
     #[test]

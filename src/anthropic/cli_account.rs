@@ -60,16 +60,15 @@ const OF_THE_DIRECTORY: [&str; 5] = [
     "pluginSecrets",
 ];
 
-/// How long a switch or an adoption waits for the credential lock, queue
-/// included.
+/// How long a switch or a sign-in waits for the credential lock, queue included.
 ///
 /// WHY: a usage fetch holds that lock while it refreshes a token. A shorter
 /// wait refused every switch asked for during a refresh.
 const SWITCH_LOCK_WAIT: Duration = Duration::from_secs(30);
 const _: () = assert!(SWITCH_LOCK_WAIT.as_secs() > super::fetch::REFRESH_TIMEOUT.as_secs());
 
-/// The lock every mutation of the CLI's credential slots holds: a switch, an
-/// adoption, and a fetch from reading a credential until its refreshed tokens
+/// The lock every mutation of the CLI's credential slots holds: a switch, a
+/// sign-in, and a fetch from reading a credential until its refreshed tokens
 /// are written back.
 pub fn switch_lock_path(home_claude_json: &Path) -> std::path::PathBuf {
     home_claude_json
@@ -727,65 +726,6 @@ fn rehome_misfiled(
         }
     }
     complete
-}
-
-/// Register the login plain `claude` is signed into as `account`, without a
-/// new sign-in.
-///
-/// Only the identity marker in the account's own `CLAUDE_CONFIG_DIR` is
-/// written: the rotating credential stays in the default slot alone, and the
-/// first `switch` away from this account captures it into the account's named
-/// slot like any other outgoing login. Signing in again instead would mint a
-/// second, independent grant for the same account.
-pub fn adopt_current(
-    home_claude_json: &Path,
-    accounts: &[AnthropicAccount],
-    account: &AnthropicAccount,
-    store: &dyn CredentialStore,
-) -> Result<()> {
-    // The same lock as `switch_cli_account`, so an adoption and a switch
-    // cannot interleave and both see the same live login.
-    let _locks = lock_for_mutation(home_claude_json)?;
-
-    // The login adopted is the one in the default slot, named by its own
-    // credential.
-    let live_uuid = store
-        .read_default()?
-        .ok_or_else(|| {
-            AppError::Credentials(
-                "the default Claude Code credential slot is empty; a Claude Code sign-in is needed"
-                    .into(),
-            )
-        })
-        .and_then(|blob| {
-            blob_account_uuid(&blob).ok_or_else(|| {
-                AppError::Credentials("the live `claude` login records no account uuid".into())
-            })
-        })?;
-    if let Some(owner) = accounts.iter().find(|other| {
-        other.label != account.label && account_identity(other).as_deref() == Some(&live_uuid)
-    }) {
-        return Err(AppError::Credentials(format!(
-            "the live `claude` login already belongs to account {:?}",
-            owner.label
-        )));
-    }
-    if store.read_named(&account.config_dir())?.is_some() {
-        return Err(AppError::Credentials(format!(
-            "{:?} already has its own Claude login; adopting would leave two copies of one \
-             account",
-            account.label
-        )));
-    }
-    // The home marker only adds display fields, and only while it describes
-    // this same login.
-    let live = oauth_account_in(home_claude_json)
-        .filter(|marker| uuid_of(marker) == Some(live_uuid.as_str()))
-        .unwrap_or_else(|| serde_json::json!({ "accountUuid": live_uuid }));
-    let marker = marker_path(&account.config_dir());
-    let existing = read_optional(&marker)?;
-    let merged = merge_oauth_account(existing.as_deref().unwrap_or_default(), Some(&live))?;
-    crate::cache::atomic_write(&marker, &merged)
 }
 
 /// Store the login that Claude Code has just made in `made_in`, a configuration
@@ -3088,57 +3028,6 @@ pub(crate) mod tests {
         *f.store.fail_read_named.borrow_mut() = Some(own);
         let unread = refusal(store(Some(&blob("uuid-work", "newer"))));
         assert_eq!(unread, AccountFailure::StorageUnavailable);
-    }
-
-    #[test]
-    fn adopting_marks_the_live_login_and_leaves_the_credential_alone() {
-        let f = fixture();
-        write(&f.home, &marker("uuid-main", "me@main.test"));
-        let main_live = blob("uuid-main", "main-live");
-        *f.store.default.borrow_mut() = Some(main_live.clone());
-        let main = AnthropicAccount {
-            label: "main".into(),
-            credentials_path: f
-                .home
-                .parent()
-                .unwrap()
-                .join("main")
-                .join(".credentials.json"),
-        };
-        let mut accounts = f.accounts.clone();
-        accounts.push(main.clone());
-        adopt_current(&f.home, &accounts, &main, &f.store).unwrap();
-        assert_eq!(
-            resolve_active_label(Some(&main_live), &accounts).as_deref(),
-            Some("main")
-        );
-        assert_eq!(account_email(&main).as_deref(), Some("me@main.test"));
-        assert_eq!(f.store.read_named(&main.config_dir()).unwrap(), None);
-        assert_eq!(f.store.read_default().unwrap(), Some(main_live));
-    }
-
-    #[test]
-    fn adopting_refuses_a_login_another_account_owns() {
-        let f = fixture();
-        let main = AnthropicAccount {
-            label: "main".into(),
-            credentials_path: f
-                .home
-                .parent()
-                .unwrap()
-                .join("main")
-                .join(".credentials.json"),
-        };
-        let error = adopt_current(&f.home, &f.accounts, &main, &f.store).unwrap_err();
-        assert!(error.to_string().contains("\"personal\""), "{error}");
-    }
-
-    #[test]
-    fn adopting_refuses_an_account_with_its_own_login() {
-        let f = fixture();
-        *f.store.default.borrow_mut() = Some(blob("uuid-main", "main-live"));
-        let error = adopt_current(&f.home, &f.accounts, &f.accounts[0], &f.store).unwrap_err();
-        assert!(error.to_string().contains("two copies"), "{error}");
     }
 
     #[test]

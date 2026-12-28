@@ -438,11 +438,10 @@ pub fn switch_cli_account(
     // own slot. This is the one write a refused switch can leave behind.
     let mut every_slot_was_read = true;
     if !opts.dry_run {
-        let live = store.read_default().map_err(storage)?;
-        every_slot_was_read = rehome_misfiled(accounts, store, live.as_deref());
+        every_slot_was_read = rehome_misfiled(accounts, store).map_err(storage)?;
     }
 
-    // Read every piece needed for both the move and its rollback before the
+    // Read every login needed for both the move and its rollback before the
     // first write of the switch itself, and after the reads above: Claude Code
     // may rotate the live token at any moment, and an older copy saved here
     // would be a dead one. An empty default slot is safe to populate without
@@ -592,8 +591,6 @@ pub fn switch_cli_account(
         }
         _ => None,
     };
-    let installed = with_login_of(&target_blob, original_default.as_deref())?;
-
     let credentials = RollbackState {
         target,
         target_blob: &target_blob,
@@ -608,7 +605,8 @@ pub fn switch_cli_account(
     {
         return Err(with_rollback(error, rollback_switch(store, &credentials)));
     }
-    if let Err(error) = store.write_default(&installed) {
+    let installed = in_default_slot(store, &target_blob, original_default.as_deref());
+    if let Err(error) = installed.and_then(|installed| store.write_default(&installed)) {
         return Err(with_rollback(error, rollback_switch(store, &credentials)));
     }
 
@@ -652,10 +650,10 @@ pub fn switch_cli_account(
 /// Move each saved session that sits in another account's slot to the slot of
 /// the account it was issued to. What is beside it stays with the directory.
 ///
-/// The owner must have no login anywhere, saved or `live` (the credential of the
-/// default slot): a second copy would put one rotating refresh token in two
-/// places. An old login of the account in use, in the owner's slot, is no login
-/// of the owner. Anything else stays put and the holder's card reports it.
+/// The owner must have no login anywhere, saved or in the default slot: a second
+/// copy would put one rotating refresh token in two places. An old login of the
+/// account in use, in the owner's slot, is no login of the owner. Anything else
+/// stays put and the holder's card reports it.
 ///
 /// Best-effort throughout: this is a repair of slots the requested switch may
 /// not touch, and a slot that cannot be read, written or cleared must not
@@ -663,14 +661,9 @@ pub fn switch_cli_account(
 /// needs itself and fails on those. A copy that could not be deleted is
 /// removed by a later switch while the owner's copy is still the same.
 ///
-/// Returns whether every slot could be read and every move made.
-fn rehome_misfiled(
-    accounts: &[AnthropicAccount],
-    store: &dyn CredentialStore,
-    live: Option<&str>,
-) -> bool {
-    let in_default = live.and_then(blob_account_uuid);
-    let in_use = live.and_then(signed_in_as);
+/// Returns whether every slot could be read and every move made. Only the default
+/// slot, which the switch cannot do without, is an error.
+fn rehome_misfiled(accounts: &[AnthropicAccount], store: &dyn CredentialStore) -> Result<bool> {
     let mut complete = true;
     for holder in accounts {
         let holder_dir = holder.config_dir();
@@ -697,6 +690,11 @@ fn rehome_misfiled(
             complete = false;
             continue;
         };
+        // Read for each move: Claude Code may sign in to another account meanwhile.
+        let live = store.read_default()?;
+        let live = live.as_deref();
+        let in_default = live.and_then(blob_account_uuid);
+        let in_use = live.and_then(signed_in_as);
         // The copy an earlier move could not delete.
         let mut owned = [there.as_deref(), live].into_iter().flatten();
         if owned.any(|owned| session_of(owned) == session_of(&blob)) {
@@ -725,7 +723,7 @@ fn rehome_misfiled(
             complete = false;
         }
     }
-    complete
+    Ok(complete)
 }
 
 /// Store the login that Claude Code has just made in `made_in`, a configuration
@@ -934,6 +932,19 @@ fn with_login_of(from: &str, there: Option<&str>) -> Result<String> {
     Ok(serde_json::to_string(&document)?)
 }
 
+/// The document of the default slot with `login` in it. Read again because Claude
+/// Code renews the sign-ins of MCP servers at any moment; what the slot held
+/// `before` counts when nothing can be read there now.
+fn in_default_slot(
+    store: &dyn CredentialStore,
+    login: &str,
+    before: Option<&str>,
+) -> Result<String> {
+    let now = store.read_default().ok().flatten();
+    let now = now.filter(|now| serde_json::from_str::<Map<String, Value>>(now).is_ok());
+    with_login_of(login, now.as_deref().or(before))
+}
+
 /// What `blob` keeps for its directory. Nothing can be told of one that is not a
 /// credential document.
 fn of_the_directory(blob: &str) -> Map<String, Value> {
@@ -1000,11 +1011,12 @@ fn only_login_of_another<'a>(
     live_owner: Option<&str>,
     store: &dyn CredentialStore,
 ) -> Option<&'a AnthropicAccount> {
-    let owner = owner_of(&signed_in_as(held?)?, accounts)?;
+    let id = signed_in_as(held?)?;
+    let owner = owner_of(&id, accounts)?;
     let there = || store.read_named(&owner.config_dir()).ok().flatten();
     let elsewhere = owner.label == holder
         || live_owner == Some(owner.label.as_str())
-        || there().is_some_and(|there| !has_ended(&there));
+        || there().and_then(|there| signed_in_as(&there)).as_ref() == Some(&id);
     (!elsewhere).then_some(owner)
 }
 
@@ -1034,7 +1046,11 @@ fn rollback_switch(store: &dyn CredentialStore, state: &RollbackState<'_>) -> Re
     // A slot that refuses to be restored can be one that this switch never
     // changed, even if a sign-in of an MCP server has just been renewed in it.
     let session = |blob: Option<&str>| blob.and_then(session_of);
-    if let Err(error) = restore_default(store, state.original_default)
+    let original_default = state.original_default.map(|original| {
+        let current = in_default_slot(store, original, Some(original));
+        current.unwrap_or_else(|_| original.to_owned())
+    });
+    if let Err(error) = restore_default(store, original_default.as_deref())
         && !store
             .read_default()
             .is_ok_and(|now| session(now.as_deref()) == session(state.original_default))
@@ -1217,10 +1233,31 @@ pub(crate) mod tests {
         refuse_write_named: RefCell<Option<PathBuf>>,
         /// How many writes the default slot takes before it refuses the rest.
         default_writes_left: RefCell<Option<u32>>,
+        /// How many reads the default slot takes before one that fails.
+        fail_read_default_after: RefCell<Option<u32>>,
+        /// What Claude Code leaves in the default slot right before the first
+        /// `read`, `write` or `delete` of the slot of this directory.
+        default_rewritten_at: RefCell<Option<(&'static str, PathBuf, String)>>,
+    }
+
+    impl FakeStore {
+        fn happens(&self, what: &str, config_dir: &Path) {
+            let mut rewritten = self.default_rewritten_at.borrow_mut();
+            if let Some((_, _, blob)) =
+                rewritten.take_if(|(when, dir, _)| *when == what && dir == config_dir)
+            {
+                *self.default.borrow_mut() = Some(blob);
+            }
+        }
     }
 
     impl CredentialStore for FakeStore {
         fn read_default(&self) -> Result<Option<String>> {
+            let mut left = self.fail_read_default_after.borrow_mut();
+            if left.take_if(|left| *left == 0).is_some() {
+                return Err(AppError::Other("injected read failure".into()));
+            }
+            *left = left.map(|left| left - 1);
             Ok(self.default.borrow().clone())
         }
         fn write_default(&self, blob: &str) -> Result<()> {
@@ -1237,12 +1274,14 @@ pub(crate) mod tests {
             Ok(())
         }
         fn read_named(&self, config_dir: &Path) -> Result<Option<String>> {
+            self.happens("read", config_dir);
             if self.fail_read_named.borrow().as_deref() == Some(config_dir) {
                 return Err(AppError::Other("injected read failure".into()));
             }
             Ok(self.named.borrow().get(config_dir).cloned())
         }
         fn write_named(&self, config_dir: &Path, blob: &str) -> Result<()> {
+            self.happens("write", config_dir);
             if self.refuse_write_named.borrow().as_deref() == Some(config_dir) {
                 return Err(AppError::Other("injected write refusal".into()));
             }
@@ -1252,6 +1291,7 @@ pub(crate) mod tests {
             Ok(())
         }
         fn delete_named(&self, config_dir: &Path) -> Result<()> {
+            self.happens("delete", config_dir);
             if self.refuse_delete_named.borrow().as_deref() == Some(config_dir) {
                 return Err(AppError::Other("injected delete refusal".into()));
             }
@@ -2045,6 +2085,132 @@ pub(crate) mod tests {
         assert_eq!(removed, CliSwitchOutcome::RemovedDuplicate);
         let own = Some(beside("{}", &["own"]));
         assert_eq!(f.store.read_named(&work).unwrap(), own);
+    }
+
+    /// `work` is in use, and a copy of its login is in the slot of `personal`.
+    fn copy_of_the_login_in_use() -> (Fixture, String) {
+        let f = fixture();
+        let work_live = blob("uuid-work", "work-live");
+        *f.store.default.borrow_mut() = Some(work_live.clone());
+        f.store
+            .named
+            .borrow_mut()
+            .remove(&f.accounts[0].config_dir());
+        let personal = f.accounts[1].config_dir();
+        f.store.write_named(&personal, &work_live).unwrap();
+        (f, work_live)
+    }
+
+    #[test]
+    fn a_copy_goes_home_when_its_login_leaves_the_default_slot_meanwhile() {
+        let (f, _) = copy_of_the_login_in_use();
+        let [work, personal] = [0, 1].map(|at| f.accounts[at].config_dir());
+        let signed_in = blob("uuid-personal", "personal-new");
+        *f.store.default_rewritten_at.borrow_mut() = Some(("read", personal.clone(), signed_in));
+
+        switch(&f, "personal").unwrap();
+        let saved = |dir: &Path| f.store.read_named(dir).unwrap();
+        assert_eq!(secret(saved(&work)), "work-live");
+        assert_eq!(saved(&personal), None);
+        assert_eq!(secret(f.store.read_default().unwrap()), "personal-new");
+    }
+
+    #[test]
+    fn a_stray_login_does_not_replace_the_copy_whose_login_left_meanwhile() {
+        // `spare` holds a login of `personal`, whose own slot has the copy.
+        for spare_comes_first in [false, true] {
+            let (mut f, work_live) = copy_of_the_login_in_use();
+            with_spare(&mut f);
+            let spare = f.accounts[2].config_dir();
+            let stray = blob("uuid-personal", "personal-stray");
+            f.store.write_named(&spare, &stray).unwrap();
+            let personal = f.accounts[1].config_dir();
+            let first = if spare_comes_first {
+                f.accounts.reverse();
+                spare
+            } else {
+                personal
+            };
+            *f.store.default_rewritten_at.borrow_mut() =
+                Some(("read", first, blob("uuid-personal", "personal-new")));
+
+            switch(&f, "personal").unwrap();
+            let named = f.store.named.borrow();
+            assert!(
+                named
+                    .values()
+                    .any(|saved| session_of(saved) == session_of(&work_live)),
+                "spare first: {spare_comes_first}, {named:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_default_slot_that_cannot_be_read_refuses_the_switch() {
+        let (f, work_live) = copy_of_the_login_in_use();
+        let personal = f.accounts[1].config_dir();
+        *f.store.fail_read_default_after.borrow_mut() = Some(0);
+        let refused = switch(&f, "work").unwrap_err();
+        assert_eq!(failure(&refused), Some(AccountFailure::StorageUnavailable));
+        assert_eq!(f.store.read_named(&personal).unwrap(), Some(work_live));
+        assert_eq!(switch(&f, "work").unwrap(), CliSwitchOutcome::AlreadyActive);
+        assert_eq!(f.store.read_named(&personal).unwrap(), None);
+    }
+
+    #[test]
+    fn a_login_of_another_account_is_no_login_of_the_owner() {
+        // The only login of `work` cannot go home, where an old one of
+        // `personal`, the account in use, is.
+        let mut f = fixture();
+        with_spare(&mut f);
+        let [work, personal] = [0, 1].map(|at| f.accounts[at].config_dir());
+        f.store.write_named(&personal, WORK_SAVED).unwrap();
+        f.store.write_named(&work, PERSONAL_STALE).unwrap();
+        *f.store.refuse_write_named.borrow_mut() = Some(work);
+        let refused = switch(&f, "spare").unwrap_err();
+        assert_eq!(failure(&refused), Some(AccountFailure::StorageUnavailable));
+        assert_eq!(
+            f.store.read_named(&personal).unwrap().as_deref(),
+            Some(WORK_SAVED)
+        );
+    }
+
+    #[test]
+    fn a_switch_keeps_the_mcp_sign_ins_that_the_default_slot_has_when_it_writes() {
+        // What a switch to `work` leaves there, done or undone, with the slot
+        // rewritten to `now` on the way.
+        let left = |undone: bool, now: &str| {
+            let f = fixture();
+            let [work, personal] = [0, 1].map(|at| f.accounts[at].config_dir());
+            *f.store.default.borrow_mut() = Some(beside(PERSONAL_LIVE, &["old"]));
+            let at = if undone {
+                *f.store.refuse_delete_named.borrow_mut() = Some(work.clone());
+                ("delete", work, now.to_owned())
+            } else {
+                ("write", personal, now.to_owned())
+            };
+            *f.store.default_rewritten_at.borrow_mut() = Some(at);
+            assert_eq!(switch(&f, "work").is_err(), undone);
+            let live = f.store.read_default().unwrap().unwrap();
+            let login = if undone { PERSONAL_LIVE } else { WORK_SAVED };
+            assert_eq!(session_of(&live), session_of(login));
+            mcp_servers(&live)
+        };
+        for (undone, login) in [(false, PERSONAL_LIVE), (true, WORK_SAVED)] {
+            let renewed = beside(login, &["old", "renewed"]);
+            assert_eq!(left(undone, &renewed), ["old", "renewed"]);
+            assert_eq!(left(undone, "not a document"), ["old"]);
+        }
+
+        let f = fixture();
+        *f.store.default.borrow_mut() = Some(beside(PERSONAL_LIVE, &["old"]));
+        *f.store.fail_read_default_after.borrow_mut() = Some(1);
+        switch(&f, "work").unwrap();
+        assert_eq!(*f.store.fail_read_default_after.borrow(), None);
+        assert_eq!(
+            mcp_servers(&f.store.read_default().unwrap().unwrap()),
+            ["old"]
+        );
     }
 
     #[test]

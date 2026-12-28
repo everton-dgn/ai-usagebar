@@ -658,16 +658,16 @@ fn saved_login_owner(config: &Config, label: &str, active: Option<&str>) -> Opti
 }
 
 /// Give the default login's card the e-mail of the account its credential
-/// belongs to (`active`).
+/// belongs to (`owner`).
 ///
 /// WHY: `account_emails` takes it from the home marker, which every running
 /// Claude Code session rewrites and which named one account while the default
 /// slot held another. With no managed account live, the marker is all there is.
 fn default_card_follows_the_live_login(
     emails: &mut std::collections::BTreeMap<String, String>,
-    active: Option<&str>,
+    owner: Option<&str>,
 ) {
-    let Some(label) = active else {
+    let Some(label) = owner else {
         return;
     };
     match emails.get(&format!("anthropic@{label}")).cloned() {
@@ -692,11 +692,20 @@ impl AccountReading {
         let accounts = account_facts(config, true);
         let home = crate::anthropic::cli_account::home_claude_json().ok();
         let (mut account_emails, desktop_emails) = account_emails(config, home.as_deref());
-        let active = accounts
-            .iter()
-            .find(|fact| fact.vendor == "anthropic")
-            .and_then(|fact| fact.active.as_deref());
-        default_card_follows_the_live_login(&mut account_emails, active);
+        let claude = accounts.iter().find(|fact| fact.vendor == "anthropic");
+        let active = claude.and_then(|fact| fact.active.as_deref());
+        // An account that signed out in the terminals is in use nowhere, and still
+        // the only one that the default card signs in.
+        let in_default = active.map(str::to_owned).or_else(|| {
+            claude?;
+            let accounts = config.anthropic.all_accounts();
+            crate::anthropic::cli_account::account_in_use(
+                home.as_deref()?,
+                &accounts,
+                &crate::anthropic::cli_account::KeychainStore,
+            )
+        });
+        default_card_follows_the_live_login(&mut account_emails, in_default.as_deref());
         let owner = |label: &str| saved_login_owner(config, label, active);
         let other_sign_ins = other_sign_ins(config, owner);
         Self {

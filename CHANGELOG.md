@@ -32,6 +32,13 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 
 ### Corrigido
 
+- Trocar de conta do Claude Code não apaga mais uma sessão boa. Se a conta em uso
+  tinha saído no terminal, a troca gravava o que restou desse login por cima da
+  sessão guardada na pasta da conta. Agora essa sessão fica, aparece no cartão e
+  pode ser ativada. A troca também deixa de ser recusada quando ninguém está
+  conectado nos terminais.
+- Ao devolver uma sessão que estava na pasta de outra conta, a troca move só a
+  sessão. Os logins de servidores MCP ficam na pasta em que foram feitos.
 - A faixa central some em até dois décimos de segundo quando o ícone do AI Usage
   muda de lugar na barra. Em geral volta em menos de meio segundo, com uma leitura
   feita depois que ele parou. Antes ela esperava a leitura seguinte no lugar

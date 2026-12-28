@@ -37,8 +37,11 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
   sessão guardada na pasta da conta. Agora essa sessão fica, aparece no cartão e
   pode ser ativada. A troca também deixa de ser recusada quando ninguém está
   conectado nos terminais.
-- Ao devolver uma sessão que estava na pasta de outra conta, a troca move só a
-  sessão. Os logins de servidores MCP ficam na pasta em que foram feitos.
+- Trocar de conta do Claude Code não desconecta mais os servidores MCP dos
+  terminais nem troca os segredos de plugins. Só o login muda de lugar, inclusive
+  ao devolver uma sessão que estava na pasta de outra conta. Um servidor conectado
+  antes desta versão, enquanto outra conta estava em uso, pode pedir um novo login,
+  uma vez.
 - A faixa central some em até dois décimos de segundo quando o ícone do AI Usage
   muda de lugar na barra. Em geral volta em menos de meio segundo, com uma leitura
   feita depois que ele parou. Antes ela esperava a leitura seguinte no lugar

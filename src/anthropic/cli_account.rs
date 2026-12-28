@@ -17,7 +17,8 @@
 //! failure [`crate::anthropic::creds`] documents. The switch therefore moves
 //! the credential: it captures the outgoing default credential back into its
 //! named slot first, installs the target in the default slot, and removes the
-//! target's named copy. In addition,
+//! target's named copy. What a slot keeps for its directory, such as the
+//! sign-ins of MCP servers, stays in it. In addition,
 //! [`crate::config::AnthropicConfig::account_target_with`] routes reads for
 //! whichever label is *currently* active to the default slot, so only one copy
 //! is ever live.
@@ -44,6 +45,20 @@ use crate::error::{AccountFailure, AppError, Result};
 /// The `claude` CLI's per-config-dir state file. Holds a plaintext
 /// `oauthAccount` identity marker (uuid, email, org) — never a token.
 const CLAUDE_JSON: &str = ".claude.json";
+
+/// What a credential document keeps for the configuration directory: the
+/// sign-ins of MCP servers and the secrets of plugins. Everything else in it,
+/// like the trusted device token, was issued to the account and goes with it.
+///
+/// WHY: a field missing here costs a new sign-in to a server. In a list of what
+/// is the account's, a missing one would end up in another account.
+const OF_THE_DIRECTORY: [&str; 5] = [
+    "mcpOAuth",
+    "mcpOAuthClientConfig",
+    "mcpXaaIdp",
+    "mcpXaaIdpConfig",
+    "pluginSecrets",
+];
 
 /// How long a switch or an adoption waits for the credential lock, queue
 /// included.
@@ -532,8 +547,7 @@ pub fn switch_cli_account(
         Some(&oauth_account),
     )?;
 
-    // What is beside a login that ended goes with its account. The target's, or
-    // nobody's, it stays in the default slot.
+    // A login of the target that ended is replaced, not saved.
     let outgoing_account = outgoing_account.filter(|account| account.label != label);
     let original_outgoing_named = match outgoing_account {
         Some(account) => store.read_named(&account.config_dir()).map_err(storage)?,
@@ -565,24 +579,26 @@ pub fn switch_cli_account(
         .for_account(AccountFailure::StorageUnavailable));
     }
 
-    let mut own = original_outgoing_named.clone();
-    // The copy of the target's login that the repair above could not delete.
-    if own.as_deref().and_then(session_of) == session_of(&target_blob) {
-        own = own.as_deref().map(without_session).transpose()?.flatten();
-    }
     let saved = match (outgoing_account, original_default.as_deref()) {
-        (Some(account), Some(live)) => Some((account, joined(own.as_deref(), live)?)),
+        (Some(account), Some(live)) => {
+            let own = original_outgoing_named.as_deref();
+            // Its own login is the good one after it signed out in the terminals,
+            // unless it is the copy of the target's that the repair could not delete.
+            let own_stays = signed_out
+                && own.is_some_and(|own| {
+                    !has_ended(own) && session_of(own) != session_of(&target_blob)
+                });
+            let saved = (!own_stays).then(|| with_login_of(live, own));
+            saved.transpose()?.map(|saved| (account, saved))
+        }
         _ => None,
     };
-    let installed = match original_default.as_deref() {
-        Some(live) if signed_out && saved.is_none() => joined(Some(&target_blob), live)?,
-        _ => target_blob.clone(),
-    };
+    let installed = with_login_of(&target_blob, original_default.as_deref())?;
 
     let credentials = RollbackState {
         target,
         target_blob: &target_blob,
-        outgoing: outgoing_account,
+        outgoing: saved.as_ref().map(|(account, _)| *account),
         original_outgoing_named: original_outgoing_named.as_deref(),
         original_default: original_default.as_deref(),
         marker: None,
@@ -623,7 +639,7 @@ pub fn switch_cli_account(
         }),
         ..credentials
     };
-    if let Err(error) = store.delete_named(&target.config_dir()) {
+    if let Err(error) = remove_session(store, &target.config_dir(), &target_blob) {
         return Err(with_rollback(error, rollback_switch(store, &rollback)));
     }
 
@@ -957,22 +973,33 @@ pub fn store_sign_in(
 /// account is back in it. None while a login is there, unless nobody can use it
 /// or it is an old one of the account `id`, which has its login elsewhere.
 fn back_home(session: &str, there: Option<&str>, id: Option<&str>) -> Option<String> {
-    let mut document: Map<String, Value> = match there {
-        Some(there) => serde_json::from_str(there).ok()?,
-        None => Map::new(),
-    };
-    let there = there.filter(|there| !has_ended(there));
-    if there.is_some_and(|there| id.is_none() || blob_account_uuid(there).as_deref() != id) {
+    let login = there.filter(|there| !has_ended(there));
+    if login.is_some_and(|login| id.is_none() || blob_account_uuid(login).as_deref() != id) {
         return None;
     }
-    document.remove("claudeAiOauth");
-    let mut from: Map<String, Value> = serde_json::from_str(session).ok()?;
-    let login = from.remove("claudeAiOauth")?;
-    if from.is_empty() && document.is_empty() {
-        return Some(session.to_owned());
+    with_login_of(session, there).ok()
+}
+
+/// The document of a slot that holds `there`, with the login of `from`, and all
+/// that was issued to its account, in place of the one there.
+fn with_login_of(from: &str, there: Option<&str>) -> Result<String> {
+    let mut document: Map<String, Value> = serde_json::from_str(from)?;
+    let stays = there.map_or_else(Map::new, of_the_directory);
+    let whole = document.len();
+    document.retain(|key, _| !OF_THE_DIRECTORY.contains(&key.as_str()));
+    if document.len() == whole && stays.is_empty() {
+        return Ok(from.to_owned());
     }
-    document.insert("claudeAiOauth".into(), login);
-    serde_json::to_string(&document).ok()
+    document.extend(stays);
+    Ok(serde_json::to_string(&document)?)
+}
+
+/// What `blob` keeps for its directory. Nothing can be told of one that is not a
+/// credential document.
+fn of_the_directory(blob: &str) -> Map<String, Value> {
+    let mut document: Map<String, Value> = serde_json::from_str(blob).unwrap_or_default();
+    document.retain(|key, _| OF_THE_DIRECTORY.contains(&key.as_str()));
+    document
 }
 
 fn session_of(blob: &str) -> Option<Value> {
@@ -980,44 +1007,11 @@ fn session_of(blob: &str) -> Option<Value> {
     document.remove("claudeAiOauth")
 }
 
-/// What `blob` keeps beside its session, if anything.
-fn without_session(blob: &str) -> Result<Option<String>> {
-    let mut rest: Map<String, Value> = serde_json::from_str(blob)?;
-    rest.remove("claudeAiOauth");
-    let rest = (!rest.is_empty()).then(|| serde_json::to_string(&rest));
-    Ok(rest.transpose()?)
-}
-
-/// Take the session out of the slot of `dir`, which holds `blob`.
+/// Take the login out of the slot of `dir`, which holds `blob`.
 fn remove_session(store: &dyn CredentialStore, dir: &Path, blob: &str) -> Result<()> {
-    restore_named(store, dir, without_session(blob)?.as_deref())
-}
-
-/// The document of a slot, out of its `own` one and the `live` one of the
-/// default slot: the login of `live`, or the own one once that ended, and what
-/// both keep beside theirs, such as the sign-ins of MCP servers.
-fn joined(own: Option<&str>, live: &str) -> Result<String> {
-    let Some(own) = own else {
-        return Ok(live.to_owned());
-    };
-    let own_stays = has_ended(live) && !has_ended(own);
-    let kept = if own_stays { own } else { live };
-    let Ok(mut document) = serde_json::from_str::<Map<String, Value>>(own) else {
-        return Ok(kept.to_owned());
-    };
-    let mut newer: Map<String, Value> = serde_json::from_str(live)?;
-    let other = if own_stays { &mut newer } else { &mut document };
-    other.remove("claudeAiOauth");
-    if other.is_empty() {
-        return Ok(kept.to_owned());
-    }
-    for (key, value) in newer {
-        match (document.entry(key).or_insert(Value::Null), value) {
-            (Value::Object(older), Value::Object(newer)) => older.extend(newer),
-            (older, newer) => *older = newer,
-        }
-    }
-    Ok(serde_json::to_string(&document)?)
+    let stays = of_the_directory(blob);
+    let stays = (!stays.is_empty()).then(|| serde_json::to_string(&stays));
+    restore_named(store, dir, stays.transpose()?.as_deref())
 }
 
 /// Whether `blob` can sign nobody in: signing out can leave a login with
@@ -1045,14 +1039,15 @@ fn signed_in_as(blob: &str) -> Option<String> {
 }
 
 /// The document of a new `login` of the account `id`, with what the one `held`
-/// until now keeps beside its session, such as the sign-ins of MCP servers.
+/// until now keeps for the directory, and for that same account.
 fn new_document(login: &str, id: &str, held: Option<&str>) -> Result<String> {
-    let mut document: Map<String, Value> = serde_json::from_str(login)?;
+    let mut document: Map<String, Value> = serde_json::from_str(&with_login_of(login, held)?)?;
     document["claudeAiOauth"]["accountUuid"] = id.into();
-    let held: Map<String, Value> = held
-        .and_then(|held| serde_json::from_str(held).ok())
-        .unwrap_or_default();
-    document.extend(held.into_iter().filter(|(key, _)| key != "claudeAiOauth"));
+    if let Some(held) = held.filter(|held| blob_account_uuid(held).as_deref() == Some(id)) {
+        for (key, value) in serde_json::from_str::<Map<String, Value>>(held)? {
+            document.entry(key).or_insert(value);
+        }
+    }
     Ok(serde_json::to_string(&document)?)
 }
 
@@ -1077,6 +1072,7 @@ fn only_login_of_another<'a>(
 struct RollbackState<'a> {
     target: &'a AnthropicAccount,
     target_blob: &'a str,
+    /// The account whose slot the switch writes the outgoing login to.
     outgoing: Option<&'a AnthropicAccount>,
     original_outgoing_named: Option<&'a str>,
     original_default: Option<&'a str>,
@@ -1095,15 +1091,29 @@ struct MarkerWrite<'a> {
 
 fn rollback_switch(store: &dyn CredentialStore, state: &RollbackState<'_>) -> Result<()> {
     let mut failures = Vec::new();
-    if let Err(error) = restore_default(store, state.original_default) {
+    // A slot that refuses to be restored can be one that this switch never
+    // changed, even if a sign-in of an MCP server has just been renewed in it.
+    let session = |blob: Option<&str>| blob.and_then(session_of);
+    if let Err(error) = restore_default(store, state.original_default)
+        && !store
+            .read_default()
+            .is_ok_and(|now| session(now.as_deref()) == session(state.original_default))
+    {
         failures.push(format!("default credential: {error}"));
     }
+    let default_is_back = failures.is_empty();
     // Recreate it unconditionally: a failed Keychain delete can still have
     // removed the item before returning its error.
-    if let Err(error) = store.write_named(&state.target.config_dir(), state.target_blob) {
+    let target = state.target.config_dir();
+    if let Err(error) = store.write_named(&target, state.target_blob)
+        && store.read_named(&target).ok().flatten().as_deref() != Some(state.target_blob)
+    {
         failures.push(format!("target credential: {error}"));
     }
-    if let Some(account) = state.outgoing
+    // The outgoing login leaves the slot it was saved to only once it is back in
+    // the default one.
+    if default_is_back
+        && let Some(account) = state.outgoing
         && let Err(error) =
             restore_named(store, &account.config_dir(), state.original_outgoing_named)
     {
@@ -1265,6 +1275,8 @@ pub(crate) mod tests {
         fail_read_named: RefCell<Option<PathBuf>>,
         /// Writing to this slot reports an error and changes nothing.
         refuse_write_named: RefCell<Option<PathBuf>>,
+        /// How many writes the default slot takes before it refuses the rest.
+        default_writes_left: RefCell<Option<u32>>,
     }
 
     impl CredentialStore for FakeStore {
@@ -1272,6 +1284,11 @@ pub(crate) mod tests {
             Ok(self.default.borrow().clone())
         }
         fn write_default(&self, blob: &str) -> Result<()> {
+            if let Some(left) = self.default_writes_left.borrow_mut().as_mut() {
+                *left = left
+                    .checked_sub(1)
+                    .ok_or_else(|| AppError::Other("injected write refusal".into()))?;
+            }
             *self.default.borrow_mut() = Some(blob.to_string());
             Ok(())
         }
@@ -1708,6 +1725,234 @@ pub(crate) mod tests {
         servers.map_or_else(Vec::new, |servers| servers.keys().cloned().collect())
     }
 
+    /// `login` with what Claude Code keeps beside it: `place` in every field of
+    /// the directory, and `account` in those of the account, known or not.
+    fn full(login: &str, place: &str, account: &str) -> Value {
+        let mut document: Value = serde_json::from_str(login).unwrap();
+        for field in [
+            "mcpOAuth",
+            "mcpOAuthClientConfig",
+            "mcpXaaIdp",
+            "mcpXaaIdpConfig",
+            "pluginSecrets",
+        ] {
+            document[field] = serde_json::json!({ "same": place, place: 1 });
+        }
+        for field in ["trustedDeviceToken", "somethingNew"] {
+            document[field] = account.into();
+        }
+        document
+    }
+
+    fn json(blob: Option<String>) -> Value {
+        serde_json::from_str(&blob.unwrap()).unwrap()
+    }
+
+    /// What `full` leaves in a slot once its login is gone.
+    fn emptied(mut document: Value) -> Value {
+        let fields = document.as_object_mut().unwrap();
+        for field in ["claudeAiOauth", "trustedDeviceToken", "somethingNew"] {
+            fields.remove(field);
+        }
+        document
+    }
+
+    #[test]
+    fn a_switch_moves_what_is_of_the_account_and_leaves_what_is_of_the_directory() {
+        let f = fixture();
+        let [work, personal] = [0, 1].map(|at| f.accounts[at].config_dir());
+        let in_work = full(WORK_SAVED, "work", "work");
+        let in_personal = full(PERSONAL_STALE, "personal", "stale");
+        let live = full(PERSONAL_LIVE, "terminals", "personal");
+        f.store.write_named(&work, &in_work.to_string()).unwrap();
+        f.store
+            .write_named(&personal, &in_personal.to_string())
+            .unwrap();
+        *f.store.default.borrow_mut() = Some(live.to_string());
+
+        // A switch that fails late leaves the three as they were, and says so.
+        *f.store.refuse_write_named.borrow_mut() = Some(work.clone());
+        let failed = switch(&f, "work").unwrap_err();
+        assert!(matches!(failed, AppError::Other(_)), "{failed:?}");
+        assert_eq!(json(f.store.read_default().unwrap()), live);
+        assert_eq!(json(f.store.read_named(&work).unwrap()), in_work);
+        assert_eq!(json(f.store.read_named(&personal).unwrap()), in_personal);
+        *f.store.refuse_write_named.borrow_mut() = None;
+
+        switch(&f, "work").unwrap();
+        let expected = full(WORK_SAVED, "terminals", "work");
+        assert_eq!(json(f.store.read_default().unwrap()), expected);
+        let left = json(f.store.read_named(&work).unwrap());
+        assert_eq!(left, emptied(in_work.clone()));
+        let saved = json(f.store.read_named(&personal).unwrap());
+        assert_eq!(saved, full(PERSONAL_LIVE, "personal", "personal"));
+
+        // And back: nothing was lost on the way.
+        switch(&f, "personal").unwrap();
+        assert_eq!(json(f.store.read_default().unwrap()), live);
+        assert_eq!(json(f.store.read_named(&work).unwrap()), in_work);
+        let left = json(f.store.read_named(&personal).unwrap());
+        assert_eq!(left, emptied(in_personal));
+    }
+
+    #[test]
+    fn an_empty_default_slot_gets_only_what_is_of_the_account() {
+        let f = fixture();
+        let work = f.accounts[0].config_dir();
+        let saved = full(WORK_SAVED, "work", "work");
+        f.store.write_named(&work, &saved.to_string()).unwrap();
+        *f.store.default.borrow_mut() = None;
+        switch(&f, "work").unwrap();
+        let mut expected = saved.clone();
+        for field in OF_THE_DIRECTORY {
+            expected.as_object_mut().unwrap().remove(field);
+        }
+        assert_eq!(json(f.store.read_default().unwrap()), expected);
+        assert_eq!(json(f.store.read_named(&work).unwrap()), emptied(saved));
+    }
+
+    #[test]
+    fn what_a_signed_out_account_left_goes_to_a_slot_without_a_login() {
+        let f = fixture();
+        let personal = f.accounts[1].config_dir();
+        let own = emptied(full("{}", "personal", "personal"));
+        f.store.write_named(&personal, &own.to_string()).unwrap();
+        let left = full(&ended("uuid-personal"), "terminals", "personal");
+        *f.store.default.borrow_mut() = Some(left.to_string());
+        switch(&f, "work").unwrap();
+        let saved = json(f.store.read_named(&personal).unwrap());
+        let expected = full(&ended("uuid-personal"), "personal", "personal");
+        assert_eq!(saved, expected);
+    }
+
+    #[test]
+    fn a_switch_that_cannot_be_undone_keeps_the_outgoing_login() {
+        let f = fixture();
+        let [work, personal] = [0, 1].map(|at| f.accounts[at].config_dir());
+        *f.store.fail_delete_named.borrow_mut() = Some(work);
+        *f.store.default_writes_left.borrow_mut() = Some(1);
+        let failed = switch(&f, "work").unwrap_err();
+        assert_eq!(failure(&failed), Some(AccountFailure::RecoveryRequired));
+        assert_eq!(f.store.read_default().unwrap().unwrap(), WORK_SAVED);
+        let saved = f.store.read_named(&personal).unwrap();
+        assert_eq!(saved.as_deref(), Some(PERSONAL_LIVE), "its only copy");
+    }
+
+    #[test]
+    fn a_default_slot_that_takes_nothing_leaves_its_login_in_one_place() {
+        let f = fixture();
+        let [work, personal] = [0, 1].map(|at| f.accounts[at].config_dir());
+        *f.store.default_writes_left.borrow_mut() = Some(0);
+        let failed = switch(&f, "work").unwrap_err();
+        assert!(matches!(failed, AppError::Other(_)), "{failed:?}");
+        assert_eq!(f.store.read_default().unwrap().unwrap(), PERSONAL_LIVE);
+        assert_eq!(f.store.read_named(&work).unwrap().unwrap(), WORK_SAVED);
+        let own = f.store.read_named(&personal).unwrap();
+        assert_eq!(own.as_deref(), Some(PERSONAL_STALE));
+
+        // Claude Code can renew the sign-in of a server there meanwhile.
+        let renewed = beside(PERSONAL_LIVE, &["renewed"]);
+        *f.store.default.borrow_mut() = Some(renewed.clone());
+        f.store.write_named(&personal, PERSONAL_LIVE).unwrap();
+        let state = RollbackState {
+            target: &f.accounts[0],
+            target_blob: WORK_SAVED,
+            outgoing: Some(&f.accounts[1]),
+            original_outgoing_named: Some(PERSONAL_STALE),
+            original_default: Some(PERSONAL_LIVE),
+            marker: None,
+        };
+        rollback_switch(&f.store, &state).unwrap();
+        assert_eq!(f.store.read_default().unwrap(), Some(renewed));
+        let own = f.store.read_named(&personal).unwrap();
+        assert_eq!(own.as_deref(), Some(PERSONAL_STALE));
+    }
+
+    #[test]
+    fn undoing_a_switch_leaves_a_slot_it_did_not_write() {
+        let f = fixture();
+        let [work, personal] = [0, 1].map(|at| f.accounts[at].config_dir());
+        let good = blob("uuid-personal", "good");
+        f.store.write_named(&personal, &good).unwrap();
+        *f.store.default.borrow_mut() = Some(ended("uuid-personal"));
+        *f.store.fail_delete_named.borrow_mut() = Some(work);
+        *f.store.refuse_write_named.borrow_mut() = Some(personal.clone());
+        let failed = switch(&f, "work").unwrap_err();
+        assert!(matches!(failed, AppError::Other(_)), "{failed:?}");
+        assert_eq!(f.store.read_named(&personal).unwrap(), Some(good));
+    }
+
+    #[test]
+    fn a_login_nobody_saves_leaves_only_what_is_of_the_directory() {
+        let stranger = blob("uuid-stranger", "stranger-live");
+        for (left, force) in [(stranger, true), (ended("uuid-stranger"), false)] {
+            let f = fixture();
+            let live = full(&left, "terminals", "stranger");
+            *f.store.default.borrow_mut() = Some(live.to_string());
+            let opts = CliSwitchOpts {
+                force,
+                ..CliSwitchOpts::default()
+            };
+            switch_cli_account(&f.home, &f.accounts, "work", opts, &f.store).unwrap();
+            let mut expected = emptied(live);
+            let login: Value = serde_json::from_str(WORK_SAVED).unwrap();
+            expected["claudeAiOauth"] = login["claudeAiOauth"].clone();
+            assert_eq!(json(f.store.read_default().unwrap()), expected);
+        }
+    }
+
+    #[test]
+    fn a_new_login_takes_nothing_of_another_account() {
+        let f = fixture();
+        let work = f.accounts[0].config_dir();
+        for (held, account) in [
+            (blob("uuid-work", "old"), Value::from("held")),
+            (blob("uuid-stranger", "old"), Value::Null),
+        ] {
+            let held = full(&held, "work", "held");
+            f.store.write_named(&work, &held.to_string()).unwrap();
+            signs_in(&f, Some("work"), "uuid-work").unwrap();
+            let kept = json(f.store.read_named(&work).unwrap());
+            assert_eq!(kept["claudeAiOauth"]["accessToken"], "new");
+            assert_eq!(kept["mcpOAuth"], held["mcpOAuth"]);
+            assert_eq!(kept["pluginSecrets"], held["pluginSecrets"]);
+            assert_eq!(kept["trustedDeviceToken"], account);
+            assert_eq!(kept["somethingNew"], account);
+        }
+        // What came with the new login is newer than what was there, and the
+        // directory it was made in is not this one.
+        let login = blob("uuid-work", "new");
+        let new = full(&login, "sign-in", "new");
+        let held = full(&blob("uuid-work", "old"), "work", "held").to_string();
+        let document = |held| new_document(&new.to_string(), "uuid-work", held).unwrap();
+        assert_eq!(
+            json(Some(document(Some(&held)))),
+            full(&login, "work", "new")
+        );
+        let mut alone = new.clone();
+        for field in OF_THE_DIRECTORY {
+            alone.as_object_mut().unwrap().remove(field);
+        }
+        assert_eq!(json(Some(document(None))), alone);
+    }
+
+    #[test]
+    fn a_session_goes_home_with_what_is_of_its_account() {
+        let mut f = fixture();
+        let login = stray_work_login(&mut f);
+        let stray = full(&login, "personal", "work");
+        let [work, personal] = [0, 1].map(|at| f.accounts[at].config_dir());
+        f.store.write_named(&personal, &stray.to_string()).unwrap();
+        let there = full(&ended("uuid-work"), "work", "old");
+        f.store.write_named(&work, &there.to_string()).unwrap();
+
+        switch(&f, "spare").unwrap();
+        let home = json(f.store.read_named(&work).unwrap());
+        assert_eq!(home, full(&login, "work", "work"));
+        let left = json(f.store.read_named(&personal).unwrap());
+        assert_eq!(left, emptied(stray));
+    }
+
     #[test]
     fn a_login_that_ended_is_not_saved_over_a_good_one() {
         let f = fixture();
@@ -1721,22 +1966,22 @@ pub(crate) mod tests {
         *f.store.fail_delete_named.borrow_mut() = Some(work.clone());
         switch(&f, "work").unwrap_err();
         assert_eq!(f.store.read_default().unwrap(), Some(left));
-        assert_eq!(f.store.read_named(&personal).unwrap(), Some(good));
+        assert_eq!(f.store.read_named(&personal).unwrap().unwrap(), good);
         *f.store.fail_delete_named.borrow_mut() = None;
 
         let switched = switch(&f, "work").unwrap();
         assert_eq!(switched, CliSwitchOutcome::Switched { outgoing: None });
-        assert_eq!(f.store.read_default().unwrap().unwrap(), WORK_SAVED);
-        let kept = f.store.read_named(&personal).unwrap().unwrap();
-        assert_eq!(mcp_servers(&kept), ["live", "own"]);
-        assert_eq!(secret(Some(kept)), "good");
+        let live = f.store.read_default().unwrap().unwrap();
+        assert_eq!(mcp_servers(&live), ["live"]);
+        assert_eq!(secret(Some(live)), "work-saved");
+        assert_eq!(f.store.read_named(&personal).unwrap(), Some(good));
     }
 
     #[test]
     fn an_account_that_signed_out_in_the_terminals_can_go_back_to_them() {
         let f = fixture();
         let personal = f.accounts[1].config_dir();
-        let good = beside(&blob("uuid-personal", "good"), &["own"]);
+        let good = blob("uuid-personal", "good");
         f.store.write_named(&personal, &good).unwrap();
         let left = beside(&ended("uuid-personal"), &["live"]);
         *f.store.default.borrow_mut() = Some(left.clone());
@@ -1744,15 +1989,18 @@ pub(crate) mod tests {
         *f.store.fail_delete_named.borrow_mut() = Some(personal.clone());
         switch(&f, "personal").unwrap_err();
         assert_eq!(f.store.read_default().unwrap(), Some(left));
-        assert_eq!(f.store.read_named(&personal).unwrap(), Some(good));
+        assert_eq!(f.store.read_named(&personal).unwrap().unwrap(), good);
         *f.store.fail_delete_named.borrow_mut() = None;
 
+        let good = beside(&good, &["own"]);
+        f.store.write_named(&personal, &good).unwrap();
         let switched = switch(&f, "personal").unwrap();
         assert_eq!(switched, CliSwitchOutcome::Switched { outgoing: None });
         let live = f.store.read_default().unwrap().unwrap();
-        assert_eq!(mcp_servers(&live), ["live", "own"]);
+        assert_eq!(mcp_servers(&live), ["live"]);
         assert_eq!(secret(Some(live)), "good");
-        assert_eq!(f.store.read_named(&personal).unwrap(), None);
+        let own = f.store.read_named(&personal).unwrap();
+        assert_eq!(own, Some(beside("{}", &["own"])));
     }
 
     #[test]
@@ -1827,10 +2075,10 @@ pub(crate) mod tests {
 
         switch(&f, "work").unwrap();
         let live = f.store.read_default().unwrap().unwrap();
-        assert!(mcp_servers(&live).is_empty(), "{live}");
+        assert_eq!(mcp_servers(&live), ["live"]);
         assert_eq!(secret(Some(live)), "work-login");
         let saved = f.store.read_named(&personal).unwrap().unwrap();
-        assert_eq!(mcp_servers(&saved), ["left", "live"]);
+        assert_eq!(mcp_servers(&saved), ["left"]);
         assert_eq!(secret(Some(saved)), "personal-live");
     }
 

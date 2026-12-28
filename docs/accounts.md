@@ -116,6 +116,7 @@ rótulo o token pertence é o identificador gravado nele.
 | Situação | O que acontece |
 | --- | --- |
 | A sessão em uso pertence a outra conta cadastrada | A troca guarda essa sessão na conta dona dela, nunca na que o arquivo apontava |
+| Outra conta passa a ser a dos terminais | Só o login muda de lugar, com o que é da conta, como a autorização de controle remoto. Os servidores MCP conectados e os segredos de plugins ficam onde estão: os dos terminais nos terminais, os da pasta de cada conta na pasta dela |
 | Uma sessão salva está na pasta de outra conta | Na próxima troca, ou no próximo login daquela pasta, ela volta para a conta dona, desde que essa conta esteja sem sessão. Também volta quando o lugar da dona guarda uma sessão antiga da conta em uso ou da que acabou de entrar. Os logins de servidores MCP ficam na pasta em que estavam |
 | A conta em uso saiu no terminal, e a sessão que ficou não serve mais | A troca não grava essa sessão por cima de uma boa. Se a conta tiver outra sessão, na própria pasta, o cartão lê essa, a estrela some e ativar a conta leva a sessão para os terminais |
 | A sessão salva de uma conta pertence a outra e não tem para onde ir | O cartão informa que a sessão é de outra conta, com o e-mail dela quando a pasta o tem, e não mostra consumo; a troca para essa conta é recusada |

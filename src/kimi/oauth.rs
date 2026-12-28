@@ -11,7 +11,7 @@
 //! `kiro`, which keeps rotations in ai-usagebar's cache and never touches
 //! kiro-cli's database): auth.kimi.com rotates the refresh token on *every*
 //! grant. A private sidecar copy would therefore leave the CLI holding a
-//! superseded refresh token after each widget tick, and the next `kimi` run
+//! superseded refresh token after each refresh, and the next `kimi` run
 //! would find its session dead — ai-usagebar would be logging the user out of
 //! their own CLI every five minutes. One store, written under the CLI's own
 //! lock protocol (`lock.rs`), is the only shape that keeps both clients alive.

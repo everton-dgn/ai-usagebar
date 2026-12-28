@@ -21,7 +21,7 @@ use super::types::{CustomMetric, CustomSnapshot, CustomText};
 
 /// Longest string kept from a response. Plan names and text values are a
 /// few dozen characters; anything longer is a body that was pointed at by
-/// mistake, and a Waybar tooltip is the wrong place to find that out.
+/// mistake, and the panel is the wrong place to find that out.
 pub const MAX_STRING_CHARS: usize = 200;
 
 /// Epoch values at or above this are milliseconds. 1e11 seconds is the year

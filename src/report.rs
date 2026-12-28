@@ -65,8 +65,7 @@ enum ReportSection {
         /// `"percent"` or `"value"`. A consumer that honours it draws the named
         /// one and leaves the other in the detail line, rather than inferring a
         /// balance row from its label. Always present, so no consumer has to
-        /// guess; not every consumer reads it — Waybar and GNOME take their bar
-        /// text from per-vendor formats instead.
+        /// guess.
         headline: String,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         model_scoped: bool,
@@ -578,8 +577,8 @@ mod tests {
         assert_eq!(tab_display_name(&openrouter), "OpenRouter · work");
     }
 
-    /// The Omarchy bar can be set to draw the provider tag and nothing else,
-    /// so every entry — a failed one included — has to carry a code, and every
+    /// The menu bar falls back to this code when an entry has no other name, so
+    /// every entry — a failed one included — has to carry one, and every
     /// account of one vendor has to carry that vendor's code rather than a
     /// per-account one.
     #[test]

@@ -9,7 +9,6 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use std::os::unix::fs::OpenOptionsExt;
 
@@ -138,53 +137,19 @@ impl CredentialDocument {
     }
 }
 
-/// Current-owner lookup, which keeps the UID source separate from store logic.
-pub trait OwnerIdProvider: Send + Sync {
-    fn current_uid(&self) -> io::Result<u32>;
-}
-
-#[derive(Debug, Default)]
-pub struct ProcessOwner;
-
-impl OwnerIdProvider for ProcessOwner {
-    fn current_uid(&self) -> io::Result<u32> {
-        {
-            // Unlike `/proc/self`, this is available on every supported Unix,
-            // including macOS, without introducing an unsafe FFI call here.
-            Ok(rustix::process::geteuid().as_raw())
-        }
-    }
+fn current_uid() -> u32 {
+    rustix::process::geteuid().as_raw()
 }
 
 /// A file-backed credential store with an injectable path.
+#[derive(Debug, Clone)]
 pub struct CredentialStore {
     path: PathBuf,
-    owner: Arc<dyn OwnerIdProvider>,
-}
-
-impl fmt::Debug for CredentialStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CredentialStore")
-            .field("path", &self.path)
-            .finish()
-    }
-}
-
-impl Clone for CredentialStore {
-    fn clone(&self) -> Self {
-        Self {
-            path: self.path.clone(),
-            owner: Arc::clone(&self.owner),
-        }
-    }
 }
 
 impl CredentialStore {
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            owner: Arc::new(ProcessOwner),
-        }
+        Self { path: path.into() }
     }
 
     pub fn lock_path(&self) -> PathBuf {
@@ -197,11 +162,11 @@ impl CredentialStore {
     }
 
     pub fn acquire_lock(&self) -> Result<CredentialLock> {
-        ensure_private_parent(self.parent(), &self.owner)?;
+        ensure_private_parent(self.parent())?;
         let path = self.lock_path();
         reject_symlink(&path)?;
         let file = open_private_lock_file(&path).map_err(|source| io_at(&path, source))?;
-        validate_file_metadata(&path, &file, &self.owner)?;
+        validate_file_metadata(&path, &file)?;
         file.lock_exclusive()
             .map_err(|source| CredentialError::Lock {
                 path: path.clone(),
@@ -251,7 +216,7 @@ impl CredentialStore {
                 reason: "credential path is not a regular file",
             });
         }
-        validate_metadata(&self.path, &metadata, &self.owner)?;
+        validate_metadata(&self.path, &metadata)?;
         let bytes = fs::read(&self.path).map_err(|source| io_at(&self.path, source))?;
         let document: CredentialDocument =
             serde_json::from_slice(&bytes).map_err(|_| CredentialError::Decode)?;
@@ -260,10 +225,10 @@ impl CredentialStore {
     }
 
     fn write_unlocked(&self, document: &CredentialDocument) -> Result<()> {
-        ensure_private_parent(self.parent(), &self.owner)?;
+        ensure_private_parent(self.parent())?;
         reject_symlink(&self.path)?;
         if let Ok(metadata) = fs::symlink_metadata(&self.path) {
-            validate_metadata(&self.path, &metadata, &self.owner)?;
+            validate_metadata(&self.path, &metadata)?;
         }
 
         let mut temporary = Builder::new()
@@ -294,7 +259,7 @@ impl CredentialStore {
 
         let metadata =
             fs::symlink_metadata(&self.path).map_err(|source| io_at(&self.path, source))?;
-        validate_metadata(&self.path, &metadata, &self.owner)
+        validate_metadata(&self.path, &metadata)
     }
 
     fn parent(&self) -> &Path {
@@ -335,7 +300,7 @@ pub fn default_credentials_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".config/ai-usagebar/credentials.json"))
 }
 
-fn ensure_private_parent(path: &Path, owner: &Arc<dyn OwnerIdProvider>) -> Result<()> {
+fn ensure_private_parent(path: &Path) -> Result<()> {
     let created = !path.exists();
     if created {
         fs::create_dir_all(path).map_err(|source| io_at(path, source))?;
@@ -347,7 +312,7 @@ fn ensure_private_parent(path: &Path, owner: &Arc<dyn OwnerIdProvider>) -> Resul
             reason: "credential parent is not a directory",
         });
     }
-    validate_owner(path, &metadata, owner)?;
+    validate_owner(path, &metadata)?;
     {
         let mode = file_mode(&metadata);
         if created {
@@ -380,11 +345,7 @@ fn open_private_lock_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn validate_metadata(
-    path: &Path,
-    metadata: &fs::Metadata,
-    owner: &Arc<dyn OwnerIdProvider>,
-) -> Result<()> {
+fn validate_metadata(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     if metadata.file_type().is_symlink() {
         return Err(CredentialError::Unsafe {
             path: path.to_path_buf(),
@@ -397,7 +358,7 @@ fn validate_metadata(
             reason: "credential path is not a regular file",
         });
     }
-    validate_owner(path, metadata, owner)?;
+    validate_owner(path, metadata)?;
     {
         if file_mode(metadata) != CREDENTIALS_FILE_MODE {
             return Err(CredentialError::Unsafe {
@@ -409,24 +370,15 @@ fn validate_metadata(
     Ok(())
 }
 
-fn validate_file_metadata(
-    path: &Path,
-    file: &File,
-    owner: &Arc<dyn OwnerIdProvider>,
-) -> Result<()> {
+fn validate_file_metadata(path: &Path, file: &File) -> Result<()> {
     let metadata = file.metadata().map_err(|source| io_at(path, source))?;
-    validate_metadata(path, &metadata, owner)
+    validate_metadata(path, &metadata)
 }
 
-fn validate_owner(
-    path: &Path,
-    metadata: &fs::Metadata,
-    owner: &Arc<dyn OwnerIdProvider>,
-) -> Result<()> {
+fn validate_owner(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     {
         use std::os::unix::fs::MetadataExt;
-        let uid = owner.current_uid().map_err(|source| io_at(path, source))?;
-        if metadata.uid() != uid {
+        if metadata.uid() != current_uid() {
             return Err(CredentialError::Unsafe {
                 path: path.to_path_buf(),
                 reason: "credential path is not owned by the current user",
@@ -678,14 +630,11 @@ mod tests {
     }
 
     #[test]
-    fn process_owner_matches_files_created_by_the_effective_user() {
+    fn current_uid_matches_files_created_by_the_effective_user() {
         use std::os::unix::fs::MetadataExt;
 
         let file = tempfile::tempfile().unwrap();
-        assert_eq!(
-            ProcessOwner.current_uid().unwrap(),
-            file.metadata().unwrap().uid()
-        );
+        assert_eq!(current_uid(), file.metadata().unwrap().uid());
     }
 
     #[test]

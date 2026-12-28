@@ -8,9 +8,9 @@
 //! plus a 5h rolling rate-limit window. Forcing them into a shared shape would
 //! either drop information or paper over genuine differences.
 //!
-//! Renderers (widget tooltip, TUI tab) consume a `VendorSnapshot` directly,
-//! not a flattened shape — so each vendor controls its own presentation while
-//! sharing the pacing math, color thresholds, and Pango primitives.
+//! `core::sections` projects a `VendorSnapshot` directly, not a flattened shape,
+//! so each vendor keeps its own presentation while sharing the pacing math and
+//! the severity thresholds.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -345,8 +345,8 @@ impl KimiSnapshot {
     }
 }
 
-/// Discriminated union of vendor-specific snapshots. The widget and TUI match
-/// on this to pick a renderer.
+/// Discriminated union of vendor-specific snapshots. `core::sections` matches on
+/// this to pick a projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VendorSnapshot {
     Anthropic(AnthropicSnapshot),

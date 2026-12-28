@@ -11,8 +11,8 @@
 //! Anthropic documents that this endpoint **excludes Priority Tier costs**
 //! (<https://platform.claude.com/docs/en/manage-claude/usage-cost-api>), so for
 //! an organization on Priority Tier the total here is below its real spend. The
-//! tooltip, the TUI panel, and the README all say so — the number must never be
-//! presented as complete spend.
+//! panel and `config.example.toml` say so — the number must never be presented
+//! as complete spend.
 
 use serde::Deserialize;
 

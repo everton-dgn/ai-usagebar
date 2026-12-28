@@ -82,9 +82,6 @@ pub struct Writeback {
 }
 
 /// Resolve a saved Desktop account label to a fetchable target + its cache.
-/// Shared by the TUI and the widget so both surface the same accounts. macOS
-/// only — the Desktop token store and its Keychain key exist nowhere else, and
-/// such accounts are never enumerated off-Mac.
 pub fn account_target(
     config: &crate::config::Config,
     label: &str,

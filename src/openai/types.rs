@@ -449,8 +449,8 @@ impl WindowKind {
 }
 
 fn to_window(w: &Window, default_dur: chrono::Duration) -> UsageWindow {
-    // `Duration::seconds` panics past ~1e16, and the widget must always exit 0
-    // — so an absurd counter degrades to the caller's default, never a crash.
+    // `Duration::seconds` panics past ~1e16, so an absurd counter degrades to
+    // the caller's default instead.
     let dur = match chrono::Duration::try_seconds(w.limit_window_seconds) {
         Some(d) if w.limit_window_seconds > 0 => d,
         _ => default_dur,
@@ -763,7 +763,7 @@ mod tests {
 
     #[test]
     fn drifted_counter_fails_whole_usage_response() {
-        // The error has to reach `parse_payload` so the widget shows `⚠`
+        // The whole response has to be refused, so the app shows the error
         // rather than caching and rendering a 0% bar.
         let body = r#"{"plan_type":"plus","rate_limit":{
             "primary_window":{"used_percent":"n/a","limit_window_seconds":18000}
@@ -824,8 +824,7 @@ mod tests {
     #[test]
     fn oversized_window_seconds_degrades_instead_of_panicking() {
         // i64::MAX is a faithful integer, so it clears the deserializer — but
-        // `chrono::Duration::seconds` panics on it, and a panicking widget
-        // exits non-zero and gets hidden by Waybar.
+        // `chrono::Duration::seconds` panics on it.
         let body = r#"{"rate_limit":{"primary_window":{
             "used_percent":1,"limit_window_seconds":9223372036854775807,
             "reset_after_seconds":9223372036854775807
@@ -971,8 +970,8 @@ mod tests {
     /// Live shape observed 2026-09-05: OpenAI returns explicit `null` for
     /// empty collections instead of omitting them. `#[serde(default)]` alone
     /// covers a missing field but still rejects `null` with "invalid type:
-    /// null, expected a sequence" — which surfaced as `⚠ API schema drift`
-    /// in Waybar. Null must mean "none", not drift.
+    /// null, expected a sequence" — which surfaced as API schema drift. Null
+    /// must mean "none", not drift.
     /// The exact payload from the reports: every optional collection null at
     /// once, including the nested `rate_limit_reset_credits.credits`. Three
     /// people hit this within a day of 1.11.0, so the shape earns a test of

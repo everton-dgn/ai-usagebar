@@ -42,7 +42,7 @@ pub fn default_db_path() -> Result<PathBuf> {
 /// Read the raw `cursorAuth/accessToken` value from `path`. A missing file or
 /// missing row means "never signed in to Cursor" — reported as a credentials
 /// error (like a missing `~/.claude/.credentials.json`) rather than a network
-/// or schema failure, so the widget's `⚠` tooltip tells the user to sign in
+/// or schema failure, so the error card tells the user to sign in
 /// rather than implying the API is down.
 pub fn read_access_token(path: &Path) -> Result<String> {
     if !path.exists() {

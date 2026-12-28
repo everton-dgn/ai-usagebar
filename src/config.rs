@@ -99,7 +99,8 @@ pub struct TrayConfig {
     /// How often the tray re-reads every provider, in minutes: 1, 5 or 10.
     /// The footer's Refresh is always immediate. `None` → 5.
     pub refresh_minutes: Option<u64>,
-    /// macOS menu-bar presentation: `provider` (Omarchy-style) or `bars`.
+    /// Menu-bar presentation: `provider` (one item per visible entry) or `bars`
+    /// (only the chart).
     pub menu_bar_style: Option<String>,
     /// The last provider selected in the macOS menu bar. A missing entry falls
     /// back for display without erasing this choice during a transient gap.
@@ -3635,7 +3636,7 @@ enabled = false
         assert!(matches!(live, CredsTarget::Default(_)), "{live:?}");
 
         // The cache must not move, or a switch would silently orphan the tab's
-        // usage history and show "Loading…" until the next fetch.
+        // usage history until the next fetch.
         assert_eq!(idle_cache.dir(), live_cache.dir());
     }
 

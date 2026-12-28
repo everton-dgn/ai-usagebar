@@ -28,7 +28,7 @@ pub const STALE: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_millis(2_500);
 const POLL: Duration = Duration::from_millis(250);
 /// Long enough to outlast a peer's refresh round-trip, short enough that a
-/// widget tick never hangs on it.
+/// refresh never hangs on it.
 pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The directory `proper-lockfile` actually creates for `target`.

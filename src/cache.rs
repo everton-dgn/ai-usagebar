@@ -104,8 +104,7 @@ impl Cache {
         self.dir.join(".auth_rejected")
     }
 
-    /// Age of the payload (`None` if it doesn't exist). Used by the widget to
-    /// decide whether the 60s cache window applies.
+    /// Age of the payload (`None` if it doesn't exist).
     pub fn payload_age(&self) -> Option<Duration> {
         let meta = fs::metadata(self.payload_path()).ok()?;
         let mtime = meta.modified().ok()?;
@@ -290,7 +289,7 @@ impl Cache {
     /// failure in its [`crate::vendor::VendorOutcome`] can hand over this pair
     /// instead of deriving a second one from the raw body. The two must not be
     /// computed separately: persisting a redacted message while the in-memory
-    /// copy kept the original is how a `401` body reached the widget tooltip on
+    /// copy kept the original is how a `401` body reached the screen on
     /// the one run that had a warm cache to fall back on. Callers that only
     /// persist can keep ignoring the return.
     pub fn write_last_error(&self, code: u16, msg: &str) -> (u16, String) {
@@ -372,10 +371,10 @@ fn human_backoff(remaining: Duration) -> String {
 /// Async wrapper around [`acquire_lock`].
 ///
 /// The blocking version parks the calling thread in a sleep loop for up to
-/// `timeout`. On a current-thread runtime — which is what the TUI uses — that
-/// stalls *everything*: keyboard input, the refresh timer, and every other
-/// vendor's in-flight request. Running the wait on the blocking pool keeps the
-/// reactor free while a contended lock is waited on.
+/// `timeout`. On a current-thread runtime — which is what a refresh uses — that
+/// stalls every timer and every other vendor's in-flight request. Running the
+/// wait on the blocking pool keeps the reactor free while a contended lock is
+/// waited on.
 pub async fn acquire_lock_async(path: &Path, timeout: Duration) -> Result<LockGuard> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || acquire_lock(&path, timeout))
@@ -913,7 +912,7 @@ mod tests {
             sites.is_empty(),
             "a last_error pair must be the return of `write_last_error`, which \
              redacts 401/403 — building one from the raw body puts the response \
-             body in the widget tooltip. Found: {sites:#?}"
+             body on screen. Found: {sites:#?}"
         );
     }
 
@@ -944,7 +943,7 @@ mod tests {
         );
     }
 
-    /// The bug this closes: the pair handed to the widget was built from the
+    /// The bug this closes: the pair handed to the app was built from the
     /// raw body in parallel with the redacted one going to disk, so the run
     /// that hit the `401` showed the body and only the *next* run showed the
     /// neutral message. The returned pair carries the redaction.
@@ -1045,10 +1044,10 @@ mod tests {
     }
 
     /// The regression this guards: `acquire_lock` parks the thread in a sleep
-    /// loop, so on the TUI's current-thread runtime a contended lock froze
-    /// keyboard input, the refresh timer and every other vendor's fetch until
-    /// it timed out. `acquire_lock_async` moves the wait to the blocking pool,
-    /// so unrelated timers must keep firing while the lock is held elsewhere.
+    /// loop, so on a current-thread runtime a contended lock froze every timer
+    /// and every other vendor's fetch until it timed out. `acquire_lock_async`
+    /// moves the wait to the blocking pool, so unrelated timers must keep firing
+    /// while the lock is held elsewhere.
     #[tokio::test(flavor = "current_thread")]
     async fn async_lock_does_not_stall_the_runtime() {
         let (_td, cache) = fixture();

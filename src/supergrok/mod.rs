@@ -34,7 +34,7 @@ pub use fetch::{FetchOutcome, fetch_snapshot};
 mod guard_tests {
     /// Both outgoing calls here carry the login's long-lived key, so neither
     /// may take its host from the environment — an ambient variable in
-    /// whatever session Waybar inherited would choose where the key goes.
+    /// whatever session launched the app would choose where the key goes.
     ///
     /// One test over the whole module rather than a copy inside each file:
     /// `direct.rs` and `resets.rs` each grew their own, and a third endpoint

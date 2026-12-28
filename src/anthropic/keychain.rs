@@ -153,8 +153,7 @@ fn read_raw_service(service: &str) -> Result<Option<String>> {
 }
 
 /// Persist updated credentials JSON back to the *same* Keychain item, so the
-/// widget and Claude Code keep sharing a single source of truth (mirroring how
-/// they share one file on Linux).
+/// app and Claude Code keep sharing a single source of truth.
 ///
 /// Both write paths select by account exactly as the read does. Fail closed if
 /// `$USER` is unavailable: a write without `-a` could create a second item the

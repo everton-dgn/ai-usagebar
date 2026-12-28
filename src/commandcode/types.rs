@@ -3,7 +3,7 @@
 //! Two documents make up a Command Code snapshot. `/alpha/billing/credits`
 //! carries the credit ledger and the rolling spend windows; the subscription
 //! names the plan. Both are parsed defensively — Command Code publishes no
-//! schema for either, so an additive field must never break a running widget,
+//! schema for either, so an additive field must never break the reading,
 //! and a missing section degrades that section alone.
 
 use chrono::{DateTime, Utc};
@@ -53,7 +53,7 @@ impl Credits {
     }
 }
 
-/// Everything the widget shows for Command Code.
+/// Everything the app shows for Command Code.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Snapshot {
     /// Plan label, e.g. "GOAT". `None` until the subscription is read.

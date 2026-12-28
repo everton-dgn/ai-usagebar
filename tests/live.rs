@@ -449,7 +449,7 @@ async fn cursor_live() {
     .await
     .expect("cursor fetch should succeed against the real API");
 
-    // The fields the widget depends on: two pool percentages (>= 0; a pool can
+    // The fields the app depends on: two pool percentages (>= 0; a pool can
     // exceed 100 when over its included allowance, so only the low bound is
     // asserted) and a future billing-cycle reset.
     assert!(
@@ -505,7 +505,7 @@ async fn kiro_live() {
         .await
         .expect("kiro fetch should succeed against the real API");
 
-    // The fields the widget depends on: non-negative credit counters, a
+    // The fields the app depends on: non-negative credit counters, a
     // non-empty plan label, and (when reported) a future reset.
     assert!(
         out.snapshot.used >= 0.0 && out.snapshot.limit >= 0.0,

@@ -372,8 +372,9 @@ pub async fn run(input: RefreshInput, threshold: u8) {
     let Some(state_path) = default_state_path() else {
         return;
     };
-    // The lock wait and the bounded notifier spawn are blocking; the TUI runs
-    // a current-thread runtime, so neither belongs on the reactor thread.
+    // The lock wait and the bounded notifier spawn are blocking; the app
+    // refreshes on a current-thread runtime, so neither belongs on the reactor
+    // thread.
     let joined = tokio::task::spawn_blocking(move || {
         let mut sink = production_sink();
         run_at(

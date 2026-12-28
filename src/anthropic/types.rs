@@ -545,8 +545,8 @@ mod tests {
 
     #[test]
     fn benign_overshoot_saturates_to_hundred() {
-        // A hair over the cap is rounding noise, not drift — it must render as
-        // a full bar, not break the widget.
+        // A hair over the cap is rounding noise, not drift — it must saturate
+        // at 100% used, not fail the fetch.
         let raw = r#"{
             "five_hour": {"utilization": 100.4},
             "seven_day": {"utilization": 100.6}

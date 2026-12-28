@@ -501,7 +501,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stale_cache_carries_the_widget_through_an_outage() {
+    async fn a_stale_cache_carries_the_app_through_an_outage() {
         let mut server = mockito::Server::new_async().await;
         let whoami = server
             .mock("GET", WHOAMI_PATH)

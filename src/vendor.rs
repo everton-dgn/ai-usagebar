@@ -116,8 +116,9 @@ pub fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
 /// Read a response body with an upper bound.
 ///
 /// Every vendor buffered the whole body with `resp.bytes()` *before* anything
-/// validated it. The widget is re-executed by Waybar every 60s, so an endpoint
-/// answering with an unbounded stream had a free hand at the machine's memory.
+/// validated it. The app asks again on every refresh its cache does not cover,
+/// so an endpoint answering with an unbounded stream had a free hand at the
+/// machine's memory.
 /// `Content-Length` is checked first when present, then the body is read in
 /// chunks so a lying or absent length cannot get past the cap either.
 pub async fn read_body_capped(
@@ -209,8 +210,7 @@ impl VendorId {
     }
 
     /// Canonical human-readable name for shared reports and compact UI labels.
-    /// Platform frontends may add context (for example, "GLM (Z.AI)" in a
-    /// wide TUI tab), but should not carry their own full vendor-name table.
+    /// The frontend should not carry its own full vendor-name table.
     pub fn display_name(self) -> &'static str {
         match self {
             VendorId::Anthropic => "Claude",
@@ -240,9 +240,7 @@ impl VendorId {
         }
     }
 
-    /// Glyph for a compact bar chip. Same role as [`Self::short_name`]: the
-    /// Omarchy top bar (and any other frontend) takes it from `usage --json`
-    /// rather than keeping its own provider-icon table.
+    /// Glyph for a compact provider tag, carried by the report's `icon` field.
     pub const fn bar_icon(self) -> &'static str {
         match self {
             VendorId::Anthropic => "󰚩",

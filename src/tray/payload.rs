@@ -453,7 +453,7 @@ mod tests {
         assert!(entries[3].get("sign_in").is_none(), "{:?}", entries[3]);
     }
 
-    /// Every id `usage --json` can emit must resolve, or the popover shows a
+    /// Every built-in vendor's id must resolve, or the popover shows a
     /// generic line for a provider we do know how to sign in.
     #[test]
     fn every_vendor_slug_resolves_to_a_hint() {

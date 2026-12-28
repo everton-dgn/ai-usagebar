@@ -226,7 +226,8 @@ fn plan_from_value(value: &serde_json::Value) -> Option<String> {
 }
 
 /// Google's tier ids and display names both reach here (`google_ai_ultra`,
-/// `Google AI Pro`, `free-tier`); the widget shows one short word.
+/// `Google AI Pro`, `free-tier`); the known tiers shorten to one
+/// word.
 pub fn format_plan(raw: &str) -> String {
     let words: Vec<String> = raw
         .split(|c: char| c.is_whitespace() || c == '_' || c == '-')

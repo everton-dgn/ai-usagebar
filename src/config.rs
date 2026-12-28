@@ -748,8 +748,7 @@ pub struct OpenAiConfig {
     #[serde(default)]
     pub accounts: Vec<OpenAiAccount>,
     /// Whether the default (unnamed) Codex login gets its own tab. Defaults to
-    /// `true`. Set `false` once every login is a named account — typically
-    /// after `account add <label> --codex --adopt-current` — so the default
+    /// `true`. Set `false` once every login is a named account, so the default
     /// `~/.codex/auth.json` does not also appear as a second copy of whichever
     /// account is active. Ignored when there are no named accounts.
     pub show_default_account: bool,

@@ -53,7 +53,7 @@ const LOCK_FILE: &str = ".ai-usagebar-codex-credentials.lock";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The lock guarding the credential files in `auth_path`'s directory. Shared
-/// by the switch, the adoption and the token refresh.
+/// by the switch, the sign-in and the token refresh.
 pub fn lock_path(auth_path: &Path) -> PathBuf {
     parent_of(auth_path).join(LOCK_FILE)
 }
@@ -146,13 +146,6 @@ pub fn resolve_active_label(default_path: &Path, accounts: &[OpenAiAccount]) -> 
         return None;
     }
     Some(owner.label.clone())
-}
-
-/// Whether `account` has a login anywhere: its own file, or the default slot
-/// while it is the active account there. A marker alone is not a login.
-pub fn has_login(default_path: &Path, accounts: &[OpenAiAccount], account: &OpenAiAccount) -> bool {
-    account_id_in(&account.codex_auth_path).is_some()
-        || resolve_active_label(default_path, accounts).as_deref() == Some(account.label.as_str())
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -498,41 +491,6 @@ pub fn store_sign_in(
     crate::cache::atomic_write(&path, blob)
 }
 
-/// Register the login currently in the default slot as `account` without a
-/// new sign-in: only its marker is written, so the token stays in one place.
-pub fn adopt_current(
-    default_path: &Path,
-    accounts: &[OpenAiAccount],
-    account: &OpenAiAccount,
-) -> Result<()> {
-    let _locks = lock_dirs([default_path, account.codex_auth_path.as_path()].into_iter())?;
-    validate_layout(default_path, accounts)?;
-    let live = account_id_in(default_path).ok_or_else(|| {
-        AppError::Credentials(format!(
-            "no Codex login with an account id at {}; sign in to Codex first",
-            sanitize_untrusted_path(default_path)
-        ))
-    })?;
-    if let Some(owner) = accounts
-        .iter()
-        .find(|other| other.label != account.label && identity(other).as_deref() == Some(&live))
-    {
-        return Err(AppError::Credentials(format!(
-            "the current Codex login already belongs to account {:?}",
-            owner.label
-        )));
-    }
-    if account.codex_auth_path.exists() {
-        return Err(AppError::Credentials(format!(
-            "{:?} already has its own Codex login at {}; adopting would leave two copies of \
-             one account",
-            account.label,
-            sanitize_untrusted_path(&account.codex_auth_path)
-        )));
-    }
-    crate::cache::atomic_write(&marker_path(account), &marker_bytes(&live)?)
-}
-
 /// Lock every distinct credential directory among `paths`, in a fixed order
 /// so two callers never wait on each other. A missing directory is created
 /// owner-only first, since the lock file would otherwise create it with
@@ -679,7 +637,7 @@ mod tests {
 
     impl Fixture {
         /// `~/.codex/auth.json` holds `main`'s login; `work` has its own file;
-        /// `main` is registered but has no file, as after an adopt.
+        /// `main` is registered but has no file, like the account in use.
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let default = dir.path().join(".codex").join("auth.json");
@@ -699,8 +657,10 @@ mod tests {
             }
         }
 
-        fn adopt_main(&self) {
-            adopt_current(&self.default, &self.accounts, &self.accounts[0]).unwrap();
+        /// Record that the login in the default slot is `main`'s.
+        fn mark_main(&self) {
+            let marker = marker_path(&self.accounts[0]);
+            crate::cache::atomic_write(&marker, &marker_bytes("acct-main").unwrap()).unwrap();
         }
 
         fn switch(&self, label: &str) -> Result<SwitchOutcome> {
@@ -746,32 +706,21 @@ mod tests {
     }
 
     #[test]
-    fn adopting_marks_the_live_login_without_copying_it() {
+    fn a_marker_says_whose_the_default_login_is() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         assert_eq!(
             resolve_active_label(&fx.default, &fx.accounts).as_deref(),
             Some("main")
         );
-        assert!(!fx.accounts[0].codex_auth_path.exists());
-        assert!(has_login(&fx.default, &fx.accounts, &fx.accounts[0]));
     }
 
     #[test]
     fn a_marker_alone_is_not_a_login() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         std::fs::remove_file(&fx.default).unwrap();
-        assert!(!has_login(&fx.default, &fx.accounts, &fx.accounts[0]));
-        assert!(has_login(&fx.default, &fx.accounts, &fx.accounts[1]));
-    }
-
-    #[test]
-    fn adopting_refuses_a_login_another_account_owns() {
-        let fx = Fixture::new();
-        std::fs::write(&fx.default, auth("acct-work", "rt-other")).unwrap();
-        let error = adopt_current(&fx.default, &fx.accounts, &fx.accounts[0]).unwrap_err();
-        assert!(error.to_string().contains("\"work\""), "{error}");
+        assert_eq!(resolve_active_label(&fx.default, &fx.accounts), None);
     }
 
     #[test]
@@ -803,7 +752,7 @@ mod tests {
     #[test]
     fn switching_moves_both_logins_and_never_leaves_a_copy() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         let outcome = fx.switch("work").unwrap();
         assert_eq!(
             outcome,
@@ -821,13 +770,12 @@ mod tests {
             resolve_active_label(&fx.default, &fx.accounts).as_deref(),
             Some("work")
         );
-        assert!(has_login(&fx.default, &fx.accounts, &fx.accounts[1]));
     }
 
     #[test]
     fn switching_back_restores_the_original_layout() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         fx.switch("work").unwrap();
         fx.switch("main").unwrap();
         assert_eq!(Fixture::refresh_token_at(&fx.default), "rt-main");
@@ -841,7 +789,7 @@ mod tests {
     #[test]
     fn switching_to_the_active_account_changes_nothing() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         assert_eq!(fx.switch("main").unwrap(), SwitchOutcome::AlreadyActive);
         assert_eq!(Fixture::refresh_token_at(&fx.default), "rt-main");
     }
@@ -849,7 +797,7 @@ mod tests {
     #[test]
     fn an_active_account_with_its_own_copy_is_refused() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         std::fs::create_dir_all(fx.accounts[0].codex_auth_path.parent().unwrap()).unwrap();
         std::fs::write(
             &fx.accounts[0].codex_auth_path,
@@ -865,7 +813,7 @@ mod tests {
     #[test]
     fn a_dry_run_writes_nothing_at_all() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         let before = walk(fx.dir.path());
         let outcome = switch_account(
             &fx.default,
@@ -889,7 +837,7 @@ mod tests {
     #[test]
     fn switching_to_an_account_that_never_signed_in_changes_nothing() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         std::fs::remove_file(&fx.accounts[1].codex_auth_path).unwrap();
         let error = fx.switch("work").unwrap_err();
         assert!(error.to_string().contains("sign in to Codex"), "{error}");
@@ -933,7 +881,7 @@ mod tests {
     #[test]
     fn two_accounts_with_one_identity_are_refused() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         std::fs::write(
             &fx.accounts[1].codex_auth_path,
             auth("acct-main", "rt-other"),
@@ -950,7 +898,7 @@ mod tests {
     #[test]
     fn a_symlinked_credential_file_is_refused() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         let real = fx.dir.path().join("elsewhere.json");
         std::fs::rename(&fx.accounts[1].codex_auth_path, &real).unwrap();
         std::os::unix::fs::symlink(&real, &fx.accounts[1].codex_auth_path).unwrap();
@@ -963,7 +911,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         let mut journal = Journal::default();
         journal
             .write(&fx.accounts[0].codex_auth_path, b"saved")
@@ -1010,7 +958,7 @@ mod tests {
     fn a_new_sign_in_lands_where_the_account_is_read() {
         use std::os::unix::fs::PermissionsExt;
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         let config = config(&fx);
         store_sign_in(
             &config,
@@ -1042,7 +990,7 @@ mod tests {
     #[test]
     fn a_sign_in_of_another_account_changes_nothing() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         let config = config(&fx);
         let before = walk(fx.dir.path());
         for (label, blob) in [
@@ -1080,7 +1028,7 @@ mod tests {
     fn a_login_that_cannot_be_read_is_never_replaced() {
         use std::os::unix::fs::PermissionsExt;
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         let config = config(&fx);
         let work = fx.accounts[1].codex_auth_path.clone();
         for (label, file) in [
@@ -1104,7 +1052,7 @@ mod tests {
     #[test]
     fn an_account_whose_record_cannot_be_read_is_not_anybodys() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         let mut config = config(&fx);
         config.accounts.push(OpenAiAccount {
             label: "spare".into(),
@@ -1147,7 +1095,7 @@ mod tests {
     #[test]
     fn a_login_for_the_default_slot_follows_its_account_through_a_switch() {
         let fx = Fixture::new();
-        fx.adopt_main();
+        fx.mark_main();
         let config = config(&fx);
         let own = &fx.accounts[0].codex_auth_path;
         let store =

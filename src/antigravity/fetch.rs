@@ -330,12 +330,13 @@ async fn open_session(client: &reqwest::Client, bases: Option<&[Candidate]>) -> 
 /// `ANTIGRAVITY_LS_ADDRESS` (or a second product on another port) would mask
 /// the one message worth reading behind transport noise.
 ///
-/// Note that this also decides *visibility*: transport errors are transient and
-/// fall back silently to cache, while the `401` surfaces in the widget. That is
-/// why a TLS listener's echo is ranked below everything else rather than merely
-/// tie-breaking — see [`is_tls_echo`]. Being an `Http`, it is not transient, so
-/// letting it stand as "the last failure" turns a product that simply is not
-/// serving RPC into a visible error about a protocol the user never chose.
+/// Note that this also decides *visibility* once the cache window ends: transport
+/// errors are transient and fall back silently to a cached reading, if there is
+/// one, while the `401` surfaces in the app. That is why a TLS listener's echo is
+/// ranked below everything else rather than merely tie-breaking — see
+/// [`is_tls_echo`]. Being an `Http`, it is not transient, so letting it stand as
+/// "the last failure" turns a product that simply is not serving RPC into a
+/// visible error about a protocol the user never chose.
 fn select_probe_error(errors: Vec<AppError>) -> AppError {
     let mut actionable = None;
     let mut missing_csrf = None;
@@ -1877,7 +1878,7 @@ mod tests {
     }
 
     /// With nothing actionable, the last failure stands in for "nothing
-    /// answered" — and stays transient, so the widget falls back silently
+    /// answered" — and stays transient, so a cached reading is served silently
     /// instead of shouting about a product that simply is not running.
     #[test]
     fn without_an_auth_failure_the_last_error_stands() {

@@ -148,21 +148,6 @@ pub enum CredsTarget {
     Desktop(super::desktop_creds::DesktopCreds),
 }
 
-impl CredsTarget {
-    /// Filesystem path backing this target, for diagnostics. A [`Desktop`]
-    /// source has no single credential file (it decrypts a blob), so its
-    /// blob path stands in.
-    ///
-    /// [`Desktop`]: CredsTarget::Desktop
-    pub fn path(&self) -> &Path {
-        match self {
-            CredsTarget::Default(p) | CredsTarget::Explicit(p) => p,
-            CredsTarget::Named { path, .. } => path,
-            CredsTarget::Desktop(d) => d.blob_path(),
-        }
-    }
-}
-
 /// Where credentials were actually read from. Write-backs must follow this —
 /// refreshing tokens read from the Keychain into a stale file (or vice versa)
 /// would fork the credential state Claude Code depends on.

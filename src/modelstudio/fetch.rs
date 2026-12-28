@@ -52,19 +52,6 @@ impl Default for Endpoints {
 /// specialised to its snapshot.
 pub type FetchOutcome = crate::outcome::Outcome<ModelStudioSnapshot>;
 
-/// Production entry: resolve the CLI's session (region and site included),
-/// then fetch through the matching gateway.
-pub async fn fetch_snapshot(
-    client: &reqwest::Client,
-    cfg: &crate::config::ModelStudioConfig,
-    cache: &Cache,
-    cache_ttl: Duration,
-) -> Result<FetchOutcome> {
-    let creds = super::resolve_credentials(cfg)?;
-    let endpoints = Endpoints::for_gateway(creds.region, creds.site);
-    fetch_snapshot_with(client, &creds, cache, &endpoints, cache_ttl).await
-}
-
 /// Fetch with the credential and endpoints resolved by the caller.
 pub async fn fetch_snapshot_with(
     client: &reqwest::Client,

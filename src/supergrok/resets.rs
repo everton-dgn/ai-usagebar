@@ -299,7 +299,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![at(1_789_238_940), at(1_791_830_940)]
         );
-        assert_eq!(parsed.next_expiry(), Some(at(1_789_238_940)));
     }
 
     /// `token_id` spends the reset. It must not survive parsing, so that no
@@ -352,7 +351,7 @@ mod tests {
         extended.extend(fixed64);
         let parsed = parse_grpc_web(&data_frame(&delimited(10, &extended))).unwrap();
         assert_eq!(parsed.available, 1);
-        assert_eq!(parsed.next_expiry(), Some(at(1_789_238_940)));
+        assert_eq!(parsed.credits[0].expires_at, Some(at(1_789_238_940)));
     }
 
     #[tokio::test]
@@ -378,7 +377,7 @@ mod tests {
             .unwrap();
         mock.assert_async().await;
         assert_eq!(result.available, 1);
-        assert_eq!(result.next_expiry(), Some(at(1_789_238_940)));
+        assert_eq!(result.credits[0].expires_at, Some(at(1_789_238_940)));
     }
 
     #[tokio::test]

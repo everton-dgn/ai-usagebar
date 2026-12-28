@@ -19,71 +19,16 @@ pub const BARS_PIXEL_SIDE: u32 = BARS_POINT_SIDE * 2;
 #[cfg_attr(not(test), allow(dead_code))]
 pub const BARS_SCALES: [u32; 3] = [1, 2, 3];
 
-/// How the status item renders starred metrics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StripStyle {
-    Text,
-    Bars,
-}
-
-impl StripStyle {
-    pub fn parse(name: &str) -> Self {
-        if name.eq_ignore_ascii_case("text") {
-            Self::Text
-        } else {
-            Self::Bars
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Bars => "bars",
-        }
-    }
-}
-
 /// Stars the popover persists: provider id → metric keys, in star order.
 pub type Stars = BTreeMap<String, Vec<String>>;
 
 /// One resolved starred metric, ready to draw.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StripMetric {
-    pub provider_id: String,
-    pub provider_name: String,
     pub key: String,
-    pub label: String,
-    pub value: String,
     /// 0..=1 fill for bounded metrics (used fraction).
     pub fraction: f64,
     pub bounded: bool,
-}
-
-/// Resolved strip contents. `groups` drives Text; `bars` drives Bars.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StripContent {
-    pub groups: Vec<(String, String, Vec<StripMetric>)>,
-    pub bars: Vec<StripMetric>,
-}
-
-impl StripContent {
-    pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
-    }
-
-    /// One-line Text fallback when we cannot paint stacked type (a host
-    /// that only has `set_title`).
-    pub fn title_line(&self) -> String {
-        let mut parts = Vec::new();
-        for (_, name, metrics) in &self.groups {
-            let values: Vec<&str> = metrics.iter().map(|m| m.value.as_str()).collect();
-            if values.is_empty() {
-                continue;
-            }
-            parts.push(format!("{name} {}", values.join(" ")));
-        }
-        parts.join("   ")
-    }
 }
 
 /// Fill geometry for one bar of the compact glyph. A 1:1 port of OpenUsage
@@ -139,86 +84,13 @@ pub fn bar_fill(track_w: f64, fraction: f64) -> BarFill {
     }
 }
 
-/// Parse `{style, stars, order}` from the popover's `strip` IPC.
-/// Icon style is locked to Bars; `style` is ignored if present.
-pub fn parse_strip_ipc(value: &Value) -> (StripStyle, Stars, Vec<String>) {
-    let style = StripStyle::Bars;
-    let mut stars = Stars::new();
-    if let Some(map) = value.get("stars").and_then(Value::as_object) {
-        for (id, keys) in map {
-            let id = id.trim();
-            if id.is_empty() {
-                continue;
-            }
-            let mut list = Vec::new();
-            if let Some(arr) = keys.as_array() {
-                for key in arr {
-                    let Some(key) = key.as_str() else { continue };
-                    let key = key.trim();
-                    if key.is_empty() || list.iter().any(|k| k == key) {
-                        continue;
-                    }
-                    list.push(key.to_string());
-                    if list.len() == MAX_STARS_PER_PROVIDER {
-                        break;
-                    }
-                }
-            }
-            if !list.is_empty() {
-                stars.insert(id.to_string(), list);
-            }
-        }
-    }
-    let mut order = Vec::new();
-    if let Some(arr) = value.get("order").and_then(Value::as_array) {
-        for id in arr {
-            let Some(id) = id.as_str() else { continue };
-            let id = id.trim();
-            if id.is_empty() || order.iter().any(|existing| existing == id) {
-                continue;
-            }
-            order.push(id.to_string());
-        }
-    }
-    (style, stars, order)
-}
-
-/// Custom card titles from the popover's `strip` IPC, keyed by entry id. The
-/// popover already cleans them; empty ids and names are dropped here too.
-pub fn parse_strip_names(value: &Value) -> BTreeMap<String, String> {
-    let mut names = BTreeMap::new();
-    if let Some(map) = value.get("names").and_then(Value::as_object) {
-        for (id, name) in map {
-            let (id, Some(name)) = (id.trim(), name.as_str().map(str::trim)) else {
-                continue;
-            };
-            if !id.is_empty() && !name.is_empty() {
-                names.insert(id.to_string(), name.to_string());
-            }
-        }
-    }
-    names
-}
-
-/// The popover's bar-color thresholds from the `strip` IPC, as (yellow, red)
-/// percentages used; `None` when absent or out of order.
-pub fn parse_strip_thresholds(value: &Value) -> Option<(f64, f64)> {
-    let thresholds = value.get("thresholds")?;
-    let yellow = thresholds.get("yellow")?.as_f64()?;
-    let red = thresholds.get("red")?.as_f64()?;
-    ((1.0..=100.0).contains(&yellow) && yellow < red && red <= 100.0).then_some((yellow, red))
-}
-
 /// Resolve starred metrics from a host payload. `order` is the popover's
 /// visible card order; empty means payload order. Missing stars fall back to
 /// the first two bounded metrics of each ready entry so the glyph has
 /// something to draw before the WebView sends its layout.
-pub fn content_from_payload(payload: &Value, stars: &Stars, order: &[String]) -> StripContent {
+pub fn bars_from_payload(payload: &Value, stars: &Stars, order: &[String]) -> Vec<StripMetric> {
     let Some(entries) = payload.get("entries").and_then(Value::as_array) else {
-        return StripContent {
-            groups: Vec::new(),
-            bars: Vec::new(),
-        };
+        return Vec::new();
     };
     let mut by_id = std::collections::HashMap::new();
     let mut payload_ids = Vec::new();
@@ -241,7 +113,7 @@ pub fn content_from_payload(payload: &Value, stars: &Stars, order: &[String]) ->
             walk.push(id);
         }
     }
-    let mut groups = Vec::new();
+    let mut starred = Vec::new();
     for id in walk {
         let Some(entry) = by_id.get(&id) else {
             continue;
@@ -249,13 +121,7 @@ pub fn content_from_payload(payload: &Value, stars: &Stars, order: &[String]) ->
         if entry.get("status").and_then(Value::as_str) == Some("error") {
             continue;
         }
-        let name = entry
-            .get("display_name")
-            .or_else(|| entry.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or(id.as_str())
-            .to_string();
-        let metrics = metrics_for_entry(entry, &id, &name);
+        let metrics = metrics_for_entry(entry, &id);
         let wanted = if stars.is_empty() {
             metrics
                 .iter()
@@ -266,30 +132,20 @@ pub fn content_from_payload(payload: &Value, stars: &Stars, order: &[String]) ->
         } else {
             stars.get(&id).cloned().unwrap_or_default()
         };
-        if wanted.is_empty() {
-            continue;
-        }
-        let mut picked = Vec::new();
         for key in wanted {
             if let Some(metric) = metrics.iter().find(|m| m.key == key) {
-                picked.push(metric.clone());
+                starred.push(metric.clone());
             }
         }
-        if picked.is_empty() {
-            continue;
-        }
-        groups.push((id, name, picked));
     }
-    let bars: Vec<StripMetric> = groups
-        .iter()
-        .flat_map(|(_, _, metrics)| metrics.iter().cloned())
+    starred
+        .into_iter()
         .filter(|m| m.bounded)
         .take(MAX_BARS)
-        .collect();
-    StripContent { groups, bars }
+        .collect()
 }
 
-fn metrics_for_entry(entry: &Value, id: &str, name: &str) -> Vec<StripMetric> {
+fn metrics_for_entry(entry: &Value, id: &str) -> Vec<StripMetric> {
     let Some(sections) = entry.get("sections").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -320,11 +176,6 @@ fn metrics_for_entry(entry: &Value, id: &str, name: &str) -> Vec<StripMetric> {
             .get("percent")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        let value = section
-            .get("value")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{}%", percent.round() as i64));
         let mut key = format!("metric:{label}");
         let count = seen.entry(key.clone()).or_insert(0);
         *count += 1;
@@ -332,11 +183,7 @@ fn metrics_for_entry(entry: &Value, id: &str, name: &str) -> Vec<StripMetric> {
             key = format!("{key} #{count}");
         }
         rows.push(StripMetric {
-            provider_id: id.to_string(),
-            provider_name: name.to_string(),
             key,
-            label,
-            value,
             fraction: (percent / 100.0).clamp(0.0, 1.0),
             bounded: true,
         });
@@ -602,14 +449,11 @@ mod tests {
 
     #[test]
     fn empty_stars_fall_back_to_first_two_bounded_metrics() {
-        let content = content_from_payload(&sample_payload(), &Stars::new(), &[]);
-        assert_eq!(content.groups.len(), 2);
-        assert_eq!(content.groups[0].2.len(), 2);
-        assert_eq!(content.groups[0].2[0].key, "metric:Weekly");
-        assert_eq!(content.groups[0].2[1].key, "metric:Session");
-        assert_eq!(content.groups[1].2[0].key, "metric:Codex weekly");
-        assert_eq!(content.bars.len(), 3);
-        assert!(!content.title_line().is_empty());
+        let bars = bars_from_payload(&sample_payload(), &Stars::new(), &[]);
+        assert_eq!(bars.len(), 3);
+        assert_eq!(bars[0].key, "metric:Weekly");
+        assert_eq!(bars[1].key, "metric:Session");
+        assert_eq!(bars[2].key, "metric:Codex weekly");
     }
 
     #[test]
@@ -617,11 +461,10 @@ mod tests {
         let mut stars = Stars::new();
         stars.insert("anthropic".into(), vec!["metric:Session".into()]);
         stars.insert("cursor".into(), vec!["metric:Cursor Models".into()]);
-        let content = content_from_payload(&sample_payload(), &stars, &[]);
-        assert_eq!(content.groups.len(), 1);
-        assert_eq!(content.groups[0].2[0].key, "metric:Session");
-        assert_eq!(content.groups[0].2[0].fraction, 0.41);
-        assert_eq!(content.bars.len(), 1);
+        let bars = bars_from_payload(&sample_payload(), &stars, &[]);
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].key, "metric:Session");
+        assert_eq!(bars[0].fraction, 0.41);
     }
 
     #[test]
@@ -639,47 +482,9 @@ mod tests {
                 ]
             }]
         });
-        let content = content_from_payload(&payload, &Stars::new(), &[]);
-        assert_eq!(content.groups[0].2[0].key, "metric:Gemini (Session)");
-        assert_eq!(content.groups[0].2[1].key, "metric:Gemini (Weekly)");
-    }
-
-    #[test]
-    fn parse_strip_ipc_caps_stars_at_two_per_provider() {
-        let value = json!({
-            "style": "text",
-            "stars": {
-                "anthropic": ["metric:Weekly", "metric:Session", "metric:Extra"],
-                "": ["x"],
-                "openai": ["metric:Codex weekly"]
-            }
-        });
-        let (style, stars, order) = parse_strip_ipc(&value);
-        assert_eq!(style, StripStyle::Bars);
-        assert_eq!(stars["anthropic"].len(), 2);
-        assert_eq!(stars["openai"], vec!["metric:Codex weekly".to_string()]);
-        assert!(!stars.contains_key(""));
-        assert!(order.is_empty());
-    }
-
-    #[test]
-    fn parse_strip_thresholds_takes_only_ordered_percentages() {
-        let value = json!({"thresholds": {"yellow": 60, "red": 80}});
-        assert_eq!(parse_strip_thresholds(&value), Some((60.0, 80.0)));
-        assert_eq!(
-            parse_strip_thresholds(&json!({"thresholds": {"yellow": 90, "red": 80}})),
-            None
-        );
-        assert_eq!(parse_strip_thresholds(&json!({})), None);
-    }
-
-    #[test]
-    fn parse_strip_names_keeps_named_entries_only() {
-        let value = json!({"names": {"openai": " Work ", "": "x", "zai": "", "kimi": 3}});
-        let names = parse_strip_names(&value);
-        assert_eq!(names.len(), 1);
-        assert_eq!(names["openai"], "Work");
-        assert!(parse_strip_names(&json!({})).is_empty());
+        let bars = bars_from_payload(&payload, &Stars::new(), &[]);
+        assert_eq!(bars[0].key, "metric:Gemini (Session)");
+        assert_eq!(bars[1].key, "metric:Gemini (Weekly)");
     }
 
     #[test]
@@ -687,15 +492,14 @@ mod tests {
         let mut stars = Stars::new();
         stars.insert("anthropic".into(), vec!["metric:Weekly".into()]);
         stars.insert("openai".into(), vec!["metric:Codex weekly".into()]);
-        let content = content_from_payload(
+        let bars = bars_from_payload(
             &sample_payload(),
             &stars,
             &["openai".into(), "anthropic".into()],
         );
-        assert_eq!(content.groups[0].0, "openai");
-        assert_eq!(content.groups[1].0, "anthropic");
-        assert_eq!(content.bars[0].provider_id, "openai");
-        assert_eq!(content.bars[1].provider_id, "anthropic");
+        assert_eq!(bars.len(), 2);
+        assert_eq!(bars[0].key, "metric:Codex weekly");
+        assert_eq!(bars[1].key, "metric:Weekly");
     }
 
     #[test]

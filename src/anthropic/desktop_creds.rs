@@ -82,9 +82,6 @@ pub struct Writeback {
 }
 
 /// Resolve a saved Desktop account label to a fetchable target + its cache.
-/// Shared by the TUI and the widget so both surface the same accounts. macOS
-/// only — the Desktop token store and its Keychain key exist nowhere else, and
-/// such accounts are never enumerated off-Mac.
 pub fn account_target(
     config: &crate::config::Config,
     label: &str,
@@ -167,13 +164,6 @@ impl DesktopCreds {
 
     pub fn coordination_lock(&self) -> Option<&std::path::Path> {
         self.coordination_lock.as_deref()
-    }
-
-    /// The file this source decrypts from, for diagnostics only.
-    pub fn blob_path(&self) -> &std::path::Path {
-        match &self.source {
-            BlobSource::ConfigJson(p) | BlobSource::ProfileDir(p) => p,
-        }
     }
 
     /// Lift the inference token into [`OauthCreds`], plus a [`Writeback`] handle

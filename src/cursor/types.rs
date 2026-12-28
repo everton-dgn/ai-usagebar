@@ -335,7 +335,6 @@ mod tests {
             snap.reset_at,
             Some(Utc.with_ymd_and_hms(2026, 8, 4, 0, 35, 51).unwrap())
         );
-        assert_eq!(snap.worst_pct(), 100);
     }
 
     #[test]
@@ -349,7 +348,6 @@ mod tests {
             snap.auto_pct, 143,
             "an over-quota pool must not clamp to 100"
         );
-        assert_eq!(snap.worst_pct(), 143);
     }
 
     #[test]
@@ -360,7 +358,7 @@ mod tests {
         }"#;
         let snap = to_snapshot(serde_json::from_str(raw).unwrap()).unwrap();
         assert!(snap.unlimited);
-        assert_eq!(snap.worst_pct(), 0);
+        assert_eq!((snap.auto_pct, snap.api_pct), (0, 0));
         assert_eq!(snap.plan, "Enterprise");
     }
 
@@ -454,7 +452,6 @@ mod tests {
             snap.on_demand_enabled,
             "onDemand lives under teamUsage for a team account, not individualUsage"
         );
-        assert_eq!(snap.worst_pct(), 42);
     }
 
     #[test]

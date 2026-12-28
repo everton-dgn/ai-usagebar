@@ -195,6 +195,8 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 ### Removido
 
 - Binários públicos de CLI/TUI e ações que abriam o terminal.
+- Código interno que só esses binários e o widget usavam. O uso do aplicativo não
+  muda.
 - Interfaces e empacotamentos de outros sistemas.
 - Publicação automática, integração com gerenciadores de pacotes e atualização
   baseada nos artefatos do projeto de origem.

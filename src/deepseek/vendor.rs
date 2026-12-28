@@ -11,7 +11,7 @@ pub fn severity(snap: &DeepseekSnapshot) -> PaceSeverity {
     if !snap.is_available {
         return PaceSeverity::Critical;
     }
-    crate::pango::balance_severity(snap.balance, &snap.currency)
+    crate::severity::balance_severity(snap.balance, &snap.currency)
 }
 
 impl From<FetchOutcome> for VendorOutcome {

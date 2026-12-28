@@ -9,7 +9,7 @@ use super::fetch::FetchOutcome;
 
 /// Prepaid credit: running low = warmer, empty/negative = critical.
 pub fn severity(snap: &GrokSnapshot) -> PaceSeverity {
-    crate::pango::balance_severity(snap.balance, "USD")
+    crate::severity::balance_severity(snap.balance, "USD")
 }
 
 impl From<FetchOutcome> for VendorOutcome {

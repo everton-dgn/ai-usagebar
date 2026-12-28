@@ -1,11 +1,10 @@
-//! Wrap `usage --json` for the popover and derive the tray icon severity.
+//! Wrap the usage report for the popover.
 //!
 //! Pure JSON in, JSON out — no window handle, no `$HOME`, no clock. The host supplies
 //! `now_ms` so tests pin the countdown.
 
 use serde_json::{Value, json};
 
-use super::icon::Severity;
 use crate::display::sanitize_untrusted_field;
 use crate::identity::AccountEmail;
 
@@ -419,48 +418,6 @@ pub fn host_payload(value: &Value) -> String {
     value.to_string()
 }
 
-/// Worst severity across every metric, treating fetch/host errors as critical.
-pub fn worst_severity(payload: &Value) -> Severity {
-    if payload
-        .get("host_error")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-    {
-        return Severity::Critical;
-    }
-    let mut worst = Severity::Low;
-    let Some(entries) = payload.get("entries").and_then(Value::as_array) else {
-        return worst;
-    };
-    for entry in entries {
-        if entry.get("status").and_then(Value::as_str) == Some("error")
-            || entry
-                .get("error")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-        {
-            return Severity::Critical;
-        }
-        let Some(sections) = entry.get("sections").and_then(Value::as_array) else {
-            continue;
-        };
-        for section in sections {
-            if section.get("type").and_then(Value::as_str) != Some("metric") {
-                continue;
-            }
-            if let Some(sev) = section
-                .get("severity")
-                .and_then(Value::as_str)
-                .and_then(Severity::from_report_str)
-                && sev.rank() > worst.rank()
-            {
-                worst = sev;
-            }
-        }
-    }
-    worst
-}
-
 #[cfg(test)]
 mod tests {
 
@@ -496,7 +453,7 @@ mod tests {
         assert!(entries[3].get("sign_in").is_none(), "{:?}", entries[3]);
     }
 
-    /// Every id `usage --json` can emit must resolve, or the popover shows a
+    /// Every built-in vendor's id must resolve, or the popover shows a
     /// generic line for a provider we do know how to sign in.
     #[test]
     fn every_vendor_slug_resolves_to_a_hint() {
@@ -588,6 +545,7 @@ mod tests {
         assert!(payload["host_error"].is_null());
         assert_eq!(payload["primary"], "anthropic");
         assert_eq!(payload["entries"][0]["short_name"], "cld");
+        assert_eq!(payload["entries"][1]["sections"][0]["severity"], "critical");
     }
 
     #[test]
@@ -615,7 +573,6 @@ mod tests {
         );
         assert_eq!(payload["host_error"], "no vendors enabled");
         assert_eq!(payload["entries"].as_array().unwrap().len(), 0);
-        assert_eq!(worst_severity(&payload), Severity::Critical);
     }
 
     #[test]
@@ -627,36 +584,12 @@ mod tests {
                 .unwrap()
                 .contains("valid JSON")
         );
-        assert_eq!(worst_severity(&payload), Severity::Critical);
-    }
-
-    #[test]
-    fn worst_severity_is_the_hottest_metric_not_the_primary() {
-        let payload = wrap_report(&sample_report(), &facts("1.10.0", false), 0, None);
-        assert_eq!(worst_severity(&payload), Severity::Critical);
-    }
-
-    #[test]
-    fn entry_error_is_critical_and_lands_in_the_tooltip() {
-        let report = json!({
-            "primary": "openai",
-            "entries": [{
-                "id": "openai",
-                "short_name": "gpt",
-                "status": "error",
-                "error": "not signed in",
-                "sections": []
-            }]
-        })
-        .to_string();
-        let payload = wrap_report(&report, &facts("1.10.0", false), 0, None);
-        assert_eq!(worst_severity(&payload), Severity::Critical);
     }
 
     #[test]
     fn empty_report_uses_a_generic_tooltip() {
         let payload = wrap_report("{}", &facts("1.0.0", false), 0, None);
-        assert_eq!(worst_severity(&payload), Severity::Low);
+        assert!(payload["host_error"].is_null());
         assert_eq!(POLL_INTERVAL.as_secs(), 300);
     }
 

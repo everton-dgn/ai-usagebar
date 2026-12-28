@@ -74,8 +74,8 @@ impl Envelope {
             ));
         };
         // A body whose token buckets we cannot name is drift, not usage: let it
-        // through and the widget would render one window's figure under the
-        // other's label, and cache it as if it were vouched for.
+        // through and a reading with no windows would be cached as if it were
+        // vouched for.
         let (session, weekly) = classify_token_buckets(&data.limits).map_err(|why| {
             crate::error::AppError::Schema(format!("zai: unrecognised limits layout: {why}"))
         })?;

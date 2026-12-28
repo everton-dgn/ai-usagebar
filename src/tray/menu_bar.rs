@@ -1,4 +1,4 @@
-//! Omarchy-style provider summary for the macOS status item.
+//! Provider summary for the macOS status item.
 //!
 //! The report owns provider names and metric values. This module only chooses
 //! the visible entry and quota window, so the native host can repaint without

@@ -41,16 +41,9 @@ mod status_items;
 #[doc(hidden)]
 #[cfg(target_os = "macos")]
 pub use account_worker::run_if_requested as run_account_worker;
-pub use browse::http_url;
-pub use icon::{Severity, tray_icon_rgba};
-pub use payload::{POLL_INTERVAL, host_payload, worst_severity, wrap_report};
 #[doc(hidden)]
 #[cfg(target_os = "macos")]
 pub use sign_in::open_page_if_requested as open_sign_in_page;
-pub use strip::{
-    BARS_PIXEL_SIDE, StripContent, StripStyle, bars_rgba, content_from_payload, parse_strip_ipc,
-    parse_strip_names, parse_strip_thresholds,
-};
 
 /// Process entry for `ai-usagebar-tray`.
 pub fn run() -> i32 {

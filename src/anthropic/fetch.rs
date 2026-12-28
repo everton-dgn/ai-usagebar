@@ -47,7 +47,7 @@ pub type FetchOutcome = crate::outcome::Outcome<AnthropicSnapshot>;
 
 /// High-level entry point. Reads creds, refreshes if needed, fetches usage,
 /// writes back the cache, and returns the snapshot — falling back to cache on
-/// failure. All under a flock so multi-monitor Waybar instances coexist.
+/// failure. All under a flock, so concurrent fetches coexist.
 pub async fn fetch_snapshot(
     client: &reqwest::Client,
     creds_target: &creds::CredsTarget,
@@ -1581,9 +1581,9 @@ mod tests {
 
     #[tokio::test]
     async fn usage_401_without_cache_keeps_oauth_plan_on_the_error() {
-        // Frontends that read `usage --json` drop the plan when the tab is
-        // an Error with no snapshot. The OAuth blob still knows Max/Pro, so a
-        // 401 must carry that label rather than a plan-less error card.
+        // An error with no snapshot has no plan to show. The OAuth blob still
+        // knows Max/Pro, so a 401 must carry that label rather than leave a
+        // plan-less error card.
         let mut server = mockito::Server::new_async().await;
         server
             .mock("GET", "/api/oauth/usage")

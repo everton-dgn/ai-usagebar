@@ -20,7 +20,6 @@ use crate::usage::KimiSnapshot;
 use super::oauth::{self, Region};
 use super::types::{UsagesResponse, UserInfoResponse, humanize_membership_level};
 
-pub const BASE_URL: &str = "https://api.kimi.com";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -514,7 +513,7 @@ async fn fetch_live(
 ) -> Result<LiveFetch> {
     let url = &endpoints.usages;
     // Concurrent, not sequential: the profile is a second request against
-    // the same deployment, and a widget tick should cost one round-trip's
+    // the same deployment, and a refresh should cost one round-trip's
     // latency, not two.
     let (usages, profile) = tokio::join!(
         tokio::time::timeout(

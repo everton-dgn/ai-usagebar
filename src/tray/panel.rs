@@ -32,18 +32,8 @@ pub const MENU_BAR_MIN_HEIGHT: f64 = 24.0;
 pub const FALLBACK_WORK_AREA_HEIGHT: f64 = 800.0;
 /// Absorb the mouse-up that opened the popover so it cannot hit the footer.
 pub const CLICK_LOCK_MS: u64 = 400;
-/// Opaque WebView background (WebView2 ignores translucency; WKWebView matches).
-pub const LIGHT_BACKGROUND: (u8, u8, u8, u8) = (255, 255, 255, 255);
-pub const DARK_BACKGROUND: (u8, u8, u8, u8) = (30, 30, 30, 255);
 /// Corner radius of the panel surface; tuned to read like a system popover.
 pub const CORNER_RADIUS: f64 = 13.0;
-
-/// Height the popover may grow to for `requested` logical px: rounded, never
-/// below [`MIN_POPOVER_HEIGHT`], never past the work area minus its margin.
-pub fn clamp_popover_height(requested: f64, work_area_height: f64) -> f64 {
-    let max = (work_area_height - WORK_AREA_MARGIN).max(MIN_POPOVER_HEIGHT);
-    requested.round().clamp(MIN_POPOVER_HEIGHT, max)
-}
 
 /// Whether losing focus should close an open popover.
 ///
@@ -320,8 +310,8 @@ mod tests {
     use super::{
         CocoaRect, MENU_BAR_MIN_HEIGHT, MIN_POPOVER_HEIGHT, MIN_POPOVER_WIDTH, MIN_USER_HEIGHT,
         POPOVER_BOTTOM_GAP, POPOVER_SIDE_MARGIN, POPOVER_TOP_GAP, PanelSize, PopoverPlacement,
-        WINDOW_WIDTH, WORK_AREA_MARGIN, clamp_popover_height, close_on_blur,
-        close_on_outside_click, cocoa_popover_frame, fit_popover_height, menu_bar_bottom_y,
+        WINDOW_WIDTH, WORK_AREA_MARGIN, close_on_blur, close_on_outside_click, cocoa_popover_frame,
+        fit_popover_height, menu_bar_bottom_y,
     };
 
     #[test]
@@ -425,27 +415,27 @@ mod tests {
 
     #[test]
     fn clamp_raises_requests_below_the_minimum() {
-        assert_eq!(clamp_popover_height(40.0, 1080.0), MIN_POPOVER_HEIGHT);
+        assert_eq!(fit_popover_height(40.0, 1080.0, None), MIN_POPOVER_HEIGHT);
     }
 
     #[test]
     fn clamp_keeps_requests_within_range_rounded() {
-        assert_eq!(clamp_popover_height(512.4, 1080.0), 512.0);
-        assert_eq!(clamp_popover_height(512.6, 1080.0), 513.0);
+        assert_eq!(fit_popover_height(512.4, 1080.0, None), 512.0);
+        assert_eq!(fit_popover_height(512.6, 1080.0, None), 513.0);
     }
 
     #[test]
     fn clamp_caps_requests_at_work_area_minus_margin() {
         assert_eq!(
-            clamp_popover_height(5000.0, 1080.0),
+            fit_popover_height(5000.0, 1080.0, None),
             1080.0 - WORK_AREA_MARGIN
         );
     }
 
     #[test]
     fn clamp_never_shrinks_below_minimum_on_tiny_work_area() {
-        assert_eq!(clamp_popover_height(300.0, 100.0), MIN_POPOVER_HEIGHT);
-        assert_eq!(clamp_popover_height(50.0, 10.0), MIN_POPOVER_HEIGHT);
+        assert_eq!(fit_popover_height(300.0, 100.0, None), MIN_POPOVER_HEIGHT);
+        assert_eq!(fit_popover_height(50.0, 10.0, None), MIN_POPOVER_HEIGHT);
     }
 
     fn primary() -> CocoaRect {

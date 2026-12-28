@@ -1,21 +1,9 @@
-//! Grok Bot glue for the shared report: severity, projection constants and the
-//! conversion of its fetch outcome into a [`VendorOutcome`](crate::vendor::VendorOutcome).
+//! Grok Bot glue for the shared report: the conversion of its fetch
+//! outcome into a [`VendorOutcome`](crate::vendor::VendorOutcome).
 
-use crate::pacing::PaceSeverity;
-use crate::pango::severity_for;
-use crate::usage::GrokbotSnapshot;
 use crate::vendor::VendorOutcome;
 
 use super::fetch::FetchOutcome;
-
-/// No included allowance reads as Low: there is no pool to be exhausting.
-pub fn severity(snap: &GrokbotSnapshot) -> PaceSeverity {
-    if snap.has_included_allowance {
-        severity_for(snap.weekly_pct)
-    } else {
-        PaceSeverity::Low
-    }
-}
 
 impl From<FetchOutcome> for VendorOutcome {
     fn from(o: FetchOutcome) -> Self {
@@ -26,6 +14,7 @@ impl From<FetchOutcome> for VendorOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::GrokbotSnapshot;
     use chrono::TimeZone;
     use chrono::{DateTime, Utc};
 

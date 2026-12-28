@@ -2,7 +2,7 @@
 //! conversion of its fetch outcome into a [`VendorOutcome`](crate::vendor::VendorOutcome).
 
 use crate::pacing::PaceSeverity;
-use crate::pango::severity_for;
+use crate::severity::severity_for;
 use crate::usage::OpenRouterSnapshot;
 use crate::vendor::VendorOutcome;
 

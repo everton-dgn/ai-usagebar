@@ -52,13 +52,6 @@ impl Snapshot {
         .into_iter()
         .filter_map(|(label, quota)| quota.map(|quota| (label, quota)))
     }
-
-    pub fn worst_pct(&self) -> i32 {
-        self.quotas()
-            .map(|(_, quota)| quota.used_pct())
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 #[derive(Debug, Default, Deserialize)]

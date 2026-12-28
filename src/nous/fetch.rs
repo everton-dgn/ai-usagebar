@@ -124,15 +124,13 @@ fn classify_status(status: u16) -> FetchError {
 fn map_oauth_error(error: oauth::OAuthError) -> FetchError {
     match error {
         oauth::OAuthError::Transport => FetchError::Transport,
-        oauth::OAuthError::RefreshTokenRejected
-        | oauth::OAuthError::Credentials
-        | oauth::OAuthError::AccessDenied
-        | oauth::OAuthError::ExpiredToken => FetchError::Authentication,
+        oauth::OAuthError::RefreshTokenRejected | oauth::OAuthError::Credentials => {
+            FetchError::Authentication
+        }
         oauth::OAuthError::Schema => FetchError::Schema,
         oauth::OAuthError::HttpStatus(429) => FetchError::RateLimited,
         oauth::OAuthError::HttpStatus(status) if status >= 500 => FetchError::Transient,
         oauth::OAuthError::HttpStatus(status) => FetchError::HttpStatus(status),
-        oauth::OAuthError::UnknownOAuthError | oauth::OAuthError::Deadline => FetchError::Schema,
     }
 }
 

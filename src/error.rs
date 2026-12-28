@@ -1,6 +1,6 @@
 //! Shared error type. Vendors and renderers convert their failures into
-//! `AppError` so the widget shell can decide whether to retry, fall back to
-//! cache, show ⚠, or show "Loading…".
+//! `AppError` so the caller can decide whether to retry, fall back to cache or
+//! show the error.
 
 use std::io;
 use std::path::PathBuf;
@@ -50,8 +50,8 @@ pub enum AppError {
     IoBare(#[from] io::Error),
 
     /// A vendor's credentials file is missing, unreadable, or malformed.
-    /// Distinct from `Io` because the widget treats it as "user must re-auth"
-    /// rather than a transient failure.
+    /// Distinct from `Io` because the user has to sign in or configure a key;
+    /// waiting does not fix it.
     #[error("credentials error: {0}")]
     Credentials(String),
 
@@ -65,14 +65,14 @@ pub enum AppError {
     },
 
     /// HTTP request failed at the transport layer (DNS, TLS, timeout, connect).
-    /// Maps to claudebar's "HTTP 000" — show `Loading…`, don't write
-    /// `.last_error`, retry next tick.
+    /// Maps to claudebar's "HTTP 000": most vendors serve the cached figure
+    /// without writing `.last_error` and retry on the next refresh.
     #[error("network transport error: {0}")]
     Transport(String),
 
     /// HTTP request reached the server but returned a non-2xx status.
-    /// Carries the code + best-effort body so the widget can populate
-    /// `.last_error` for the tooltip.
+    /// Carries the code + best-effort body for the diagnostic; the cache drops
+    /// the body of a 401 or 403 before saving it.
     #[error("HTTP {status}: {body}")]
     Http { status: u16, body: String },
 
@@ -144,8 +144,8 @@ impl AppError {
         }
     }
 
-    /// True for transient network errors that the widget should hide behind a
-    /// "Loading…" rather than a "⚠".
+    /// True for transient network errors, which most vendors hide behind a
+    /// cached figure when there is one.
     pub fn is_transient(&self) -> bool {
         match self {
             AppError::Transport(_) => true,

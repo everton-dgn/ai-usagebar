@@ -192,7 +192,7 @@ fn read_saved_session(keyring: Option<String>, cli_path: Option<&Path>) -> Optio
 ///
 /// Held to the keyring path's limits rather than trusted because it is a file:
 /// only a regular file is opened — checked before `open`, since opening a FIFO
-/// blocks until a writer appears and this runs inside the widget's fetch — and
+/// blocks until a writer appears and this runs inside a refresh — and
 /// at most `MAX_BLOB_BYTES + 1` bytes are read, so a runaway file or a symlink
 /// to a device is rejected by `decode_blob_bytes` instead of filling memory.
 fn read_cli_token_file(path: &Path) -> Option<String> {

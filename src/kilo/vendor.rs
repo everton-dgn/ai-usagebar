@@ -11,7 +11,7 @@ use super::fetch::FetchOutcome;
 /// absolute remaining USD balance (mirrors DeepSeek's USD thresholds): running
 /// low = warmer color, empty = critical (the `402` boundary).
 pub fn severity(snap: &KiloSnapshot) -> PaceSeverity {
-    crate::pango::balance_severity(snap.balance, "USD")
+    crate::severity::balance_severity(snap.balance, "USD")
 }
 
 impl From<FetchOutcome> for VendorOutcome {

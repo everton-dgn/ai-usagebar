@@ -16,10 +16,6 @@ use crate::core::entries::{TabId, TabSource, TabState, tabs_with_desktop};
 use crate::core::refresh::refresh_one;
 use crate::core::sections::{Section, sections_with_metadata_for};
 
-/// Pacing tolerance in percentage points; only affects the pacing note
-/// appended to a metric's detail line.
-const PACE_TOLERANCE: u32 = 5;
-
 /// Version of the tolerant, machine-readable report contract.
 /// Increment only when an incompatible change cannot be represented by adding
 /// or omitting fields.
@@ -31,8 +27,8 @@ struct Entry {
     email: Option<crate::identity::AccountEmail>,
     name: String,
     display_name: String,
-    /// The vendor's `{vendor_short}` code. Frontends that want a Waybar-style
-    /// provider tag take it from here rather than keeping their own table.
+    /// The vendor's three-letter code. The frontend takes it from here rather
+    /// than keeping its own table.
     short_name: String,
     /// The vendor's bar glyph. Same rule as `short_name`: one table, in Rust.
     icon: String,
@@ -69,8 +65,7 @@ enum ReportSection {
         /// `"percent"` or `"value"`. A consumer that honours it draws the named
         /// one and leaves the other in the detail line, rather than inferring a
         /// balance row from its label. Always present, so no consumer has to
-        /// guess; not every consumer reads it — Waybar and GNOME take their bar
-        /// text from per-vendor formats instead.
+        /// guess.
         headline: String,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         model_scoped: bool,
@@ -224,7 +219,7 @@ fn entry_from_state(tab: &TabId, state: &TabState, now: chrono::DateTime<Utc>) -
     if entry.error.is_some() {
         return entry;
     }
-    for projected in sections_with_metadata_for(state, now, PACE_TOLERANCE) {
+    for projected in sections_with_metadata_for(state, now) {
         match projected.section {
             Section::Title { left, .. } => entry.plan = Some(left),
             Section::Metric {
@@ -302,7 +297,7 @@ fn tab_display_name(tab: &TabId) -> String {
     }
 }
 
-/// The `{vendor_short}` code: the vendor's own for a built-in, the configured
+/// The three-letter code: the vendor's own for a built-in, the configured
 /// `short_name` for a custom provider.
 fn tab_short_name(tab: &TabId) -> String {
     match &tab.source {
@@ -582,8 +577,8 @@ mod tests {
         assert_eq!(tab_display_name(&openrouter), "OpenRouter · work");
     }
 
-    /// The Omarchy bar can be set to draw the provider tag and nothing else,
-    /// so every entry — a failed one included — has to carry a code, and every
+    /// The menu bar falls back to this code when an entry has no other name, so
+    /// every entry — a failed one included — has to carry one, and every
     /// account of one vendor has to carry that vendor's code rather than a
     /// per-account one.
     #[test]

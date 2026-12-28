@@ -5,36 +5,6 @@
 //! `macos/icons/tray-icon.svg` into one anti-aliased
 //! `macos/icons/tray-icon-<size>.rgba` per size (black ink, alpha as rendered).
 
-/// One Dark bar colors, same thresholds the widget already uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Severity {
-    Low,
-    Mid,
-    High,
-    Critical,
-}
-
-impl Severity {
-    pub fn from_report_str(value: &str) -> Option<Self> {
-        match value {
-            "low" => Some(Self::Low),
-            "mid" => Some(Self::Mid),
-            "high" => Some(Self::High),
-            "critical" => Some(Self::Critical),
-            _ => None,
-        }
-    }
-
-    pub fn rank(self) -> u8 {
-        match self {
-            Self::Low => 0,
-            Self::Mid => 1,
-            Self::High => 2,
-            Self::Critical => 3,
-        }
-    }
-}
-
 /// Icon sizes we ship, smallest first. Handing the host a raster of exactly
 /// the size it asks for avoids a second resample that turned the glyph jagged. Each raster is anti-aliased (alpha as rendered, RGB black).
 pub const ICON_SIZES: [u32; 6] = [16, 20, 24, 32, 40, 48];
@@ -59,9 +29,9 @@ pub fn pick_size(wanted: u32) -> u32 {
         .unwrap_or(ICON_SIZES[ICON_SIZES.len() - 1])
 }
 
-/// The glyph at the size `pick_size` chooses for `wanted`, independent of
-/// report severity. Returns the pixels and their side length.
-pub fn tray_icon_rgba(wanted: u32, _severity: Severity) -> (Vec<u8>, u32) {
+/// The glyph at the size `pick_size` chooses for `wanted`. Returns the pixels
+/// and their side length.
+pub fn tray_icon_rgba(wanted: u32) -> (Vec<u8>, u32) {
     let size = pick_size(wanted);
     let index = ICON_SIZES.iter().position(|s| *s == size).unwrap_or(0);
     let bytes = RASTERS[index];
@@ -95,17 +65,9 @@ mod tests {
     }
 
     #[test]
-    fn severity_never_changes_the_glyph() {
-        assert_eq!(
-            tray_icon_rgba(24, Severity::Low),
-            tray_icon_rgba(24, Severity::Critical)
-        );
-    }
-
-    #[test]
     fn corners_stay_transparent_and_ink_is_black() {
         for size in ICON_SIZES {
-            let (bytes, side) = tray_icon_rgba(size, Severity::Mid);
+            let (bytes, side) = tray_icon_rgba(size);
             assert_eq!(side, size);
             let last = bytes.len() - 1;
             assert_eq!(bytes[3], 0, "top-left corner at {size}");
@@ -127,11 +89,5 @@ mod tests {
             );
             assert!(soft > 0, "raster at {size} should be anti-aliased");
         }
-    }
-
-    #[test]
-    fn unknown_severity_strings_are_rejected() {
-        assert_eq!(Severity::from_report_str("mid"), Some(Severity::Mid));
-        assert_eq!(Severity::from_report_str("Hot"), None);
     }
 }

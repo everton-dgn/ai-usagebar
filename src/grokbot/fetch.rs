@@ -62,17 +62,6 @@ struct PersistedOAuth {
     refresh_token: String,
 }
 
-/// Production entry: resolve the desktop app's session, then fetch.
-pub async fn fetch_snapshot(
-    client: &reqwest::Client,
-    cfg: &crate::config::GrokbotConfig,
-    cache: &Cache,
-    cache_ttl: Duration,
-) -> Result<FetchOutcome> {
-    let creds = super::resolve_credentials(cfg)?;
-    fetch_snapshot_with(client, &creds, cache, &Endpoints::default(), cache_ttl).await
-}
-
 /// Fetch with the credential and endpoints resolved by the caller.
 pub async fn fetch_snapshot_with(
     client: &reqwest::Client,

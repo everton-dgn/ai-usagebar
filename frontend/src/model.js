@@ -386,8 +386,8 @@ export function quotaAlternate(row, showAs) {
 // headline keeps reading "0% left" / "100% used" like OpenUsage's WidgetRowView.
 //
 // A metric that names `value` as its headline (a prepaid balance with
-// `headline = "amount"`) puts that money figure there instead, like the Omarchy
-// bar does; the percentage and the report's detail move to the hover text.
+// `headline = "amount"`) puts that money figure there instead; the percentage and
+// the report's detail move to the hover text of the list view.
 export function headlineLabel(row, showAs) {
   if (!row || row.kind !== "metric") return "";
   if (row.headline === "value") return row.value;

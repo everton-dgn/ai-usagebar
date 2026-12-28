@@ -279,11 +279,6 @@ mod binding {
             self.current = Some(hotkey);
             Ok(())
         }
-
-        /// Id the crate reports in press events for the registered shortcut.
-        pub fn current_id(&self) -> Option<u32> {
-            self.current.map(|hotkey| hotkey.id())
-        }
     }
 
     /// Turn a registration failure into the sentence the Settings page shows.

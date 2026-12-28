@@ -20,14 +20,6 @@ pub enum OAuthError {
     HttpStatus(u16),
     #[error("OAuth response schema mismatch")]
     Schema,
-    #[error("OAuth server returned an unknown error")]
-    UnknownOAuthError,
-    #[error("authorization was denied")]
-    AccessDenied,
-    #[error("device authorization expired")]
-    ExpiredToken,
-    #[error("device authorization deadline elapsed")]
-    Deadline,
     #[error("refresh authorization was rejected; login is required again")]
     RefreshTokenRejected,
     #[error("credential store failure")]

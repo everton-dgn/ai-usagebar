@@ -7,7 +7,7 @@ use crate::core::entries::TabState;
 use crate::countdown;
 use crate::format::{clamp_pct, local_time_hms, money, reset_credit_lines, usd};
 use crate::pacing::{self, PaceSeverity};
-use crate::pango::severity_for;
+use crate::severity::severity_for;
 use crate::usage::VendorSnapshot;
 
 /// One row of the panel body, projected into the report consumed by the app.
@@ -224,8 +224,8 @@ fn push_balance_headline(
 
 /// Build the section list for the currently-active vendor's snapshot.
 #[cfg(test)]
-pub fn sections_for(tab: &TabState, now: DateTime<Utc>, pace_tolerance: u32) -> Vec<Section> {
-    sections_with_metadata_for(tab, now, pace_tolerance)
+pub fn sections_for(tab: &TabState, now: DateTime<Utc>) -> Vec<Section> {
+    sections_with_metadata_for(tab, now)
         .into_iter()
         .map(|projected| projected.section)
         .collect()
@@ -235,7 +235,6 @@ pub fn sections_for(tab: &TabState, now: DateTime<Utc>, pace_tolerance: u32) -> 
 pub(crate) fn sections_with_metadata_for(
     tab: &TabState,
     now: DateTime<Utc>,
-    pace_tolerance: u32,
 ) -> Vec<SectionProjection> {
     let mut sections = match tab {
         TabState::Error { message: e, plan } => {
@@ -260,30 +259,30 @@ pub(crate) fn sections_with_metadata_for(
             let last_error = &r.last_error;
             let prefs = r.display;
             let mut sections = match snapshot {
-                VendorSnapshot::Anthropic(s) => anthropic_sections(s, now, pace_tolerance),
+                VendorSnapshot::Anthropic(s) => anthropic_sections(s, now),
                 VendorSnapshot::AnthropicApi(s) => anthropic_api_sections(s),
-                VendorSnapshot::Openai(s) => openai_sections(s, now, pace_tolerance),
+                VendorSnapshot::Openai(s) => openai_sections(s, now),
                 VendorSnapshot::Copilot(s) => copilot_sections(s, now),
-                VendorSnapshot::Zai(s) => zai_sections(s, now, pace_tolerance),
+                VendorSnapshot::Zai(s) => zai_sections(s, now),
                 VendorSnapshot::Openrouter(s) => openrouter_sections(s, prefs),
                 VendorSnapshot::OrcaRouter(s) => orcarouter_sections(s, now),
                 VendorSnapshot::Deepseek(s) => deepseek_sections(s, prefs),
-                VendorSnapshot::Kimi(s) => kimi_sections(s, now, pace_tolerance),
+                VendorSnapshot::Kimi(s) => kimi_sections(s, now),
                 VendorSnapshot::Kilo(s) => kilo_sections(s, prefs),
                 VendorSnapshot::Novita(s) => novita_sections(s, prefs),
                 VendorSnapshot::Moonshot(s) => moonshot_sections(s, prefs),
                 VendorSnapshot::Grok(s) => grok_sections(s, prefs),
                 VendorSnapshot::SuperGrok(s) => supergrok_sections(s, now),
                 VendorSnapshot::Grokbot(s) => grokbot_sections(s, now),
-                VendorSnapshot::ModelStudio(s) => modelstudio_sections(s, now, pace_tolerance),
+                VendorSnapshot::ModelStudio(s) => modelstudio_sections(s, now),
                 VendorSnapshot::Antigravity(s) => antigravity_sections(s, now),
                 VendorSnapshot::Cursor(s) => cursor_sections(s, now),
-                VendorSnapshot::Minimax(s) => minimax_sections(s, now, pace_tolerance),
+                VendorSnapshot::Minimax(s) => minimax_sections(s, now),
                 VendorSnapshot::Kiro(s) => kiro_sections(s, now),
                 VendorSnapshot::NousResearch(s) => nous_sections(s, now),
-                VendorSnapshot::OpenCodeGo(s) => opencode_go_sections(s, now, pace_tolerance),
+                VendorSnapshot::OpenCodeGo(s) => opencode_go_sections(s, now),
                 VendorSnapshot::CommandCode(s) => commandcode_sections(s, now),
-                VendorSnapshot::Ollama(s) => ollama_sections(s, now, pace_tolerance),
+                VendorSnapshot::Ollama(s) => ollama_sections(s, now),
                 VendorSnapshot::Custom(s) => custom_sections(s),
             };
             // Inject the (already-absolute) fetched-at instant into the title
@@ -426,20 +425,16 @@ fn anthropic_api_sections(s: &crate::usage::AnthropicApiSnapshot) -> SectionBuil
     v
 }
 
-fn anthropic_sections(
-    s: &crate::usage::AnthropicSnapshot,
-    now: DateTime<Utc>,
-    tol: u32,
-) -> SectionBuilder {
+fn anthropic_sections(s: &crate::usage::AnthropicSnapshot, now: DateTime<Utc>) -> SectionBuilder {
     let mut v = SectionBuilder::new(vec![Section::Title {
         left: format!("Claude {}", s.plan),
         right: None,
     }]);
 
-    push_window(&mut v, "Session (5h)", &s.session, now, tol, true);
-    push_window(&mut v, "Weekly (7d)", &s.weekly, now, tol, true);
+    push_window(&mut v, "Session (5h)", &s.session, now, true);
+    push_window(&mut v, "Weekly (7d)", &s.weekly, now, true);
     if let Some(w) = &s.sonnet {
-        push_window(&mut v, "Sonnet only", w, now, tol, false).model_scoped = true;
+        push_window(&mut v, "Sonnet only", w, now, false).model_scoped = true;
     }
     for sw in &s.scoped {
         push_window(
@@ -447,7 +442,6 @@ fn anthropic_sections(
             &format!("{} (7d)", sw.label),
             &sw.window,
             now,
-            tol,
             false,
         )
         .model_scoped = true;
@@ -479,20 +473,16 @@ fn anthropic_sections(
     v
 }
 
-fn openai_sections(
-    s: &crate::usage::OpenAiSnapshot,
-    now: DateTime<Utc>,
-    tol: u32,
-) -> SectionBuilder {
+fn openai_sections(s: &crate::usage::OpenAiSnapshot, now: DateTime<Utc>) -> SectionBuilder {
     let mut v = SectionBuilder::new(vec![Section::Title {
         left: s.plan.clone(),
         right: None,
     }]);
     if let Some(session) = &s.session {
-        push_window(&mut v, "Codex 5h", session, now, tol, true);
+        push_window(&mut v, "Codex 5h", session, now, true);
     }
     if let Some(weekly) = &s.weekly {
-        push_window(&mut v, "Codex weekly", weekly, now, tol, true);
+        push_window(&mut v, "Codex weekly", weekly, now, true);
     }
     if s.session.is_none() && s.weekly.is_none() {
         v.push(Section::Spacer);
@@ -502,16 +492,16 @@ fn openai_sections(
         });
     }
     if let Some(cr) = &s.code_review {
-        push_window(&mut v, "Code review", cr, now, tol, false);
+        push_window(&mut v, "Code review", cr, now, false);
     }
     // A named limit can be the binding one while the headline window reads
     // low, so it gets a real row rather than a footnote.
     for limit in &s.additional_limits {
         if let Some(w) = &limit.session {
-            push_window(&mut v, &format!("{} (5h)", limit.name), w, now, tol, false);
+            push_window(&mut v, &format!("{} (5h)", limit.name), w, now, false);
         }
         if let Some(w) = &limit.weekly {
-            push_window(&mut v, &format!("{} (7d)", limit.name), w, now, tol, false);
+            push_window(&mut v, &format!("{} (7d)", limit.name), w, now, false);
         }
     }
     // No percentage reflects a model the account cannot dispatch to, so say it
@@ -602,19 +592,19 @@ fn copilot_sections(s: &crate::copilot::types::Snapshot, now: DateTime<Utc>) -> 
     sections
 }
 
-fn zai_sections(s: &crate::usage::ZaiSnapshot, now: DateTime<Utc>, tol: u32) -> SectionBuilder {
+fn zai_sections(s: &crate::usage::ZaiSnapshot, now: DateTime<Utc>) -> SectionBuilder {
     let mut v = SectionBuilder::new(vec![Section::Title {
         left: s.plan.clone(),
         right: None,
     }]);
     if let Some(w) = &s.session {
-        push_window(&mut v, "Session (5h)", w, now, tol, true);
+        push_window(&mut v, "Session (5h)", w, now, true);
     }
     if let Some(w) = &s.weekly {
-        push_window(&mut v, "Weekly", w, now, tol, true);
+        push_window(&mut v, "Weekly", w, now, true);
     }
     if let Some(w) = &s.mcp {
-        push_window(&mut v, "MCP tools (monthly)", w, now, tol, true);
+        push_window(&mut v, "MCP tools (monthly)", w, now, true);
     }
     if s.session.is_none() && s.weekly.is_none() && s.mcp.is_none() {
         v.push(Section::Spacer);
@@ -777,10 +767,10 @@ fn antigravity_sections(
             value: String::new(),
         });
         if let Some(w) = primary {
-            push_window(&mut v, GROUP_PRIMARY, w, now, 5, false);
+            push_window(&mut v, GROUP_PRIMARY, w, now, false);
         }
         if let Some(w) = third_party {
-            push_window(&mut v, GROUP_THIRD_PARTY, w, now, 5, false);
+            push_window(&mut v, GROUP_THIRD_PARTY, w, now, false);
         }
     }
     // Figures read from the Cloud Code API fallback can lag what the local
@@ -962,7 +952,6 @@ fn commandcode_sections(
 fn opencode_go_sections(
     s: &crate::opencode_go::types::Usage,
     now: DateTime<Utc>,
-    tol: u32,
 ) -> SectionBuilder {
     use crate::opencode_go::vendor::{ROLLING_WINDOW, WEEKLY_WINDOW};
 
@@ -985,7 +974,7 @@ fn opencode_go_sections(
             resets_at: Some(window.resets_at),
             window_duration: duration,
         };
-        push_window(&mut sections, label, &projected, now, tol, true);
+        push_window(&mut sections, label, &projected, now, true);
     }
     // Monthly keeps its reset countdown but no pacing and no `window_secs`:
     // the cycle follows the subscription date (28/29/31-day months), so no
@@ -1053,11 +1042,7 @@ fn kiro_sections(s: &crate::usage::KiroSnapshot, now: DateTime<Utc>) -> SectionB
 /// (Session, Weekly) with one row per pool — the same shape as Antigravity's
 /// two-group panel. Pacing is shown: both windows report a real duration, so
 /// the marker is meaningful.
-fn minimax_sections(
-    s: &crate::usage::MinimaxSnapshot,
-    now: DateTime<Utc>,
-    tol: u32,
-) -> SectionBuilder {
+fn minimax_sections(s: &crate::usage::MinimaxSnapshot, now: DateTime<Utc>) -> SectionBuilder {
     use crate::minimax::vendor::{POOL_GENERAL, POOL_VIDEO};
 
     let mut v = SectionBuilder::new(vec![Section::Title {
@@ -1073,9 +1058,9 @@ fn minimax_sections(
             label: heading.into(),
             value: String::new(),
         });
-        push_window(&mut v, POOL_GENERAL, general, now, tol, true);
+        push_window(&mut v, POOL_GENERAL, general, now, true);
         if let Some(w) = video {
-            push_window(&mut v, POOL_VIDEO, w, now, tol, true);
+            push_window(&mut v, POOL_VIDEO, w, now, true);
         }
     }
     v
@@ -1280,23 +1265,19 @@ fn supergrok_sections(s: &crate::usage::SuperGrokSnapshot, now: DateTime<Utc>) -
     v
 }
 
-fn ollama_sections(
-    s: &crate::usage::OllamaSnapshot,
-    now: DateTime<Utc>,
-    pace_tolerance: u32,
-) -> SectionBuilder {
+fn ollama_sections(s: &crate::usage::OllamaSnapshot, now: DateTime<Utc>) -> SectionBuilder {
     let mut v = SectionBuilder::new(vec![Section::Title {
         left: format!("Ollama Cloud {}", s.plan),
         right: None,
     }]);
     if let Some(w) = &s.session {
-        push_window(&mut v, "Session (5h)", w, now, pace_tolerance, true);
+        push_window(&mut v, "Session (5h)", w, now, true);
     }
     if let Some(w) = &s.weekly {
-        push_window(&mut v, "Weekly", w, now, pace_tolerance, true);
+        push_window(&mut v, "Weekly", w, now, true);
     }
     if let Some(w) = &s.monthly {
-        push_window(&mut v, "Monthly", w, now, pace_tolerance, true);
+        push_window(&mut v, "Monthly", w, now, true);
     }
     push_top_models(&mut v, &s.session_models, "Top models (5h)");
     push_top_models(&mut v, &s.weekly_models, "Top models (weekly)");
@@ -1402,7 +1383,7 @@ fn deepseek_sections(s: &crate::usage::DeepseekSnapshot, prefs: DisplayPrefs) ->
 /// is the percentage in longhand. Projecting both onto a `UsageWindow` lets
 /// the shared `push_window` draw them, which is what keeps the row identical
 /// to every other vendor's instead of a hand-rolled near-copy.
-fn kimi_sections(s: &crate::usage::KimiSnapshot, now: DateTime<Utc>, tol: u32) -> SectionBuilder {
+fn kimi_sections(s: &crate::usage::KimiSnapshot, now: DateTime<Utc>) -> SectionBuilder {
     use crate::kimi::vendor::{ROLLING_WINDOW, WEEKLY_WINDOW};
 
     let plan = s.plan.as_deref().unwrap_or("Kimi");
@@ -1418,11 +1399,11 @@ fn kimi_sections(s: &crate::usage::KimiSnapshot, now: DateTime<Utc>, tol: u32) -
 
     if s.window_limit > 0 {
         let w = window(s.window_pct(), s.window_reset_at, ROLLING_WINDOW);
-        push_window(&mut v, "Rolling window (5h)", &w, now, tol, false);
+        push_window(&mut v, "Rolling window (5h)", &w, now, false);
     }
     if s.has_weekly {
         let w = window(s.weekly_pct(), s.weekly_reset_at, WEEKLY_WINDOW);
-        push_window(&mut v, "Weekly quota", &w, now, tol, false);
+        push_window(&mut v, "Weekly quota", &w, now, false);
     }
     if let Some(monthly_pct) = s.monthly_pct {
         // The monthly pool resets from the order date, so there is no fixed
@@ -1491,7 +1472,6 @@ fn grokbot_sections(s: &crate::usage::GrokbotSnapshot, now: DateTime<Utc>) -> Se
 fn modelstudio_sections(
     s: &crate::usage::ModelStudioSnapshot,
     now: DateTime<Utc>,
-    tol: u32,
 ) -> SectionBuilder {
     let mut v = SectionBuilder::new(vec![Section::Title {
         left: crate::modelstudio::vendor::PLAN_LABEL.into(),
@@ -1499,10 +1479,10 @@ fn modelstudio_sections(
     }]);
     v.push(Section::Spacer);
     if let Some(session) = s.session.as_ref() {
-        push_window(&mut v, "Token Plan 5h", session, now, tol, true);
+        push_window(&mut v, "Token Plan 5h", session, now, true);
     }
     if let Some(weekly) = s.weekly.as_ref() {
-        push_window(&mut v, "Token Plan 7d", weekly, now, tol, true);
+        push_window(&mut v, "Token Plan 7d", weekly, now, true);
     }
     if s.session.is_none() && s.weekly.is_none() {
         v.push(Section::Text {
@@ -1518,13 +1498,12 @@ fn push_window<'a>(
     label: &str,
     w: &crate::usage::UsageWindow,
     now: DateTime<Utc>,
-    tol: u32,
     show_pacing: bool,
 ) -> &'a mut SectionProjection {
     let pct = w.utilization_pct.clamp(0, 100) as u16;
     let reset_text = countdown::format(w.resets_at, now);
     let footnote = if show_pacing {
-        let p = pacing::calc(w.utilization_pct, w.resets_at, now, w.window_duration, tol);
+        let p = pacing::calc(w.utilization_pct, w.resets_at, now, w.window_duration);
         format!(
             "Resets in {} · {}% elapsed · {}",
             reset_text, p.elapsed_pct, p.point_label
@@ -1604,16 +1583,15 @@ mod tests {
     fn window_length_is_reported_only_when_exact() {
         use crate::usage::SuperGrokPeriod;
 
-        let weekly =
-            sections_with_metadata_for(&ready(supergrok(SuperGrokPeriod::Weekly)), now(), 5);
+        let weekly = sections_with_metadata_for(&ready(supergrok(SuperGrokPeriod::Weekly)), now());
         assert_eq!(only_metric(&weekly).window, Some(chrono::Duration::days(7)));
 
         let monthly =
-            sections_with_metadata_for(&ready(supergrok(SuperGrokPeriod::Monthly)), now(), 5);
+            sections_with_metadata_for(&ready(supergrok(SuperGrokPeriod::Monthly)), now());
         assert_eq!(only_metric(&monthly).window, None);
 
         let unknown =
-            sections_with_metadata_for(&ready(supergrok(SuperGrokPeriod::Unknown)), now(), 5);
+            sections_with_metadata_for(&ready(supergrok(SuperGrokPeriod::Unknown)), now());
         assert_eq!(only_metric(&unknown).window, None);
 
         let kimi = sections_with_metadata_for(
@@ -1632,7 +1610,6 @@ mod tests {
                 window_reset_at: None,
             })),
             now(),
-            5,
         );
         assert_eq!(
             only_metric(&kimi).window,
@@ -1644,8 +1621,7 @@ mod tests {
     fn cursor_pools_carry_the_billing_cycle_window_only_when_it_is_exact() {
         let mut snap = cursor_snap();
         snap.cycle_start = Some(now() - chrono::Duration::days(22));
-        let exact =
-            sections_with_metadata_for(&ready(VendorSnapshot::Cursor(snap.clone())), now(), 5);
+        let exact = sections_with_metadata_for(&ready(VendorSnapshot::Cursor(snap.clone())), now());
         let windows: Vec<_> = exact
             .iter()
             .filter(|p| matches!(p.section, Section::Metric { .. }))
@@ -1664,7 +1640,7 @@ mod tests {
         // paced as one; every pool goes out with no window instead. The reset
         // time is unaffected.
         snap.cycle_start = None;
-        let unknown = sections_with_metadata_for(&ready(VendorSnapshot::Cursor(snap)), now(), 5);
+        let unknown = sections_with_metadata_for(&ready(VendorSnapshot::Cursor(snap)), now());
         let pools: Vec<_> = unknown
             .iter()
             .filter(|p| matches!(p.section, Section::Metric { .. }))
@@ -1695,7 +1671,7 @@ mod tests {
             completions: None,
             reset_at: Some(reset_at),
         });
-        let sections = sections_with_metadata_for(&ready(snapshot), now(), 5);
+        let sections = sections_with_metadata_for(&ready(snapshot), now());
         assert!(matches!(
             &sections[0].section,
             Section::Title { left, .. } if left == "GitHub Copilot Pro"
@@ -1742,7 +1718,7 @@ mod tests {
                 decimal_places: Some(2),
             }),
         };
-        let sections = sections_for(&ready(VendorSnapshot::Anthropic(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Anthropic(snap)), now());
         // Title (carries "Updated …" inline now) + 4 metrics (3 windows +
         // extra) each preceded by a Spacer. 1 + 4*2 = 9 sections.
         assert_eq!(sections.len(), 9);
@@ -1785,7 +1761,7 @@ mod tests {
                 decimal_places: Some(2),
             }),
         };
-        let sections = sections_for(&ready(VendorSnapshot::Anthropic(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Anthropic(snap)), now());
         let extra = sections
             .iter()
             .find_map(|s| match s {
@@ -1800,7 +1776,7 @@ mod tests {
             })
             .expect("uncapped extra usage must still render a section");
         assert_eq!(extra.0, 0);
-        // Non-vacuous currency pin: fmt_dollars would say "$141.57" here.
+        // Non-vacuous currency pin: a fixed dollar sign would say "$141.57" here.
         assert_eq!(extra.1, "R$141.57");
         assert!(
             !extra.1.contains(" of "),
@@ -1828,7 +1804,7 @@ mod tests {
             scoped: vec![],
             extra: None,
         };
-        let sections = sections_for(&ready(VendorSnapshot::Anthropic(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Anthropic(snap)), now());
         let metric_count = sections
             .iter()
             .filter(|s| matches!(s, Section::Metric { .. }))
@@ -1849,7 +1825,7 @@ mod tests {
             limit: None,
             limit_remaining: None,
         };
-        let sections = sections_for(&ready(VendorSnapshot::Openrouter(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Openrouter(snap)), now());
         assert!(matches!(sections[0], Section::Title { .. }));
         assert!(
             sections
@@ -1861,6 +1837,33 @@ mod tests {
                 .iter()
                 .any(|s| matches!(s, Section::Block { label, .. } if label == "Usage by period"))
         );
+    }
+
+    #[test]
+    fn anthropic_api_spend_is_measured_against_the_monthly_limit() {
+        let spend = |spent, limit| {
+            let snap = crate::usage::AnthropicApiSnapshot { spent, limit };
+            sections_for(&ready(VendorSnapshot::AnthropicApi(snap)), now())
+                .into_iter()
+                .find(|section| {
+                    matches!(section, Section::Metric { label, .. } | Section::Text { label, .. }
+                        if label == "Spend (mo)")
+                })
+                .expect("spend row")
+        };
+        let metric = |section| match section {
+            Section::Metric { pct, severity, .. } => (pct, severity),
+            _ => panic!("a limit must produce a metric"),
+        };
+        assert_eq!(
+            metric(spend(950.0, Some(1000.0))),
+            (95, PaceSeverity::Critical)
+        );
+        assert_eq!(metric(spend(1.0, Some(1000.0))), (0, PaceSeverity::Low));
+        assert!(matches!(
+            spend(500.0, None),
+            Section::Text { value, .. } if value == "$500.00"
+        ));
     }
 
     /// Debt must survive the projection with its sign and severity intact.
@@ -1877,7 +1880,7 @@ mod tests {
             limit: None,
             limit_remaining: None,
         };
-        let sections = sections_for(&ready(VendorSnapshot::Openrouter(snap.clone())), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Openrouter(snap.clone())), now());
         let metric = sections
             .iter()
             .find_map(|s| match s {
@@ -1912,7 +1915,7 @@ mod tests {
             mcp: Some(window(10, 200, chrono::Duration::days(30))),
         };
 
-        let footnotes: Vec<String> = sections_for(&ready(VendorSnapshot::Zai(snap)), now(), 5)
+        let footnotes: Vec<String> = sections_for(&ready(VendorSnapshot::Zai(snap)), now())
             .into_iter()
             .filter_map(|section| match section {
                 Section::Metric { footnote, .. } => Some(footnote),
@@ -1939,7 +1942,7 @@ mod tests {
             weekly: None,
             mcp: None,
         };
-        let sections = sections_for(&ready(VendorSnapshot::Zai(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Zai(snap)), now());
         assert!(sections.iter().any(|s| matches!(
             s,
             Section::Text { value, .. } if value.contains("no usage windows reported")
@@ -1959,7 +1962,7 @@ mod tests {
             reset_credits: ResetCredits::default(),
             source: OpenAiSource::CodexOauth,
         };
-        let sections = sections_for(&ready(VendorSnapshot::Openai(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Openai(snap)), now());
         assert!(sections.iter().any(|s| matches!(
             s,
             Section::Text { value, .. } if value.contains("no usage windows reported")
@@ -1970,7 +1973,7 @@ mod tests {
     /// shortcut from the old TUI.
     #[test]
     fn error_state_names_the_error_without_terminal_keys() {
-        let sections = sections_for(&TabState::error("token expired"), now(), 5);
+        let sections = sections_for(&TabState::error("token expired"), now());
         assert!(sections.iter().any(|s| matches!(
             s,
             Section::Text { value, .. } if value.contains("token expired")
@@ -1986,7 +1989,6 @@ mod tests {
         let sections = sections_for(
             &TabState::error_with_plan("HTTP 401", Some("Claude Max 5x".into())),
             now(),
-            5,
         );
         assert!(matches!(
             &sections[0],
@@ -2026,7 +2028,7 @@ mod tests {
             reset_credits: ResetCredits::default(),
             source: OpenAiSource::CodexOauth,
         };
-        let sections = sections_for(&ready(VendorSnapshot::Openai(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Openai(snap)), now());
         assert!(
             sections
                 .iter()
@@ -2058,7 +2060,7 @@ mod tests {
                 reset_credits: ResetCredits::default(),
                 source: OpenAiSource::CodexOauth,
             };
-            let sections = sections_for(&ready(VendorSnapshot::Openai(snap)), now(), 5);
+            let sections = sections_for(&ready(VendorSnapshot::Openai(snap)), now());
             let body = sections.iter().find_map(|section| match section {
                 Section::Block { label, body } if label == "Credits" => Some(body),
                 _ => None,
@@ -2090,7 +2092,7 @@ mod tests {
             reset_credits: ResetCredits::default(),
             source: OpenAiSource::CodexOauth,
         };
-        let sections = sections_for(&ready(VendorSnapshot::Openai(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Openai(snap)), now());
         assert!(sections.iter().any(|section| matches!(
             section,
             Section::Metric { label, .. } if label == "Codex weekly"
@@ -2144,7 +2146,7 @@ mod tests {
             VendorSnapshot::Openai(codex),
             VendorSnapshot::SuperGrok(supergrok),
         ] {
-            let sections = sections_for(&ready(snapshot), now, 5);
+            let sections = sections_for(&ready(snapshot), now);
             let body = sections.iter().find_map(|section| match section {
                 Section::Block { label, body } if label == "Reset credits" => Some(body.clone()),
                 _ => None,
@@ -2174,7 +2176,7 @@ mod tests {
             reset_credits: ResetCredits::default(),
             source: OpenAiSource::CodexOauth,
         };
-        let sections = sections_for(&ready(VendorSnapshot::Openai(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Openai(snap)), now());
         assert!(!sections.iter().any(|section| matches!(
             section,
             Section::Block { label, .. } if label == "Reset credits"
@@ -2194,7 +2196,7 @@ mod tests {
             reset_credits: ResetCredits::default(),
             products: Vec::new(),
         };
-        let sections = sections_for(&ready(VendorSnapshot::SuperGrok(snap)), now, 5);
+        let sections = sections_for(&ready(VendorSnapshot::SuperGrok(snap)), now);
         assert!(!sections.iter().any(|section| matches!(
             section,
             Section::Text { label, .. } if label == "Resets"
@@ -2224,7 +2226,7 @@ mod tests {
             products: Vec::new(),
         };
         let labels = |snap| {
-            sections_for(&ready(VendorSnapshot::SuperGrok(snap)), now, 5)
+            sections_for(&ready(VendorSnapshot::SuperGrok(snap)), now)
                 .into_iter()
                 .filter_map(|section| match section {
                     Section::Text { label, value, .. } => Some((label, value)),
@@ -2265,7 +2267,7 @@ mod tests {
                 },
             ],
         };
-        let labels: Vec<_> = sections_for(&ready(VendorSnapshot::SuperGrok(snap)), now, 5)
+        let labels: Vec<_> = sections_for(&ready(VendorSnapshot::SuperGrok(snap)), now)
             .into_iter()
             .filter_map(|section| match section {
                 Section::Metric { label, pct, .. } => Some((label, pct)),
@@ -2301,7 +2303,7 @@ mod tests {
                 percent: 87,
             }],
         };
-        let projected = sections_with_metadata_for(&ready(VendorSnapshot::SuperGrok(snap)), now, 5);
+        let projected = sections_with_metadata_for(&ready(VendorSnapshot::SuperGrok(snap)), now);
         let mut metrics = projected
             .iter()
             .filter(|p| matches!(p.section, Section::Metric { .. }));
@@ -2332,7 +2334,7 @@ mod tests {
             window_remaining: 85,
             window_reset_at: Some(now + chrono::Duration::hours(2)),
         };
-        let sections = sections_for(&ready(VendorSnapshot::Kimi(snap)), now, 5);
+        let sections = sections_for(&ready(VendorSnapshot::Kimi(snap)), now);
         let metrics: Vec<_> = sections
             .iter()
             .filter(|s| matches!(s, Section::Metric { .. }))
@@ -2395,7 +2397,7 @@ mod tests {
             window_remaining: 85,
             window_reset_at: Some(now + chrono::Duration::hours(2)),
         };
-        let sections = sections_for(&ready(VendorSnapshot::Kimi(snap.clone())), now, 5);
+        let sections = sections_for(&ready(VendorSnapshot::Kimi(snap.clone())), now);
         let labels: Vec<&str> = sections
             .iter()
             .filter_map(|s| match s {
@@ -2422,7 +2424,7 @@ mod tests {
             window_remaining: 0,
             window_reset_at: None,
         };
-        let sections = sections_for(&ready(VendorSnapshot::Kimi(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Kimi(snap)), now());
         let metric_count = sections
             .iter()
             .filter(|s| matches!(s, Section::Metric { .. }))
@@ -2451,8 +2453,7 @@ mod tests {
             window_remaining: 85,
             window_reset_at: Some(now + chrono::Duration::hours(2)),
         };
-        let projected =
-            sections_with_metadata_for(&ready(VendorSnapshot::Kimi(snap.clone())), now, 5);
+        let projected = sections_with_metadata_for(&ready(VendorSnapshot::Kimi(snap.clone())), now);
         let metrics: Vec<_> = projected
             .iter()
             .filter(|p| matches!(p.section, Section::Metric { .. }))
@@ -2492,7 +2493,7 @@ mod tests {
     #[test]
     fn terminal_controls_are_removed_from_detail_and_overview_fields() {
         let error = TabState::error("bad\x1b]52;c;Y2FuYXJ5\x07 value");
-        let sections = sections_for(&error, now(), 5);
+        let sections = sections_for(&error, now());
         assert!(matches!(
             &sections[1],
             Section::Text { value, .. }
@@ -2507,7 +2508,7 @@ mod tests {
         snapshot.on_demand_enabled = true;
         snapshot.on_demand_used_cents = Some(1785);
         snapshot.on_demand_limit_cents = Some(35000);
-        let sections = sections_for(&ready(VendorSnapshot::Cursor(snapshot)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Cursor(snapshot)), now());
         let metrics: Vec<_> = sections
             .iter()
             .filter_map(|s| match s {
@@ -2543,7 +2544,7 @@ mod tests {
     fn cursor_unlimited_plan_shows_no_pool_bars() {
         let mut snap = cursor_snap();
         snap.unlimited = true;
-        let sections = sections_for(&ready(VendorSnapshot::Cursor(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Cursor(snap)), now());
         let metric_count = sections
             .iter()
             .filter(|s| matches!(s, Section::Metric { .. }))
@@ -2566,7 +2567,7 @@ mod tests {
 
     #[test]
     fn kiro_sections_show_the_credit_metric_and_reset() {
-        let sections = sections_for(&ready(VendorSnapshot::Kiro(kiro_snap())), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Kiro(kiro_snap())), now());
         let metrics: Vec<_> = sections
             .iter()
             .filter_map(|s| match s {
@@ -2599,7 +2600,7 @@ mod tests {
     #[test]
     fn grokbot_sections_show_one_weekly_meter_with_the_derived_window() {
         let sections =
-            sections_with_metadata_for(&ready(VendorSnapshot::Grokbot(grokbot_snap())), now(), 5);
+            sections_with_metadata_for(&ready(VendorSnapshot::Grokbot(grokbot_snap())), now());
         let metric = only_metric(&sections);
         let Section::Metric {
             label,
@@ -2625,7 +2626,7 @@ mod tests {
             weekly_pct: 0,
             ..grokbot_snap()
         };
-        let sections = sections_for(&ready(VendorSnapshot::Grokbot(snap.clone())), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Grokbot(snap.clone())), now());
         assert!(
             sections
                 .iter()
@@ -2644,7 +2645,7 @@ mod tests {
         snap.weekly_pct = 100;
         snap.has_available_usage = true;
         snap.on_demand_enabled = true;
-        let sections = sections_for(&ready(VendorSnapshot::Grokbot(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Grokbot(snap)), now());
         assert!(sections.iter().any(|s| matches!(
             s,
             Section::Text { label, value } if label == "On-demand" && value.contains("on-demand")
@@ -2654,7 +2655,7 @@ mod tests {
         snap.weekly_pct = 100;
         snap.has_available_usage = true;
         snap.on_demand_enabled = false;
-        let sections = sections_for(&ready(VendorSnapshot::Grokbot(snap)), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::Grokbot(snap)), now());
         assert!(
             sections
                 .iter()
@@ -2668,7 +2669,7 @@ mod tests {
         let mut snap = grokbot_snap();
         snap.period_start = None;
         snap.window = None;
-        let sections = sections_with_metadata_for(&ready(VendorSnapshot::Grokbot(snap)), now(), 5);
+        let sections = sections_with_metadata_for(&ready(VendorSnapshot::Grokbot(snap)), now());
         assert_eq!(only_metric(&sections).window, None);
     }
 
@@ -2694,7 +2695,6 @@ mod tests {
         let sections = sections_with_metadata_for(
             &ready(VendorSnapshot::ModelStudio(modelstudio_snap())),
             now(),
-            5,
         );
         let metrics: Vec<_> = sections
             .iter()
@@ -2741,7 +2741,7 @@ mod tests {
             session: None,
             weekly: None,
         };
-        let sections = sections_for(&ready(VendorSnapshot::ModelStudio(snap.clone())), now(), 5);
+        let sections = sections_for(&ready(VendorSnapshot::ModelStudio(snap.clone())), now());
         assert!(
             sections
                 .iter()
@@ -2775,7 +2775,7 @@ mod tests {
             unreachable!()
         };
         tab.last_error = Some((0, crate::kimi::fetch::SCHEMA_DRIFT_MESSAGE.into()));
-        let schema_sections = sections_for(&schema, now(), 5);
+        let schema_sections = sections_for(&schema, now());
         assert!(schema_sections.iter().any(|section| matches!(
             section,
             Section::Text { label, value } if label == "Kimi API schema drift" && value.is_empty()
@@ -2786,7 +2786,7 @@ mod tests {
             unreachable!()
         };
         tab.last_error = Some((0, "cache lock unavailable".into()));
-        let generic_sections = sections_for(&generic, now(), 5);
+        let generic_sections = sections_for(&generic, now());
         assert!(generic_sections.iter().any(|section| matches!(
             section,
             Section::Text { label, value } if label == "Warning" && value == "cache lock unavailable"
@@ -2841,11 +2841,7 @@ mod tests {
     fn antigravity_names_the_remote_source_and_only_that() {
         use crate::usage::AntigravitySource;
 
-        let remote = sections_for(
-            &ready(antigravity_snap(AntigravitySource::Remote)),
-            now(),
-            5,
-        );
+        let remote = sections_for(&ready(antigravity_snap(AntigravitySource::Remote)), now());
         let n = remote.len();
         assert!(matches!(remote[n - 2], Section::Spacer));
         assert!(matches!(
@@ -2854,7 +2850,7 @@ mod tests {
                 if label == "Source" && value == "Google API"
         ));
 
-        let local = sections_for(&ready(antigravity_snap(AntigravitySource::Local)), now(), 5);
+        let local = sections_for(&ready(antigravity_snap(AntigravitySource::Local)), now());
         assert!(
             !local
                 .iter()
@@ -2895,7 +2891,7 @@ mod tests {
             }],
         });
 
-        let sections = sections_with_metadata_for(&ready(snapshot.clone()), now(), 5);
+        let sections = sections_with_metadata_for(&ready(snapshot.clone()), now());
         assert!(matches!(
             &sections[0].section,
             Section::Title { left, right } if left == "Team" && right.is_some()
@@ -2929,7 +2925,7 @@ mod tests {
             metrics: vec![],
             texts: vec![],
         });
-        let sections = sections_with_metadata_for(&ready(bare.clone()), now(), 5);
+        let sections = sections_with_metadata_for(&ready(bare.clone()), now());
         assert!(matches!(&sections[0].section, Section::Title { left, .. } if left.is_empty()));
         assert_eq!(sections.len(), 2);
     }
@@ -2961,7 +2957,7 @@ mod tests {
     /// free text rather than becoming a fabricated 0% gauge.
     #[test]
     fn a_balance_vendor_without_a_tank_keeps_its_plain_text_row() {
-        let sections = sections_with_metadata_for(&ready(deepseek(5.50)), now(), 5);
+        let sections = sections_with_metadata_for(&ready(deepseek(5.50)), now());
         assert!(matches!(
             &balance_row(&sections).section,
             Section::Text { value, .. } if value == "$5.50"
@@ -2974,7 +2970,7 @@ mod tests {
     #[test]
     fn a_tank_meters_the_balance_without_moving_the_money_off_the_bar() {
         let prefs = DisplayPrefs::balance(Some(200.0), crate::balance::Headline::Amount);
-        let sections = sections_with_metadata_for(&ready_with(deepseek(50.0), prefs), now(), 5);
+        let sections = sections_with_metadata_for(&ready_with(deepseek(50.0), prefs), now());
         let row = balance_row(&sections);
         assert_eq!(row.headline, MetricHeadline::Value);
         match &row.section {
@@ -2997,7 +2993,7 @@ mod tests {
     #[test]
     fn choosing_percent_swaps_which_number_is_the_headline() {
         let prefs = DisplayPrefs::balance(Some(200.0), crate::balance::Headline::Percent);
-        let sections = sections_with_metadata_for(&ready_with(deepseek(50.0), prefs), now(), 5);
+        let sections = sections_with_metadata_for(&ready_with(deepseek(50.0), prefs), now());
         let row = balance_row(&sections);
         assert_eq!(row.headline, MetricHeadline::Percent);
         match &row.section {
@@ -3020,7 +3016,7 @@ mod tests {
     #[test]
     fn percent_without_a_tank_keeps_the_amount_on_the_bar() {
         let prefs = DisplayPrefs::balance(None, crate::balance::Headline::Percent);
-        let sections = sections_with_metadata_for(&ready_with(deepseek(5.50), prefs), now(), 5);
+        let sections = sections_with_metadata_for(&ready_with(deepseek(5.50), prefs), now());
         assert!(matches!(
             &balance_row(&sections).section,
             Section::Text { value, .. } if value == "$5.50"
@@ -3032,7 +3028,7 @@ mod tests {
     #[test]
     fn a_balance_over_the_cap_reads_as_zero_percent_with_the_money_in_the_detail() {
         let prefs = DisplayPrefs::balance(Some(20.0), crate::balance::Headline::Percent);
-        let sections = sections_with_metadata_for(&ready_with(deepseek(50.0), prefs), now(), 5);
+        let sections = sections_with_metadata_for(&ready_with(deepseek(50.0), prefs), now());
         match &balance_row(&sections).section {
             Section::Metric {
                 pct,
@@ -3057,7 +3053,7 @@ mod tests {
         // $0.50 left of a $1 tank: 50% used is only "mid", but under the $1
         // USD floor the wallet itself is critical.
         let prefs = DisplayPrefs::balance(Some(1.0), crate::balance::Headline::Percent);
-        let sections = sections_with_metadata_for(&ready_with(deepseek(0.50), prefs), now(), 5);
+        let sections = sections_with_metadata_for(&ready_with(deepseek(0.50), prefs), now());
         match &balance_row(&sections).section {
             Section::Metric { severity, .. } => assert_eq!(*severity, PaceSeverity::Critical),
             _ => panic!("expected a metric"),
@@ -3066,7 +3062,7 @@ mod tests {
         // $30 left of a $200 tank: the money tier is comfortable, but 85% of
         // the tank is gone and the meter has to say so.
         let prefs = DisplayPrefs::balance(Some(200.0), crate::balance::Headline::Percent);
-        let sections = sections_with_metadata_for(&ready_with(deepseek(30.0), prefs), now(), 5);
+        let sections = sections_with_metadata_for(&ready_with(deepseek(30.0), prefs), now());
         match &balance_row(&sections).section {
             Section::Metric { pct, severity, .. } => {
                 assert_eq!(*pct, 85);
@@ -3101,15 +3097,14 @@ mod tests {
             VendorSnapshot::Grok(crate::usage::GrokSnapshot { balance: 50.0 }),
         ];
         for snapshot in snapshots {
-            let bare = sections_with_metadata_for(&ready(snapshot.clone()), now(), 5);
+            let bare = sections_with_metadata_for(&ready(snapshot.clone()), now());
             assert!(
                 matches!(&balance_row(&bare).section, Section::Text { .. }),
                 "{snapshot:?} should keep a text row without a tank"
             );
 
             let prefs = DisplayPrefs::balance(Some(200.0), crate::balance::Headline::Percent);
-            let metered =
-                sections_with_metadata_for(&ready_with(snapshot.clone(), prefs), now(), 5);
+            let metered = sections_with_metadata_for(&ready_with(snapshot.clone(), prefs), now());
             let row = balance_row(&metered);
             assert_eq!(row.headline, MetricHeadline::Percent, "{snapshot:?}");
             match &row.section {
@@ -3143,7 +3138,7 @@ mod tests {
         // `[openrouter]` carries no `display_limit`, so this can only arrive
         // through a hand-built `DisplayPrefs` — and the call site drops it.
         let prefs = DisplayPrefs::balance(Some(10_000.0), crate::balance::Headline::Percent);
-        let sections = sections_with_metadata_for(&ready_with(snapshot, prefs), now(), 5);
+        let sections = sections_with_metadata_for(&ready_with(snapshot, prefs), now());
         let metric = only_metric(&sections);
         assert_eq!(metric.headline, MetricHeadline::Percent);
         match &metric.section {
@@ -3173,7 +3168,6 @@ mod tests {
                 crate::config::Config::default().display_prefs(crate::vendor::VendorId::Openrouter),
             ),
             now(),
-            5,
         );
         let metric = only_metric(&sections);
         assert_eq!(metric.headline, MetricHeadline::Percent);
@@ -3211,8 +3205,7 @@ mod tests {
             DisplayPrefs::balance(Some(200.0), crate::balance::Headline::Percent),
             DisplayPrefs::balance(Some(200.0), crate::balance::Headline::Amount),
         ] {
-            let sections =
-                sections_with_metadata_for(&ready_with(snapshot.clone(), prefs), now(), 5);
+            let sections = sections_with_metadata_for(&ready_with(snapshot.clone(), prefs), now());
             let metric = only_metric(&sections);
             assert_eq!(metric.headline, MetricHeadline::Value, "{prefs:?}");
             match &metric.section {
@@ -3241,7 +3234,7 @@ mod tests {
             limit_remaining: Some(50.0),
         });
         let prefs = DisplayPrefs::balance(Some(200.0), crate::balance::Headline::Percent);
-        let sections = sections_with_metadata_for(&ready_with(snapshot, prefs), now(), 5);
+        let sections = sections_with_metadata_for(&ready_with(snapshot, prefs), now());
         let metric = only_metric(&sections);
         assert_eq!(metric.headline, MetricHeadline::Value);
         match &metric.section {
@@ -3263,7 +3256,6 @@ mod tests {
         let sections = sections_with_metadata_for(
             &ready(supergrok(crate::usage::SuperGrokPeriod::Weekly)),
             now(),
-            5,
         );
         for projection in &sections {
             if matches!(projection.section, Section::Metric { .. }) {

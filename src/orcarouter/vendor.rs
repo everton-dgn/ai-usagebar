@@ -12,7 +12,7 @@ use super::fetch::FetchOutcome;
 /// stays calm — the same treatment a missing monthly limit gets.
 pub fn severity(snap: &OrcaRouterSnapshot) -> PaceSeverity {
     match snap.remaining_usd() {
-        Some(remaining) => crate::pango::balance_severity(remaining, "USD"),
+        Some(remaining) => crate::severity::balance_severity(remaining, "USD"),
         None => PaceSeverity::Low,
     }
 }

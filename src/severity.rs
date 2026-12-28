@@ -1,5 +1,5 @@
-//! Severity tiers for usage percentages and prepaid balances, shared by the
-//! report projection and notifications.
+//! Severity tiers for usage percentages and prepaid balances, as the report
+//! projection paints them.
 
 use crate::pacing::PaceSeverity;
 

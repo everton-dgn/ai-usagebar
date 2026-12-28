@@ -10,7 +10,7 @@ use super::fetch::FetchOutcome;
 /// Severity keys on the absolute remaining USD balance (same thresholds as
 /// Kilo/DeepSeek): running low = warmer color, empty = critical.
 pub fn severity(snap: &NovitaSnapshot) -> PaceSeverity {
-    crate::pango::balance_severity(snap.available, "USD")
+    crate::severity::balance_severity(snap.available, "USD")
 }
 
 impl From<FetchOutcome> for VendorOutcome {

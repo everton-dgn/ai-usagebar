@@ -112,10 +112,9 @@ where
     }
 }
 
-/// Gate the currency to a plausible ISO 4217 alpha code. The value is embedded
-/// verbatim in Pango bar markup and in the `;;`-delimited desktop FORMAT
-/// protocol, so an arbitrary string is an injection vector as well as drift;
-/// three ASCII uppercase letters can be neither.
+/// Gate the currency to the shape of an ISO 4217 alpha code. A code with no
+/// symbol of its own goes verbatim into the formatted amount, so an arbitrary
+/// string is refused as drift instead of reaching it.
 fn de_opt_currency<'de, D>(d: D) -> std::result::Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -492,9 +491,8 @@ mod tests {
 
     #[test]
     fn currency_must_be_an_iso_alpha_code() {
-        // The value lands verbatim in Pango markup and in the `;;`-delimited
-        // desktop FORMAT protocol, so anything but three ASCII uppercase
-        // letters is rejected as drift — it is an injection vector besides.
+        // A code with no symbol goes verbatim into the formatted amount, so
+        // anything but three ASCII uppercase letters is rejected as drift.
         for value in [r#""brl""#, r#""""#, r#""R$""#, r#""USD;;0""#, r#""<b>""#] {
             let raw = format!(
                 r#"{{"extra_usage":{{"is_enabled":true,"used_credits":250,"currency":{value}}}}}"#

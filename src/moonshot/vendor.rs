@@ -14,7 +14,7 @@ pub fn severity(snap: &MoonshotSnapshot) -> PaceSeverity {
     if snap.available <= 0.0 {
         return PaceSeverity::Critical;
     }
-    crate::pango::balance_severity(snap.available, &snap.currency)
+    crate::severity::balance_severity(snap.available, &snap.currency)
 }
 
 impl From<FetchOutcome> for VendorOutcome {

@@ -7,7 +7,7 @@ use crate::core::entries::TabState;
 use crate::countdown;
 use crate::format::{clamp_pct, local_time_hms, money, reset_credit_lines, usd};
 use crate::pacing::{self, PaceSeverity};
-use crate::pango::severity_for;
+use crate::severity::severity_for;
 use crate::usage::VendorSnapshot;
 
 /// One row of the panel body, projected into the report consumed by the app.

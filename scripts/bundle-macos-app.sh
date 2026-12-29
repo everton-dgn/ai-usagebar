@@ -95,5 +95,6 @@ if [[ -e $app ]]; then
   fi
 fi
 mv "$staged" "$app"
+rmdir "$staging"
 codesign --verify --strict "$app"
 echo "built $app ($version, arm64, $bundle_id)"

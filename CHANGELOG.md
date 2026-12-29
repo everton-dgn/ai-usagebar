@@ -203,6 +203,7 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
   fornecedor, em vez de "Couldn't update".
 - Mensagens do Model Studio e do Antigravity sem comando de terminal nem
   edição do arquivo de configuração.
+- `make bundle` não deixa mais uma pasta temporária vazia a cada build.
 
 ### Removido
 

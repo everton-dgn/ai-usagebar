@@ -121,7 +121,7 @@ function bundleFixture({ trashCommand = false } = {}) {
   writeFileSync(path.join(repo, "scripts/sign-macos-tray.sh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   writeFileSync(path.join(repo, "Cargo.toml"), '[package]\nname = "fixture"\nversion = "9.9.9"\n');
   writeFileSync(path.join(repo, "LICENSE"), "fixture license\n");
-  for (const tool of ["dirname", "sed", "mktemp", "mkdir", "cp", "mv"]) {
+  for (const tool of ["dirname", "sed", "mktemp", "mkdir", "cp", "mv", "rmdir"]) {
     const real = ["/bin", "/usr/bin"].map(dir => path.join(dir, tool)).find(existsSync);
     symlinkSync(real, path.join(bin, tool));
   }
@@ -150,7 +150,8 @@ function bundleFixture({ trashCommand = false } = {}) {
   const calls = () => existsSync(log) ? readFileSync(log, "utf8").split("CALL ").filter(Boolean).map(call => call.trimEnd().split("\n")) : [];
   const backupBuilds = () => existsSync(backups) ? readdirSync(backups).sort().map(dir => exeIn(path.join(backups, dir, "AI Usage.app"))) : [];
   const trashedBuilds = () => readdirSync(trashDir).map(entry => exeIn(path.join(trashDir, entry)));
-  return { app, build, exeIn, calls, backupBuilds, trashedBuilds };
+  const stagingFolders = () => readdirSync(path.join(root, "tmp"));
+  return { app, build, exeIn, calls, backupBuilds, trashedBuilds, stagingFolders };
 }
 
 nativeTest("a second bundle without the trash command uses Foundation and keeps a backup", () => {
@@ -202,4 +203,13 @@ nativeTest("backups made in the same second do not overwrite each other", () => 
     assert.equal(result.status, 0, result.stderr);
   }
   assert.deepEqual(f.backupBuilds().sort(), ["build 1", "build 2"]);
+});
+
+nativeTest("a finished bundle leaves no staging folder behind", () => {
+  const f = bundleFixture();
+  for (const label of ["build 1", "build 2"]) {
+    const result = f.build(label);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(f.stagingFolders(), []);
+  }
 });

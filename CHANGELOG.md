@@ -29,6 +29,8 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 - Frontend organizado em `frontend/`, separado dos arquivos antigos do Windows.
 - README e guias separados por uso, contas, configuração, manutenção e testes.
 - Capturas da interface atual no README, com contas e consumo demonstrativos.
+- Validação completa em `make ci`, rodada no Mac antes de cada merge. A do GitHub
+  só roda quando acionada à mão.
 
 ### Corrigido
 

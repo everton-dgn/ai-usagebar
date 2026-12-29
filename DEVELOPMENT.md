@@ -13,6 +13,7 @@ aplicativo está no [guia de primeiro uso](docs/getting-started.md).
 | Node.js | 22.12 ou superior no fluxo de desenvolvimento |
 | npm | Executável compatível com `frontend/package-lock.json` |
 | Ferramentas Apple | Compilador, SDK e ferramentas de assinatura |
+| Só para `make ci` | Toolchain Rust 1.90.0 e `cargo-shear` |
 
 A versão mínima funcional do macOS precisa de validação nativa. O deployment
 target do build não comprova sozinho que todas as integrações funcionam em uma
@@ -93,16 +94,14 @@ ou que apontam para outro bundle existente são preservados.
 Para a validação completa local:
 
 ```bash
-CARGO_INCREMENTAL=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test --all-targets --locked --offline --quiet -- --test-threads=2
-cargo clippy --all-targets --locked --offline -- -D warnings
-cargo fmt --all -- --check
-make frontend-test frontend-typecheck
-make node-test changelog-check
+make ci
 git diff --check
 ```
 
-O modo offline depende do cache local. Falta de pacote deve ser tratada como
-preparação explícita do ambiente, sem instalar dependências durante um teste.
+O `make ci` prepara as dependências do frontend antes dos testes. Os comandos
+avulsos do [guia de testes](docs/testing.md) usam o modo offline, que depende do
+cache local. Neles, falta de pacote deve ser tratada como preparação explícita do
+ambiente, sem instalar dependências durante um teste.
 Serialize builds Cargo no mesmo checkout. Desativar o incremental e os símbolos
 de teste reduz o espaço ocupado pelos artefatos locais.
 

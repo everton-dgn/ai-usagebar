@@ -3,6 +3,18 @@
 As verificações usam o código atual e dados fictícios. Nenhum teste comum pode
 consultar credenciais, Keychain ou configuração pessoais.
 
+## Antes do merge
+
+```bash
+make ci
+```
+
+Roda no Mac, em sequência, e para na primeira falha: changelog, formatação,
+dependências do frontend, Clippy, testes, Rust 1.90, dependências sem uso e bundle,
+assinado com o certificado do Mac.
+A `main` não tem outra validação automática, porque o `ci.yml` só roda quando
+acionado à mão no GitHub. A prova nativa fica à parte.
+
 ## Rust e contratos
 
 Execute a partir da raiz:

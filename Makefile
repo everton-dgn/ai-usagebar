@@ -4,8 +4,8 @@
 # Também nomeado em build.rs (FRONTEND_DIR) e ci.yml.
 FRONTEND_DIR := frontend
 
-.PHONY: build bundle test rust-test node-test frontend-deps frontend-test frontend-typecheck \
-	macos-native-test changelog-check lint fmt fmt-check machete smoke
+.PHONY: ci build bundle test rust-test node-test frontend-deps frontend-test frontend-typecheck \
+	macos-native-test changelog-check lint fmt fmt-check msrv unused-deps smoke
 
 build:
 	cargo build --release --locked --bin ai-usagebar-tray
@@ -15,6 +15,12 @@ bundle:
 	./scripts/bundle-macos-app.sh
 
 test: rust-test node-test frontend-test frontend-typecheck
+
+# Validação completa, no Mac, antes de cada merge. Sempre em sequência: os testes
+# do frontend dependem de frontend-deps. As variáveis só poupam disco.
+ci:
+	CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+	$(MAKE) -j1 changelog-check fmt-check frontend-deps lint test msrv unused-deps bundle
 
 rust-test:
 	cargo test --all-targets --locked
@@ -52,8 +58,12 @@ fmt:
 fmt-check:
 	cargo fmt --all -- --check
 
-machete:
-	cargo machete
+# Versão mínima declarada em Cargo.toml (rust-version).
+msrv:
+	cargo +1.90.0 check --all-targets --locked
+
+unused-deps:
+	cargo shear
 
 smoke:
 	@echo "Running live API smoke tests (requires creds in shell env)..."

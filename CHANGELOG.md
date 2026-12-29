@@ -204,6 +204,7 @@ reescrita. As referências a plataformas antigas pertencem àquele histórico.
 - Mensagens do Model Studio e do Antigravity sem comando de terminal nem
   edição do arquivo de configuração.
 - `make bundle` não deixa mais uma pasta temporária vazia a cada build.
+- O índice da documentação não aponta mais para planos fora do repositório.
 
 ### Removido
 

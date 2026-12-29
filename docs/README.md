@@ -19,14 +19,10 @@ planejados não são apresentados como recursos disponíveis.
 - [Integrações dos provedores](vendor-endpoints.md): localização das fontes e contratos.
 - [Instruções do repositório](../CLAUDE.md): invariantes para alterações de código.
 
-## Histórico e planejamento
+## Histórico
 
 O [changelog ativo](../CHANGELOG.md) registra mudanças desta versão do produto.
 O [changelog original](history/CHANGELOG.original.md) preserva o conteúdo anterior,
 inclusive plataformas retiradas e referências ao projeto de origem.
 O [registro de preservação](history/README.md) explica sua origem, a checagem
 por tags e a divergência histórica conhecida.
-
-O [plano de simplificação](../plans/desktop-app-simplification/PLAN.md) e seu
-[checkpoint](../plans/desktop-app-simplification/CHECKPOINT.md) são registros de
-trabalho. Use o código e os guias acima para consultar o que está implementado.
